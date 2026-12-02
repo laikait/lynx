@@ -2,12 +2,14 @@
 //! Knows nothing about modules or migrations. Only `grammar` and `schema` write SQL.
 
 mod grammar;
+mod model;
 mod page;
 mod query;
 mod read;
 mod schema;
 mod sqlite;
 mod value;
+mod write;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -15,6 +17,7 @@ use std::sync::{Arc, OnceLock};
 use lynx_core::{BoxFuture, Config, Error, Result};
 
 pub use grammar::Dialect;
+pub use model::{Model, Tracked, delete, find, group_by, index_by, store};
 pub use page::{CursorPage, Page};
 pub use query::Query;
 pub use schema::{Column, Table, Tables};

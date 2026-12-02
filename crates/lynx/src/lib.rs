@@ -11,7 +11,8 @@ pub use lynx_core::{
     BoxFuture, Config, Error, HookKey, Hooks, Inject, Invalid, RequestContext, Result, ServiceBuilder, Services,
 };
 pub use lynx_database::{
-    Connections, CursorPage, Database, Executor, Page, Query, Row, Table, Tables, Transaction, Value,
+    Connections, CursorPage, Database, Executor, Model, Page, Query, Row, Table, Tables, Tracked, Transaction, Value,
+    delete, find, group_by, index_by, store,
 };
 pub use lynx_http::{
     Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp, REQUEST_FAILED, REQUEST_RECEIVED,

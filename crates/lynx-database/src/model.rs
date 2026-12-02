@@ -1,0 +1,183 @@
+//! Models: structs of your own that know their table, and remember how their
+//! row was loaded so that only what changed is written back.
+//!
+//! A model has no `save` of its own and loads nothing by itself. A repository
+//! calls [`find`], [`store`] and [`delete`], and loads related rows with a query
+//! of its own, matching them up with [`index_by`] or [`group_by`].
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::ops::{Deref, DerefMut};
+
+use lynx_core::{Error, Result};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::write::columns;
+use crate::{Executor, Query, Value};
+
+const ID: &str = "id";
+
+/// A struct stored as one row of a table with an integer `id` column. Its
+/// fields, as `serde` names them, are the columns; `#[serde(skip)]` leaves one
+/// out. A row is read straight into the fields, past any constructor.
+pub trait Model: Serialize + DeserializeOwned + Send {
+    const TABLE: &'static str;
+
+    /// The field holding `id`: `None` until the model is stored.
+    fn id_mut(&mut self) -> &mut Option<i64>;
+}
+
+/// A model and the columns it was last known to have in the database. Used like
+/// the model itself.
+///
+/// There is one per load, not one per row: two copies of a row do not see each
+/// other's changes, and the last to write a column wins.
+#[derive(Debug)]
+pub struct Tracked<M> {
+    model: M,
+    // `None` for a model that has not been stored.
+    stored: Option<Vec<(String, Value)>>,
+}
+
+impl<M: Model> Tracked<M> {
+    /// A model with no row yet: [`store`] inserts it.
+    pub fn new(model: M) -> Self {
+        Self { model, stored: None }
+    }
+
+    /// A model just read from its row, for queries other than [`find`].
+    pub fn loaded(mut model: M) -> Result<Self> {
+        if model.id_mut().is_none() {
+            return Err(Error::internal("a loaded model has no id"));
+        }
+        let stored = Some(columns(&model)?);
+        Ok(Self { model, stored })
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.stored.is_none()
+    }
+
+    /// The columns [`store`] would write: those that differ from the row, or all
+    /// of them for a new model.
+    pub fn changes(&self) -> Result<Vec<(String, Value)>> {
+        Ok(self.difference(columns(&self.model)?)?.0)
+    }
+
+    pub fn into_inner(self) -> M {
+        self.model
+    }
+
+    // What to write, and all the columns as they are now.
+    #[allow(clippy::type_complexity)]
+    fn difference(&self, now: Vec<(String, Value)>) -> Result<(Vec<(String, Value)>, Vec<(String, Value)>)> {
+        let Some(stored) = &self.stored else {
+            // No id yet means the database chooses one.
+            let all = now.iter().filter(|(c, v)| c != ID || *v != Value::Null);
+            return Ok((all.cloned().collect(), now));
+        };
+        let find =
+            |columns: &[(String, Value)], name: &str| columns.iter().find(|(c, _)| c == name).map(|(_, v)| v.clone());
+        // A field that `skip_serializing_if` now leaves out would be a change
+        // silently lost.
+        if let Some((name, _)) = stored.iter().find(|(c, _)| find(&now, c).is_none()) {
+            return Err(Error::internal(format!(
+                "the field \"{name}\" of a {} model is no longer serialised",
+                M::TABLE
+            )));
+        }
+        let changed: Vec<_> = now
+            .iter()
+            .filter(|(c, v)| find(stored, c).as_ref() != Some(v))
+            .cloned()
+            .collect();
+        if changed.iter().any(|(c, _)| c == ID) {
+            return Err(Error::internal(format!(
+                "the id of a stored {} model was changed",
+                M::TABLE
+            )));
+        }
+        Ok((changed, now))
+    }
+
+    fn stored_id(&self) -> Option<i64> {
+        self.stored.as_ref()?.iter().find_map(|(c, v)| match v {
+            Value::Int(id) if c == ID => Some(*id),
+            _ => None,
+        })
+    }
+}
+
+impl<M> Deref for Tracked<M> {
+    type Target = M;
+
+    fn deref(&self) -> &M {
+        &self.model
+    }
+}
+
+impl<M> DerefMut for Tracked<M> {
+    fn deref_mut(&mut self) -> &mut M {
+        &mut self.model
+    }
+}
+
+/// The model with this id.
+pub async fn find<M: Model>(on: &mut dyn Executor, id: i64) -> Result<Option<Tracked<M>>> {
+    let query = Query::table(M::TABLE).filter(ID, "=", id);
+    match query.first_as::<M>(on).await? {
+        Some(model) => Tracked::loaded(model).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Inserts a new model, filling in its id, or writes the columns that changed.
+/// `false` means nothing had changed. A row that has gone is not found.
+///
+/// If the transaction this ran in is rolled back, load the model again.
+pub async fn store<M: Model>(on: &mut dyn Executor, tracked: &mut Tracked<M>) -> Result<bool> {
+    let (changed, mut now) = tracked.difference(columns(&tracked.model)?)?;
+    if changed.is_empty() {
+        if tracked.is_new() {
+            return Err(Error::internal("a model with no columns cannot be stored"));
+        }
+        return Ok(false);
+    }
+    let row: Vec<(&str, Value)> = changed.iter().map(|(c, v)| (c.as_str(), v.clone())).collect();
+    let table = Query::table(M::TABLE);
+    if let Some(id) = tracked.stored_id() {
+        if table.filter(ID, "=", id).update(on, row).await? == 0 {
+            return Err(Error::not_found());
+        }
+    } else {
+        let id = table.insert_id(on, row).await?;
+        *tracked.model.id_mut() = Some(id);
+        now.retain(|(c, _)| c != ID);
+        now.push((ID.to_owned(), Value::Int(id)));
+    }
+    tracked.stored = Some(now);
+    Ok(true)
+}
+
+/// Deletes the row the model was loaded from. `false` means it had already gone.
+pub async fn delete<M: Model>(on: &mut dyn Executor, tracked: Tracked<M>) -> Result<bool> {
+    let id = tracked
+        .stored_id()
+        .ok_or_else(|| Error::internal("a model that was never stored cannot be deleted"))?;
+    Ok(Query::table(M::TABLE).filter(ID, "=", id).delete(on).await? > 0)
+}
+
+/// Items by a key each has its own of, for a relation to one.
+pub fn index_by<K: Eq + Hash, T>(items: impl IntoIterator<Item = T>, key: impl Fn(&T) -> K) -> HashMap<K, T> {
+    items.into_iter().map(|item| (key(&item), item)).collect()
+}
+
+/// Items gathered by a shared key, in the order given, for a relation to many.
+pub fn group_by<K: Eq + Hash, T>(items: impl IntoIterator<Item = T>, key: impl Fn(&T) -> K) -> HashMap<K, Vec<T>> {
+    let mut groups: HashMap<K, Vec<T>> = HashMap::new();
+    for item in items {
+        groups.entry(key(&item)).or_default().push(item);
+    }
+    groups
+}

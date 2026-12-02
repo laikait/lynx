@@ -364,9 +364,23 @@ Differences from LPHP:
 
 - A bad cursor is a 400 without the handler catching anything.
 - Page 0 is page 1.
-- There are no read models: select the columns yourself.
+- A read model is any struct read with `get_as`; the columns are not taken from it, so select them yourself.
 - There is no `chunk` (loop over `cursor`) or `stream`, and no in-memory data source for testing a repository; use `sqlite::memory:`.
 - `filter_not_in` with an empty list excludes nothing, and on its own does not count as the condition an update or delete requires.
+
+### Models
+
+As in LPHP, a model is not an active record: it has no `save` or `delete` of its own and loads nothing by itself. `Model` names a table and the `id` field; `serde` supplies the columns, so no code generator is needed. `Tracked<M>` holds a model with the columns it was loaded with and derefs to it. `find`, `store` and `delete` are what a repository calls: `store` inserts a new model and fills in its id, or updates only the columns that differ. A row that has gone is a 404. A field may be a number, `bool`, text, `Vec<u8>`, an enum without data, or an `Option` of one of these; anything else is refused when stored.
+
+Differences from LPHP:
+
+- **No identity map.** Each load is its own copy. Two copies that change one column overwrite each other, and there is no version check.
+- **No relation declarations or `related()`.** A repository loads related rows with `filter_in`, matches them with `index_by` or `group_by`, and returns a type that holds both, so a relation nobody loaded does not compile.
+- **Models can be serialised**, because that is how their columns are read. What goes into a response is the handler's choice, not something the type prevents.
+- Ids are integers, and the column is `id`.
+- A row fills the fields directly, past any constructor; LPHP builds a model through its constructor.
+- `skip_serializing_if` on a field that then disappears is an error, not a silent lost change.
+- **No encrypted attributes yet**: there is no encrypter.
 
 ### Rate limits
 
@@ -404,7 +418,7 @@ Differences from LPHP:
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
 | Observability | Request ids, profiling, query diagnostics |
-| Models | Models, change tracking, relations, read models |
+| Models | Encrypted attributes, non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |
 
 ### Benchmarks

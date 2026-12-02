@@ -89,6 +89,26 @@ Query::table("notes").order_by_desc("id").cursor(&mut db, 25, cursor).await?.rea
 
 `request.query_value("page")` reads the query string. There are also `count`, `exists`, `column`, `value`, `filter_in`, `filter_null`, `insert_id` and `insert_many`.
 
+A model is a struct whose changes are tracked, so that an update writes only what changed. It needs `serde`'s two derives, a table name and an integer `id`:
+
+```rust
+#[derive(Serialize, Deserialize)]
+struct Customer { id: Option<i64>, name: String, owner_id: Option<i64>, active: bool }
+
+impl Model for Customer {
+    const TABLE: &'static str = "customers";
+    fn id_mut(&mut self) -> &mut Option<i64> { &mut self.id }
+}
+
+// In a repository:
+let mut customer = lynx::find::<Customer>(&mut db, 7).await?.ok_or_else(Error::not_found)?;
+customer.active = false;
+lynx::store(&mut db, &mut customer).await?; // UPDATE "customers" SET "active" = ? WHERE "id" = ?
+lynx::store(&mut db, &mut Tracked::new(another)).await?; // INSERT, filling in the id
+```
+
+`lynx::delete` removes a loaded model, and `Tracked::loaded` tracks one you read with a query of your own. Nothing loads lazily: fetch related rows with `filter_in` and match them up with `index_by` or `group_by`.
+
 CSRF protection is on for every `POST`, `PUT`, `PATCH` and `DELETE`. Put `{{ csrf_field() }}` inside each form, and read fields with `request.input("title")`. Scripts send the value of the `__Host-XSRF-TOKEN` cookie in an `X-CSRF-TOKEN` header. A route called with a bearer token or a signed webhook opts out with `.without_csrf()`. Set the `APP_KEY` environment variable to the output of `security:key` so that tokens are signed.
 
 The session and CSRF cookies are HTTPS-only. Chrome and Edge also accept them on `http://localhost`; for other plain-HTTP setups, set `cookie.secure = false` in `config/session.toml`.
