@@ -6,7 +6,9 @@
 //! - Nothing is looked up until something asks who the request is.
 //! - Every failed login is the same failure.
 //! - Password guessing is limited.
+//! - What somebody may do comes from the roles their account holds.
 
+mod access;
 mod password;
 mod throttle;
 
@@ -17,6 +19,7 @@ use lynx_security::{CsrfExempt, RateLimiter};
 use lynx_session::Sessions;
 use serde::Serialize;
 
+pub use access::{AUTHORIZATION_DECISION, Access, Authorizer, Decision, Permission, Role};
 pub use password::Passwords;
 pub use throttle::Throttle;
 

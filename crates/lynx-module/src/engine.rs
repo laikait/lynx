@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use lynx_auth::{Auth, NoUsers, Passwords, Throttle};
+use lynx_auth::{Access, Auth, Authorizer, NoUsers, Passwords, Role, Throttle};
 use lynx_console::Commands;
 use lynx_core::{Config, Error, Filters, Hooks, RequestContext, Result, ServiceBuilder, Services};
 use lynx_database::Connections;
@@ -164,6 +164,8 @@ impl Engine {
                 },
             ))
         });
+        let access = access(&mut contexts)?;
+        builder.singleton(move |b| Authorizer::new(access, b.get::<Filters>()?));
         for context in &mut contexts {
             for declare in context.services.drain(..) {
                 declare(&mut builder)?;
@@ -262,6 +264,18 @@ impl Engine {
             }
         }
 
+        // Every capability a route asks for must exist, or it would refuse
+        // everybody. Checked once every module has declared its own.
+        let authorizer = services.get::<Authorizer>()?;
+        for route in &routes {
+            if let Some(unknown) = route.can.iter().find(|c| !authorizer.has_capability(c)) {
+                return Err(Error::boot(format!(
+                    "route {} {} (module {}): nothing declares the capability \"{unknown}\"",
+                    route.method, route.path, route.module
+                )));
+            }
+        }
+
         // Every function that names services gets them now, or the boot fails.
         let routes = routes
             .into_iter()
@@ -316,11 +330,16 @@ impl Engine {
                             return Ok(None);
                         }
                         let (auth, ctx) = (auth.clone(), request.ctx.clone());
+                        let (authorizer, can) = (authorizer.clone(), route.can.clone());
                         Ok(Some(Box::pin(async move {
-                            if auth.check(&ctx).await? {
-                                return Ok(());
+                            let identity = auth.identity(&ctx).await?;
+                            if identity.is_guest() {
+                                return Err(Error::http(401, "You need to be logged in."));
                             }
-                            Err(Error::http(401, "You need to be logged in."))
+                            for capability in can {
+                                authorizer.authorize(&ctx, &identity, capability).await?;
+                            }
+                            Ok(())
                         })))
                     })),
             ),
@@ -331,6 +350,25 @@ impl Engine {
             modules: info,
         })
     }
+}
+
+fn access(contexts: &mut [ModuleContext]) -> Result<Access> {
+    let mut access = Access::default();
+    for context in contexts {
+        let module = context.id;
+        for (name, description) in context.capabilities.drain(..) {
+            access.capability(module, &name, &description)?;
+        }
+        for (name, grants, inherits) in context.roles.drain(..) {
+            let role = Role {
+                module,
+                grants,
+                inherits,
+            };
+            access.role(module, &name, role)?;
+        }
+    }
+    Ok(access)
 }
 
 fn user_provider(contexts: &[ModuleContext]) -> Result<Option<Users>> {

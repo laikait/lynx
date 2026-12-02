@@ -2,7 +2,6 @@ use std::future::Future;
 use std::sync::Arc;
 
 use lynx_auth::UserProvider;
-
 use lynx_console::{Command, Commands, Input};
 use lynx_core::{Binder, Filters, HookKey, Hooks, Inject, RequestContext, Result, ServiceBuilder, Services, binder};
 use lynx_http::{Request, Response};
@@ -52,6 +51,8 @@ pub struct ModuleContext {
     pub(crate) embedded: Embedded,
     pub(crate) services: Deferred<ServiceBuilder>,
     pub(crate) users: Option<Users>,
+    pub(crate) capabilities: Vec<(String, String)>,
+    pub(crate) roles: Vec<(String, Vec<String>, Vec<String>)>,
     pub(crate) routes: Routes,
     pub(crate) commands: CommandDeclarations,
     pub(crate) slots: Vec<SlotDeclaration>,
@@ -70,6 +71,8 @@ impl ModuleContext {
             embedded: Embedded::default(),
             services: Vec::new(),
             users: None,
+            capabilities: Vec::new(),
+            roles: Vec::new(),
             routes: Vec::new(),
             commands: Vec::new(),
             slots: Vec::new(),
@@ -117,6 +120,20 @@ impl ModuleContext {
     /// module may.
     pub fn user_provider<P: UserProvider>(&mut self) -> &mut Self {
         self.users = Some(users::<P>);
+        self
+    }
+
+    /// Declares something that can be allowed, such as `invoice.void`.
+    pub fn capability(&mut self, name: &str, description: &str) -> &mut Self {
+        self.capabilities.push((name.to_owned(), description.to_owned()));
+        self
+    }
+
+    /// Declares a role. `grants` are capabilities, `invoice.*` or `*`; the role
+    /// also gets everything the roles in `inherits` grant.
+    pub fn role(&mut self, name: &str, grants: &[&str], inherits: &[&str]) -> &mut Self {
+        let owned = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        self.roles.push((name.to_owned(), owned(grants), owned(inherits)));
         self
     }
 

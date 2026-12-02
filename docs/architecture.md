@@ -323,7 +323,22 @@ Differences from LPHP:
 - Login logs the visitor in and goes to `/account`; it does not return to the page first asked for. A browser refused with 401 sees a plain error, not the login page.
 - Accounts passwords need 8 characters. There is no `auth:hash` command, since `accounts:create` stores the account itself.
 
-Not yet: capabilities and roles, API tokens, password reset, email verification, two-factor and social login.
+Not yet: API tokens, password reset, email verification, two-factor and social login.
+
+### Capabilities and roles
+
+LPHP's model: a module declares capabilities and roles, a role grants capabilities, `name.*` or `*` and may inherit other roles, and an identity carries role names. A route takes `.can("invoice.void")`, which implies a login; several all apply. A guest gets 401, an account without the capability 403. `Authorizer` answers the same question in code, about a particular record with `allows_on` and `authorize_on`. An `authorization.decision` filter may refuse what the roles allow; it is not asked about what they refuse, and the value it gets can only be turned into a refusal. A route or a check naming an undeclared capability, a name declared twice, an unknown inherited role and roles inheriting each other are errors; all but the check in code stop the boot. `auth:access` lists what is declared.
+
+`Accounts` keeps the roles an account holds in `account_roles`, with `accounts:grant` and `accounts:revoke`, and declares `admin`, which grants `*`. A change applies from the next request.
+
+Differences from LPHP:
+
+- The declarations are `m.capability` and `m.role`, and the route method is `.can`.
+- Roles have no description.
+- Every authorization check is asynchronous.
+- Roles cannot be created or given capabilities in the database, only assigned.
+- Guests hold no roles; there is no setting to give them some.
+- Templates have no `can` function: a handler or slot data function decides what to show.
 
 ### Rate limits
 
@@ -353,7 +368,7 @@ Differences from LPHP:
 
 | Area | Missing |
 |---|---|
-| Security | Capabilities and roles, API tokens, password reset, two-factor and social login, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
+| Security | Database-managed roles, guest roles, API tokens, password reset, two-factor and social login, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | Drivers other than SQLite; savepoints, isolation levels, retries; joins, grouping, aggregates, `whereIn`, upsert; foreign keys and `alter` in the schema builder; capability table |
 | Migrations | `--pretend` for seeders; a lock for databases that need one |
 | HTTP | TLS, `X-Forwarded-Host`, base path, typed request bodies, files, multipart, streaming, assets, maintenance mode, request id headers |

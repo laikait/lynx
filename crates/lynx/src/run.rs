@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lynx_auth::Authorizer;
 use lynx_console::{Commands, Input};
 use lynx_core::{Config, Error, Result, Services};
 use lynx_database::{Connections, Database};
@@ -78,6 +79,7 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
         migrations,
         seeders,
         modules,
+        services,
         ..
     } = booted;
 
@@ -199,7 +201,11 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
             async move {
                 for route in http.router().routes() {
                     let name = route.name.as_deref().unwrap_or("-");
-                    let access = if route.auth { "login" } else { "public" };
+                    let access = match (route.can.is_empty(), route.auth) {
+                        (false, _) => route.can.join("+"),
+                        (true, true) => "login".to_owned(),
+                        (true, false) => "public".to_owned(),
+                    };
                     let exempt = if route.csrf { "" } else { "  (no CSRF check)" };
                     let limited = match &route.rate_limit {
                         Some(Ok(limit)) => format!("  ({} per {}s)", limit.attempts, limit.window.as_secs()),
@@ -214,6 +220,28 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
             }
         })?
         .describe("List routes.");
+
+    let authorizer = services.get::<Authorizer>()?;
+    commands
+        .add("auth:access", ENGINE, move |_: Input| {
+            let authorizer = authorizer.clone();
+            async move {
+                println!("Capabilities");
+                for (name, permission) in authorizer.permissions() {
+                    println!("  {name:<24} {:<14} {}", permission.module, permission.description);
+                }
+                println!("Roles");
+                for (name, role) in authorizer.roles() {
+                    let mut grants = role.grants.join(", ");
+                    if !role.inherits.is_empty() {
+                        grants.push_str(&format!("  (inherits {})", role.inherits.join(", ")));
+                    }
+                    println!("  {name:<24} {:<14} {grants}", role.module);
+                }
+                Ok(())
+            }
+        })?
+        .describe("List capabilities and roles.");
 
     commands
         .add("module:list", ENGINE, move |_: Input| {

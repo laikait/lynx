@@ -62,6 +62,8 @@ pub struct Route<H> {
     pub csrf: bool,
     /// Off unless the route asks: somebody must be logged in.
     pub auth: bool,
+    /// Capabilities the caller must hold, all of them.
+    pub can: Vec<&'static str>,
     /// Per client address. An unreadable one keeps its text, to stop the boot.
     pub rate_limit: Option<std::result::Result<Limit, String>>,
     constraints: HashMap<String, String>,
@@ -77,6 +79,7 @@ impl<H> Route<H> {
             handler,
             csrf: true,
             auth: false,
+            can: Vec::new(),
             rate_limit: None,
             constraints: HashMap::new(),
         }
@@ -92,6 +95,7 @@ impl<H> Route<H> {
             module: self.module,
             csrf: self.csrf,
             auth: self.auth,
+            can: self.can,
             rate_limit: self.rate_limit,
             constraints: self.constraints,
         })
@@ -105,6 +109,14 @@ impl<H> Route<H> {
     /// Refuses anybody not logged in, with a 401.
     pub fn auth(&mut self) -> &mut Self {
         self.auth = true;
+        self
+    }
+
+    /// Refuses anybody without this capability: a 401 for a guest, a 403 for
+    /// somebody logged in. Implies `auth`.
+    pub fn can(&mut self, capability: &'static str) -> &mut Self {
+        self.auth = true;
+        self.can.push(capability);
         self
     }
 

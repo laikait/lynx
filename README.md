@@ -69,6 +69,17 @@ CSRF protection is on for every `POST`, `PUT`, `PATCH` and `DELETE`. Put `{{ csr
 The session and CSRF cookies are HTTPS-only. Chrome and Edge also accept them on `http://localhost`; for other plain-HTTP setups, set `cookie.secure = false` in `config/session.toml`.
 To require a login, add `.auth()` to a route; anybody else gets a 401. A handler takes `auth: Arc<Auth>` and calls `auth.identity(&request.ctx)`. Log in with `auth.attempt(&request.ctx, login, password)` and out with `auth.logout(&request.ctx)`. `modules/Accounts` keeps accounts in the database and has the pages at `/login` and `/account`. To keep users somewhere else, implement `UserProvider` on a service, name it with `m.user_provider::<Service>()` and disable `Accounts`.
 
+To require more than a login, a module declares capabilities and roles, and a route asks for one:
+
+```rust
+m.capability("invoice.void", "Cancel an invoice.")
+    .role("accountant", &["invoice.*"], &["clerk"]); // plus whatever "clerk" grants
+
+r.post("/invoices/{id}/void", void).can("invoice.void");
+```
+
+A guest gets a 401 and an account without the capability a 403. A route asking for a capability nothing declares stops the application. Give accounts their roles with `accounts:grant you@example.com accountant` and take them back with `accounts:revoke`; `Accounts` declares one role, `admin`, which holds everything. `auth:access` lists capabilities and roles. For a decision about one record, call `authorizer.authorize_on(&ctx, &identity, "invoice.void", invoice)` and add an `AUTHORIZATION_DECISION` filter that may call `decision.refuse()`.
+
 Password guessing is limited without any setup: 5 failures for one account from one address in 15 minutes, 30 failures from one address in 15 minutes, and 100 failures for one account in an hour, each answered past the limit with a 429. Change them with `throttle.per_login_ip`, `throttle.per_ip` and `throttle.per_login` in `config/auth.toml`. To limit a route per client address, add `.rate_limit("60/1m")`. Counts are kept in memory.
 
 Behind a reverse proxy, list it in `config/http.toml`, for example `trusted_proxies = ["10.0.0.0/8"]`. Without that every visitor appears to be the proxy and shares its limits.

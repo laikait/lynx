@@ -1,22 +1,25 @@
 //! Accounts kept in the database, with pages to log in and out. The engine knows
-//! nothing about them beyond the `UserProvider` implemented here.
+//! nothing about them beyond the `UserProvider` implemented here. Which roles
+//! exist is declared by modules; which of them an account holds is stored here.
 
 use std::io::IsTerminal;
 use std::sync::Arc;
 
 use lynx::{
-    Account, Auth, BoxFuture, Connections, Error, Identity, Input, ModuleContext, Passwords, Query, Request,
-    RequestContext, Response, Result, Row, Sessions, UserProvider, Value, Views,
+    Account, Auth, Authorizer, BoxFuture, Connections, Error, Identity, Input, ModuleContext, Passwords, Query,
+    Request, RequestContext, Response, Result, Row, Sessions, UserProvider, Value, Views,
 };
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
 const TABLE: &str = "accounts";
+const ROLES: &str = "account_roles";
 const MINIMUM_PASSWORD: usize = 8;
 
 pub struct Accounts {
     connections: Arc<Connections>,
     passwords: Arc<Passwords>,
+    authorizer: Arc<Authorizer>,
 }
 
 // Logins are matched without regard to case or surrounding space.
@@ -44,10 +47,64 @@ fn account(row: &Row) -> Result<Account> {
     })
 }
 
+fn id_of(account: &Account) -> Result<i64> {
+    account.identity.id.parse().map_err(Error::internal)
+}
+
 impl Accounts {
     async fn first(&self, query: Query) -> Result<Option<Account>> {
         let mut db = self.connections.get(None)?;
-        query.first(&mut db).await?.as_ref().map(account).transpose()
+        let Some(mut found) = query.first(&mut db).await?.as_ref().map(account).transpose()? else {
+            return Ok(None);
+        };
+        let held = Query::table(ROLES)
+            .select(&["role"])
+            .filter("account_id", "=", id_of(&found)?)
+            .order_by("role")
+            .get(&mut db)
+            .await?;
+        found.identity.roles = held
+            .iter()
+            .map(|row| row.text("role").map(str::to_owned))
+            .collect::<Result<_>>()?;
+        Ok(Some(found))
+    }
+
+    // The account of that login, which has to exist.
+    async fn existing(&self, login: &str) -> Result<Account> {
+        let login = normalised(login);
+        self.by_login(&login)
+            .await?
+            .ok_or_else(|| Error::internal(format!("there is no account \"{login}\"")))
+    }
+
+    /// Gives an account a role. It applies from the next request.
+    pub async fn grant(&self, login: &str, role: &str) -> Result<()> {
+        if !self.authorizer.has_role(role) {
+            return Err(Error::internal(format!("nothing declares the role \"{role}\"")));
+        }
+        let account = self.existing(login).await?;
+        if account.identity.roles.iter().any(|held| held == role) {
+            return Ok(());
+        }
+        let row = vec![("account_id", id_of(&account)?.into()), ("role", role.into())];
+        let mut db = self.connections.get(None)?;
+        Query::table(ROLES).insert(&mut db, row).await.map(drop)
+    }
+
+    /// Takes a role away, whether or not anything still declares it.
+    pub async fn revoke(&self, login: &str, role: &str) -> Result<()> {
+        let account = self.existing(login).await?;
+        let mut db = self.connections.get(None)?;
+        let query = Query::table(ROLES)
+            .filter("account_id", "=", id_of(&account)?)
+            .filter("role", "=", role);
+        if query.delete(&mut db).await? == 0 {
+            return Err(Error::internal(format!(
+                "that account does not have the role \"{role}\""
+            )));
+        }
+        Ok(())
     }
 
     async fn hashed(&self, password: &str) -> Result<String> {
@@ -97,9 +154,7 @@ impl Accounts {
 
     async fn change(&self, login: &str, changes: Vec<(&str, Value)>) -> Result<()> {
         let login = normalised(login);
-        if self.by_login(&login).await?.is_none() {
-            return Err(Error::internal(format!("there is no account \"{login}\"")));
-        }
+        self.existing(&login).await?;
         let mut db = self.connections.get(None)?;
         let query = Query::table(TABLE).filter("login", "=", login);
         query.update(&mut db, changes).await.map(drop)
@@ -146,10 +201,13 @@ pub fn module(m: &mut ModuleContext) {
             Ok(Accounts {
                 connections: b.get::<Connections>()?,
                 passwords: b.get::<Passwords>()?,
+                authorizer: b.get::<Authorizer>()?,
             })
         });
     });
     m.user_provider::<Accounts>();
+    // Everything any module declares. Given only on purpose, with accounts:grant.
+    m.role("admin", &["*"], &[]);
 
     m.routes(|r| {
         r.get("/login", form).name("login");
@@ -172,6 +230,14 @@ pub fn module(m: &mut ModuleContext) {
         c.add("accounts:restore", restore)?
             .describe("Let a suspended account be used again.")
             .argument("login", true);
+        c.add("accounts:grant", grant)?
+            .describe("Give an account a role.")
+            .argument("login", true)
+            .argument("role", true);
+        c.add("accounts:revoke", revoke)?
+            .describe("Take a role away from an account.")
+            .argument("login", true)
+            .argument("role", true);
         Ok(())
     });
 
@@ -243,6 +309,20 @@ async fn suspend(input: Input, accounts: Arc<Accounts>) -> Result<()> {
     let login = input.required("login")?;
     accounts.set_active(login, false).await?;
     println!("suspended {}", normalised(login));
+    Ok(())
+}
+
+async fn grant(input: Input, accounts: Arc<Accounts>) -> Result<()> {
+    let (login, role) = (input.required("login")?, input.required("role")?);
+    accounts.grant(login, role).await?;
+    println!("{} now has the role {role}", normalised(login));
+    Ok(())
+}
+
+async fn revoke(input: Input, accounts: Arc<Accounts>) -> Result<()> {
+    let (login, role) = (input.required("login")?, input.required("role")?);
+    accounts.revoke(login, role).await?;
+    println!("{} no longer has the role {role}", normalised(login));
     Ok(())
 }
 
