@@ -340,6 +340,34 @@ Differences from LPHP:
 - Guests hold no roles; there is no setting to give them some.
 - Templates have no `can` function: a handler or slot data function decides what to show.
 
+### Validation
+
+LPHP's schemas, in `lynx-schema`, which knows nothing about HTTP. A `Schema` is a set of typed fields; it converts a value only where there is one reading of it, drops undeclared keys, applies defaults and collects every problem by path. `validate` returns the cleaned value or the problems, `deserialize` the same into a type with `serde`, and `request.read` does that for a form or JSON body. The failure is `Error::Invalid`, which the pipeline answers with a 400: `fields` in the JSON document, one line in the plain one. Neither repeats what was sent. At most 100 problems are listed.
+
+Differences from LPHP:
+
+- A constraint that cannot apply to a type does not compile. A bad pattern, a repeated field or a default that breaks its own rules panics where the schema is declared; keep schemas in a `LazyLock`.
+- Bounds are Rust ranges, a pattern must match the whole value and needs a description of what is expected.
+- `trim()` is new, and is opt-in.
+- In a form, a blank box counts as absent, and a list takes every value of its name or `name[]`. Forms have no nested objects.
+- A list longer than its `size` allows is refused without checking its items.
+- There is no `serialize` (a Rust type already fixes what goes out), no `describe` (so no `expected` block in the 400), and no schema name.
+- Only bodies are read by `request.read`; the query string and route parameters are not.
+
+### Repositories and pagination
+
+A repository is a service with methods named after what the module does, as in LPHP, which publishes no `find` or `save` on its base class. Here there is no base class at all: `Query` is the plumbing. Rows are read into a type with `serde` by column name (`Row::read`, `get_as`, `first_as`); a 0 or 1 may be read as a `bool`.
+
+`page` is LPHP's numbered page: an offset and a count on every request. `cursor` is its keyset walk: the query's order with the key last, forwards and back, with the first order column bounded separately so that an index is used. A cursor carries the order it was made for; a malformed one, or one for another order, is `Error::Invalid` and so a 400. It is not signed: it only moves a read position within the query's own conditions. Order columns must not hold NULL, and want an index.
+
+Differences from LPHP:
+
+- A bad cursor is a 400 without the handler catching anything.
+- Page 0 is page 1.
+- There are no read models: select the columns yourself.
+- There is no `chunk` (loop over `cursor`) or `stream`, and no in-memory data source for testing a repository; use `sqlite::memory:`.
+- `filter_not_in` with an empty list excludes nothing, and on its own does not count as the condition an update or delete requires.
+
 ### Rate limits
 
 Password guessing is limited inside `Auth::verify`, with LPHP's three limits and defaults: `auth.throttle.per_login_ip` (`5/15m`), `per_ip` (`30/15m`) and `per_login` (`100/1h`). Only failures count, a success clears the first, and past a limit the answer is a 429 with `Retry-After` before the password is looked at. `auth.throttle.enabled = false` turns it off, an unreadable limit stops the boot, and `auth.throttled` fires on a refusal. A route takes `.rate_limit("60/1m")`, counted per route and client address before the CSRF check, and a refusal adds the `RateLimit-*` headers. Code of its own can use the `RateLimiter` service.
@@ -369,14 +397,15 @@ Differences from LPHP:
 | Area | Missing |
 |---|---|
 | Security | Database-managed roles, guest roles, API tokens, password reset, two-factor and social login, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
-| Database | Drivers other than SQLite; savepoints, isolation levels, retries; joins, grouping, aggregates, `whereIn`, upsert; foreign keys and `alter` in the schema builder; capability table |
+| Database | Drivers other than SQLite; savepoints, isolation levels, retries; joins, grouping, aggregates other than a count, upsert; foreign keys and `alter` in the schema builder; capability table |
 | Migrations | `--pretend` for seeders; a lock for databases that need one |
-| HTTP | TLS, `X-Forwarded-Host`, base path, typed request bodies, files, multipart, streaming, assets, maintenance mode, request id headers |
+| HTTP | TLS, `X-Forwarded-Host`, base path, files, multipart, streaming, assets, maintenance mode, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
 | Observability | Request ids, profiling, query diagnostics |
-| Models | Repository base, models, read models, validation |
+| Models | Models, change tracking, relations, read models |
+| Validation | Describing a schema, query strings, files |
 
 ### Benchmarks
 

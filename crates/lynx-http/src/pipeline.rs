@@ -4,7 +4,7 @@ use std::sync::Arc;
 use futures_util::FutureExt;
 use http::StatusCode;
 use http::header::{ALLOW, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE};
-use lynx_core::{Bound, BoxFuture, Error, Filters, HookKey, Hooks, RequestContext, Result};
+use lynx_core::{Bound, BoxFuture, Error, Filters, HookKey, Hooks, Invalid, RequestContext, Result};
 use lynx_routing::{Match, Route, Router};
 
 use crate::{Cookies, Request, Response, SecurityHeaders, TrustedProxies};
@@ -169,6 +169,7 @@ impl HttpApp {
         let (status, message) = match &error {
             Error::Http { status, message } => (*status, message.clone()),
             Error::Throttled { .. } => (429, "Too many requests. Try again later.".to_owned()),
+            Error::Invalid(_) => (400, "The request could not be processed.".to_owned()),
             _ => {
                 tracing::error!(request = ctx.id(), %error, "request failed");
                 (500, "Internal Server Error".to_owned())
@@ -180,7 +181,10 @@ impl HttpApp {
                 tracing::error!(request = ctx.id(), %error, "request.failed listener failed");
             }
         }
-        let mut response = document(status, &message, json);
+        let mut response = match &error {
+            Error::Invalid(problems) => invalid(&message, problems, json),
+            _ => document(status, &message, json),
+        };
         if let Error::Throttled { retry_after, limit } = error {
             let headers = &mut response.headers;
             headers.insert(RETRY_AFTER, retry_after.into());
@@ -204,6 +208,20 @@ impl HttpApp {
             }
         }
     }
+}
+
+// A 400 that says what is wrong with each field.
+fn invalid(message: &str, problems: &Invalid, json: bool) -> Response {
+    let status = StatusCode::BAD_REQUEST;
+    if json {
+        let body = serde_json::json!({
+            "status": status.as_u16(), "title": "Bad Request", "message": message, "fields": problems.fields(),
+        });
+        if let Ok(response) = Response::json(&body) {
+            return response.with_status(status);
+        }
+    }
+    Response::text(format!("400 {message}\n{problems}")).with_status(status)
 }
 
 pub(crate) fn document(status: u16, message: &str, json: bool) -> Response {

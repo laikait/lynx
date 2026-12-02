@@ -9,10 +9,17 @@
 <button>Add note</button>
 </form>
 <ul>
-{% for note in notes %}
+{% for note in notes.items %}
 <li><a href="/notes/{{ note.id }}">{{ note.title }}</a></li>
 {% else %}
 <li>No notes yet.</li>
 {% endfor %}
 </ul>
+{% if notes.pages > 1 %}
+<nav aria-label="Pages">
+{% if notes.page > 1 %}<a href="/notes?page={{ notes.page - 1 }}">Newer</a>{% endif %}
+Page {{ notes.page }} of {{ notes.pages }}
+{% if notes.page < notes.pages %}<a href="/notes?page={{ notes.page + 1 }}">Older</a>{% endif %}
+</nav>
+{% endif %}
 {% endblock %}

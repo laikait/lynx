@@ -4,7 +4,10 @@ use bytes::Bytes;
 use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, SET_COOKIE};
 use http::{HeaderMap, Method, StatusCode};
 use lynx_core::{Error, RequestContext, Result};
+use lynx_schema::Schema;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::{Cookie, Cookies};
 
@@ -58,18 +61,59 @@ impl Request {
             .ok_or_else(Error::not_found)
     }
 
+    /// The first value of that name in the query string.
+    pub fn query_value(&self, name: &str) -> Option<String> {
+        form_urlencoded::parse(self.query.as_deref()?.as_bytes())
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    }
+
+    // The media type of the body, without parameters, in lower case.
+    fn media_type(&self) -> Option<String> {
+        let kind = self.headers.get(CONTENT_TYPE)?.to_str().ok()?;
+        Some(kind.split(';').next().unwrap_or(kind).trim().to_ascii_lowercase())
+    }
+
+    fn is_form(&self) -> bool {
+        self.media_type()
+            .is_some_and(|kind| kind == "application/x-www-form-urlencoded")
+    }
+
+    fn is_json(&self) -> bool {
+        self.media_type().is_some_and(|kind| {
+            kind == "application/json" || kind.starts_with("application/") && kind.ends_with("+json")
+        })
+    }
+
     /// A field of a submitted form: the first of that name in an
     /// `application/x-www-form-urlencoded` body. The query string is not looked
     /// at, and multipart bodies are not read yet.
     pub fn input(&self, name: &str) -> Option<String> {
-        let kind = self.headers.get(CONTENT_TYPE)?.to_str().ok()?;
-        let kind = kind.split(';').next().unwrap_or(kind).trim();
-        if !kind.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        if !self.is_form() {
             return None;
         }
         form_urlencoded::parse(&self.body)
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.into_owned())
+    }
+
+    /// The body, form or JSON, as data for `schema`, not yet validated. No body
+    /// is an empty object, and a body of another kind is a 415.
+    pub fn data(&self, schema: &Schema) -> Result<Value> {
+        if !self.body.is_empty() && self.is_json() {
+            return serde_json::from_slice(&self.body).map_err(|_| Error::http(400, "The body is not valid JSON."));
+        }
+        if !self.body.is_empty() && !self.is_form() {
+            return Err(Error::http(415, "Send a form or JSON."));
+        }
+        let pairs: Vec<(String, String)> = form_urlencoded::parse(&self.body).into_owned().collect();
+        Ok(schema.form(&pairs))
+    }
+
+    /// The body, checked against `schema`. [`Error::Invalid`] says what is
+    /// wrong with it; left to `?`, that is a 400.
+    pub fn read<T: DeserializeOwned>(&self, schema: &Schema) -> Result<T> {
+        schema.deserialize(&self.data(schema)?)
     }
 
     pub fn cookie(&self, name: &str) -> Option<String> {

@@ -25,6 +25,7 @@ dependencies = [
  "module-accounts",
  "module-notes",
  "module-shared",
+ "serde",
  "serde_json",
  "tokio",
 ]
@@ -811,6 +812,7 @@ dependencies = [
  "lynx-migration",
  "lynx-module",
  "lynx-routing",
+ "lynx-schema",
  "lynx-security",
  "lynx-session",
  "lynx-template",
@@ -859,7 +861,9 @@ dependencies = [
 name = "lynx-database"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "lynx-core",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",
@@ -878,6 +882,7 @@ dependencies = [
  "hyper-util",
  "lynx-core",
  "lynx-routing",
+ "lynx-schema",
  "percent-encoding",
  "serde",
  "serde_json",
@@ -920,6 +925,16 @@ dependencies = [
  "percent-encoding",
  "regex",
  "unicode-normalization",
+]
+
+[[package]]
+name = "lynx-schema"
+version = "0.1.0"
+dependencies = [
+ "lynx-core",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

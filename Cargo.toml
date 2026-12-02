@@ -13,6 +13,7 @@ publish = false
 lynx = { path = "crates/lynx" }
 lynx-build = { path = "crates/lynx-build" }
 lynx-core = { path = "crates/lynx-core" }
+lynx-schema = { path = "crates/lynx-schema" }
 lynx-routing = { path = "crates/lynx-routing" }
 lynx-console = { path = "crates/lynx-console" }
 lynx-database = { path = "crates/lynx-database" }

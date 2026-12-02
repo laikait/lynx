@@ -135,6 +135,20 @@ async fn the_notes_form_carries_the_token_its_cookie_holds_and_submits() {
     // The browser's token is still good, so it is not replaced.
     assert_eq!(set(&back, NAME), None);
 
+    // A blank title is a message too, naming the field.
+    let blank = Send {
+        cookie: Some(format!("{NAME}={token}; session={session}")),
+        form: Some(format!("_token={token}&title=++")),
+        ..Send::default()
+    };
+    assert_eq!(blank.to(&booted, Method::POST, "/notes").await.status, 303);
+    let shown = Send {
+        cookie: Some(format!("{NAME}={token}; session={session}")),
+        ..Send::default()
+    };
+    let shown = shown.to(&booted, Method::GET, "/notes").await;
+    assert!(body(&shown).contains("title is required"));
+
     // The same title again is a message, not a failure.
     let again = Send {
         cookie: Some(format!("{NAME}={token}; session={session}")),

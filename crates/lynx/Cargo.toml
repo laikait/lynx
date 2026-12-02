@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 lynx-core.workspace = true
+lynx-schema.workspace = true
 lynx-routing.workspace = true
 lynx-console.workspace = true
 lynx-database.workspace = true

@@ -64,6 +64,31 @@ The application refuses to start if one is not registered. To put a block on eve
 
 For sessions, take `sessions: Arc<Sessions>` and call `let session = sessions.open(&request.ctx).await?`, then `get`, `set`, `flash` or `invalidate`. Run `migrate` first. Run `session:gc` periodically to delete expired sessions.
 
+To check what arrives, declare a schema and read the body into a type of your own:
+
+```rust
+#[derive(Deserialize)]
+struct NewNote { title: String }
+
+static NEW_NOTE: LazyLock<Schema> =
+    LazyLock::new(|| Schema::new().field(Field::string("title").trim().length(1..=200)));
+
+let note: NewNote = request.read(&NEW_NOTE)?; // a form or JSON
+```
+
+Fields are `string`, `int`, `float`, `bool`, `object`, `list` and `collection`, required unless marked `optional()` or given a `default(..)`, and `nullable()` allows null. Constrain them with `length`, `range`, `size`, `pattern`, `one_of` and `check("an email address", |v| ..)`. Undeclared keys are dropped. Left to `?`, bad input is a 400 listing every problem by field; a handler showing a form again matches `Err(Error::Invalid(problems))` instead. In a form, a box left blank counts as absent. Outside a request, use `schema.deserialize(&json_value)`.
+
+A repository is an ordinary service whose methods you name, like `Notes`; there is no base class. Queries read straight into your types with `get_as` and `first_as`, and paginate two ways:
+
+```rust
+// Numbered pages with a total.
+Query::table("notes").order_by_desc("id").page(&mut db, page, 25).await?.read::<Note>()
+// By cursor: no total, but as fast deep into a large table as at the start.
+Query::table("notes").order_by_desc("id").cursor(&mut db, 25, cursor).await?.read::<Note>()
+```
+
+`request.query_value("page")` reads the query string. There are also `count`, `exists`, `column`, `value`, `filter_in`, `filter_null`, `insert_id` and `insert_many`.
+
 CSRF protection is on for every `POST`, `PUT`, `PATCH` and `DELETE`. Put `{{ csrf_field() }}` inside each form, and read fields with `request.input("title")`. Scripts send the value of the `__Host-XSRF-TOKEN` cookie in an `X-CSRF-TOKEN` header. A route called with a bearer token or a signed webhook opts out with `.without_csrf()`. Set the `APP_KEY` environment variable to the output of `security:key` so that tokens are signed.
 
 The session and CSRF cookies are HTTPS-only. Chrome and Edge also accept them on `http://localhost`; for other plain-HTTP setups, set `cookie.secure = false` in `config/session.toml`.

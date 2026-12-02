@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// One error type for the engine, so callers can handle framework failures as a group.
@@ -10,6 +11,9 @@ pub enum Error {
     /// A 429: the caller may try again in `retry_after` seconds. `limit` is the
     /// number allowed, for the limits a client is told about.
     Throttled { retry_after: u64, limit: Option<u32> },
+    /// Data from outside that does not have the shape asked for. A 400, and the
+    /// client is told what is wrong with it.
+    Invalid(Invalid),
     /// Anything else. The message is logged, never sent to a client.
     Internal(String),
 }
@@ -43,9 +47,54 @@ impl fmt::Display for Error {
             Self::Boot(message) => write!(f, "boot failed: {message}"),
             Self::Http { status, message } => write!(f, "{status} {message}"),
             Self::Throttled { retry_after, .. } => write!(f, "429 retry after {retry_after}s"),
+            Self::Invalid(problems) => problems.fmt(f),
             Self::Internal(message) => f.write_str(message),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// What is wrong with some data, by the path of each field, such as
+/// `contacts.2.email`. The messages are safe to show whoever sent it, and never
+/// repeat what was sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Invalid(BTreeMap<String, Vec<String>>);
+
+impl Invalid {
+    pub fn add(&mut self, field: &str, message: impl Into<String>) {
+        self.0.entry(field.to_owned()).or_default().push(message.into());
+    }
+
+    pub fn fields(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.0
+    }
+
+    /// The number of messages.
+    pub fn len(&self) -> usize {
+        self.0.values().map(Vec::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// One line: `age must be at least 18; name is required`.
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut separator = "";
+        for (field, messages) in &self.0 {
+            for message in messages {
+                f.write_str(separator)?;
+                separator = "; ";
+                // An empty path is the data as a whole.
+                if !field.is_empty() {
+                    write!(f, "{field} ")?;
+                }
+                f.write_str(message)?;
+            }
+        }
+        Ok(())
+    }
+}
