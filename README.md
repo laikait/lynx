@@ -12,7 +12,7 @@ Needs Rust 1.94 or newer. Cargo downloads, build output and temp files are kept 
 . .\scripts\env.ps1      # Bash: source scripts/env.sh
 ```
 
-On a machine without an `E:` drive, change the paths in `scripts/` and `.cargo/config.toml`.
+On a machine without an `E:` drive, change the paths in `scripts/` or skip that step. A `.cargo/config.toml` of your own can set the same folders for an editor's Cargo; it is not part of the repository.
 
 ## Run it
 

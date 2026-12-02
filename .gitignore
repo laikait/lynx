@@ -1,1 +1,3 @@
 /target
+# Local Cargo settings: paths differ from machine to machine.
+/.cargo/config.toml

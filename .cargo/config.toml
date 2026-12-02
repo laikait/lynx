@@ -1,8 +1,0 @@
-# Applies even when scripts/env.ps1 has not been sourced (for example, an editor's cargo).
-# CARGO_HOME cannot be set from here; use the script for that.
-[build]
-target-dir = "E:/ClaudeTemp/lynx/target"
-
-[env]
-TEMP = { value = "E:/ClaudeTemp/lynx/tmp", force = true }
-TMP = { value = "E:/ClaudeTemp/lynx/tmp", force = true }
