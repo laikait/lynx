@@ -199,9 +199,14 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
             async move {
                 for route in http.router().routes() {
                     let name = route.name.as_deref().unwrap_or("-");
+                    let access = if route.auth { "login" } else { "public" };
                     let exempt = if route.csrf { "" } else { "  (no CSRF check)" };
+                    let limited = match &route.rate_limit {
+                        Some(Ok(limit)) => format!("  ({} per {}s)", limit.attempts, limit.window.as_secs()),
+                        _ => String::new(),
+                    };
                     println!(
-                        "{:<7} {:<24} {:<14} {name}{exempt}",
+                        "{:<7} {:<24} {:<14} {access:<7} {name}{exempt}{limited}",
                         route.method, route.path, route.module
                     );
                 }

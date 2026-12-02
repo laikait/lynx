@@ -2,17 +2,18 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use lynx_auth::{Auth, NoUsers, Passwords, Throttle};
 use lynx_console::Commands;
 use lynx_core::{Config, Error, Filters, Hooks, RequestContext, Result, ServiceBuilder, Services};
 use lynx_database::Connections;
-use lynx_http::{HttpApp, RESPONSE_INSTANCE, Response};
+use lynx_http::{HttpApp, RESPONSE_INSTANCE, Response, SecurityHeaders, TrustedProxies};
 use lynx_migration::{Migration, Owned, Seeder};
 use lynx_routing::Router;
-use lynx_security::{Csrf, CsrfExempt};
+use lynx_security::{Csrf, CsrfExempt, RateLimiter, client_key};
 use lynx_session::Sessions;
 use lynx_template::{Slots, Views};
 
-use crate::context::{CommandCollector, FilterCollector, HookCollector, ModuleContext, RouteCollector};
+use crate::context::{CommandCollector, FilterCollector, HookCollector, ModuleContext, RouteCollector, Users};
 use crate::resolve::{Declared, SHARED, order};
 
 type Declare = fn(&mut ModuleContext);
@@ -140,6 +141,29 @@ impl Engine {
         builder.shared(sessions.clone());
         let csrf = Arc::new(Csrf::from_config(&config)?);
         builder.shared(csrf.clone());
+        builder.instance(Passwords::default());
+        let limiter = Arc::new(RateLimiter::default());
+        builder.shared(limiter.clone());
+        let proxies = TrustedProxies::parse(&config.strings("http.trusted_proxies"))?;
+        let throttle = Throttle::from_config(&config)?;
+        let headers = SecurityHeaders::from_config(&config)?;
+        let users = user_provider(&contexts)?;
+        builder.singleton(move |b| {
+            let users = match users {
+                Some(get) => get(b)?,
+                None => Arc::new(NoUsers),
+            };
+            Ok(Auth::new(
+                users,
+                b.get::<Sessions>()?,
+                b.get::<Passwords>()?,
+                b.get::<Hooks>()?,
+                match throttle {
+                    Some(throttle) => Some((throttle, b.get::<RateLimiter>()?)),
+                    None => None,
+                },
+            ))
+        });
         for context in &mut contexts {
             for declare in context.services.drain(..) {
                 declare(&mut builder)?;
@@ -229,6 +253,15 @@ impl Engine {
         builder.shared(filters.clone());
         let services = builder.build()?;
 
+        for route in &routes {
+            if let Some(Err(text)) = &route.rate_limit {
+                return Err(Error::boot(format!(
+                    "route {} {} (module {}): rate limit \"{text}\" cannot be read",
+                    route.method, route.path, route.module
+                )));
+            }
+        }
+
         // Every function that names services gets them now, or the boot fails.
         let routes = routes
             .into_iter()
@@ -257,15 +290,39 @@ impl Engine {
             .collect();
         info.extend(inactive);
 
+        let auth = services.get::<Auth>()?;
         Ok(Booted {
             http: Arc::new(
-                HttpApp::new(router, hooks, filters).guarded(Box::new(move |request, route| {
-                    if route.csrf {
-                        return csrf.check(request);
-                    }
-                    request.ctx.insert(CsrfExempt);
-                    Ok(())
-                })),
+                HttpApp::new(router, hooks, filters)
+                    .trusting(proxies)
+                    .sending(headers)
+                    .guarded(Box::new(move |request, route| {
+                        // Before CSRF, so that requests it would refuse are counted too.
+                        if let Some(Ok(limit)) = &route.rate_limit {
+                            let key = format!(
+                                "route:{} {}|{}",
+                                route.method,
+                                route.path,
+                                client_key(request.ctx.client_ip())
+                            );
+                            limiter.attempt(&key, *limit)?;
+                        }
+                        if route.csrf {
+                            csrf.check(request)?;
+                        } else {
+                            request.ctx.insert(CsrfExempt);
+                        }
+                        if !route.auth {
+                            return Ok(None);
+                        }
+                        let (auth, ctx) = (auth.clone(), request.ctx.clone());
+                        Ok(Some(Box::pin(async move {
+                            if auth.check(&ctx).await? {
+                                return Ok(());
+                            }
+                            Err(Error::http(401, "You need to be logged in."))
+                        })))
+                    })),
             ),
             commands,
             services,
@@ -274,6 +331,15 @@ impl Engine {
             modules: info,
         })
     }
+}
+
+fn user_provider(contexts: &[ModuleContext]) -> Result<Option<Users>> {
+    let mut declared = contexts.iter().filter_map(|c| Some((c.id, c.users?)));
+    let first = declared.next();
+    if let (Some((one, _)), Some((other, _))) = (first, declared.next()) {
+        return Err(Error::boot(format!("both {one} and {other} declare a user provider")));
+    }
+    Ok(first.map(|(_, users)| users))
 }
 
 fn check_ids(modules: &[(&'static str, Declare)], disabled: &[String]) -> Result<()> {

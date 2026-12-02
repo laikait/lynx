@@ -262,7 +262,7 @@ Accepted 2026-12-02.
 |---|---|---|
 | 1 | Must modules be installable without recompiling? | No. Compile them in. |
 | 2 | Is SQL Server required in the first release? | Deferred; the adapter trait leaves room for it. |
-| 3 | Must LYNX take over an existing LPHP database? | Assumed no. Revisit before auth is written if there are live LPHP installations. |
+| 3 | Must LYNX take over an existing LPHP database? | No. There are no live LPHP sites (confirmed 2026-12-03). |
 | 4 | Which items in section 7 are in the first release? | Models and repositories, validation, security services. |
 | 5 | Is rewriting Twig templates in MiniJinja acceptable? | Yes. |
 
@@ -287,7 +287,7 @@ Steps 1 to 3 of section 8: the baseline, the core and the thin slice. Step 4, re
 Differences from LPHP:
 
 - Only the database store exists.
-- The cookie is `Secure` unless `session.cookie.secure` is false. LPHP follows the request's scheme, which LYNX cannot know behind a proxy until trusted proxies exist. Chrome and Edge accept it on `http://localhost` and `http://127.0.0.1` (checked); other browsers have not been checked.
+- The cookie is `Secure` unless `session.cookie.secure` is false. LPHP follows the request's scheme, which LYNX learns only from a trusted proxy, and uses only for HSTS. Chrome and Edge accept it on `http://localhost` and `http://127.0.0.1` (checked); other browsers have not been checked.
 - A response with a 5xx status saves nothing.
 - A response that used the session gets `Cache-Control: no-store` unless it set its own.
 - Login uses `regenerate_for_privilege_change()`; there is no `followable` argument.
@@ -305,17 +305,58 @@ Differences from LPHP:
 - The cookie is sent with HTML responses, after a change of session id, and when code asks for the token. LPHP sends it with every response that lacks one, which would put a cookie on every API response.
 - `_token` is read from URL-encoded bodies only. JSON and multipart requests use the header.
 - Whether the cookie is `Secure` is a setting, not read from the request, for the same reason as the session cookie.
-- On an exempt route the request context holds `CsrfExempt`. Nothing acts on it yet: authentication must not take identity from the session there, and until it exists a handler on an exempt route must not trust the session either.
+- On an exempt route the request context holds `CsrfExempt`, and `Auth` then takes no identity from the session. A handler there that reads the session itself must not trust it.
 - There is no `security:check` command; `serve` warns when there is no key.
+
+### Authentication
+
+`lynx-auth` follows LPHP: the engine does not know what a user is, a module implements `UserProvider`, the session holds only the account id and its revision, and the account is read again on every request that asks. A suspended account, or a changed revision, ends access at once. A login gives the session a new id and the CSRF token changes with it; a logout ends the whole session. Every failed login gets the same answer, and a missing account still costs a password hash. A route requires a login with `.auth()`, answered with 401 and `WWW-Authenticate: Bearer`; `route:list` shows which do. Session keys beginning with `_` are reserved, so application code cannot write who is logged in.
+
+`modules/Accounts` is an optional account store with an `accounts` table, `/login`, `/logout`, `/account`, and the commands `accounts:create`, `accounts:password`, `accounts:suspend` and `accounts:restore`.
+
+Differences from LPHP:
+
+- Passwords are hashed with Argon2id on blocking threads, at most one per core at a time.
+- A fresh hash for an old one goes to `UserProvider::rehash`, not to an `auth.rehash` hook: a hook listener cannot reach services yet.
+- A second module declaring a user provider stops the boot.
+- The password is a plain string; there is no `Secret` type.
+- Login logs the visitor in and goes to `/account`; it does not return to the page first asked for. A browser refused with 401 sees a plain error, not the login page.
+- Accounts passwords need 8 characters. There is no `auth:hash` command, since `accounts:create` stores the account itself.
+
+Not yet: capabilities and roles, API tokens, password reset, email verification, two-factor and social login.
+
+### Rate limits
+
+Password guessing is limited inside `Auth::verify`, with LPHP's three limits and defaults: `auth.throttle.per_login_ip` (`5/15m`), `per_ip` (`30/15m`) and `per_login` (`100/1h`). Only failures count, a success clears the first, and past a limit the answer is a 429 with `Retry-After` before the password is looked at. `auth.throttle.enabled = false` turns it off, an unreadable limit stops the boot, and `auth.throttled` fires on a refusal. A route takes `.rate_limit("60/1m")`, counted per route and client address before the CSRF check, and a refusal adds the `RateLimit-*` headers. Code of its own can use the `RateLimiter` service.
+
+The client address is `ctx.client_ip()`. `X-Forwarded-For` is believed only from `http.trusted_proxies` (addresses or CIDR blocks), read from the right as LPHP reads it.
+
+Differences from LPHP:
+
+- Counts are held in memory. They start again on restart, each instance counts on its own, and there is no file, database or Redis store. At most 100,000 keys are held; past that the ones closest to expiring are dropped.
+- A login attempt is counted before the password is checked and given back if it is not a failure, so guesses sent all at once cannot all be checked. As a result, more simultaneous correct logins than a limit allows can be refused.
+- An IPv6 client is counted as its /64 network.
+- An unreadable `trusted_proxies` entry, or a /0 block, stops the boot. LPHP ignores it and reports it in `security:check`.
+- The limit is a method on the route, not route metadata.
+
+### Security headers
+
+Every response, error documents included, gets LPHP's five: `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cross-Origin-Opener-Policy` and `Permissions-Policy`. HTML responses also get LPHP's default Content-Security-Policy. A header a response already has is kept. Settings are `security.headers.csp` (replaces the policy on every response; `""` sends none), `extra` (adds or replaces; an empty value removes), `hsts_days` and `hsts_subdomains`. HSTS is off by default and sent only when a trusted proxy says `X-Forwarded-Proto: https`.
+
+Differences from LPHP:
+
+- The default policy is always sent. LPHP withholds it in debug mode for its debug page, which LYNX does not have.
+- A setting of the wrong type or an unusable header stops the boot. LPHP ignores it.
+- The headers are added by the HTTP layer after the `response.instance` filters, not by a filter. A module changes one by setting it on its response, or through configuration.
 
 ### Not built
 
 | Area | Missing |
 |---|---|
-| Security | Authentication, rate limiting, request size rules per route, security headers, `security:check`. **Not safe to expose.** |
+| Security | Capabilities and roles, API tokens, password reset, two-factor and social login, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | Drivers other than SQLite; savepoints, isolation levels, retries; joins, grouping, aggregates, `whereIn`, upsert; foreign keys and `alter` in the schema builder; capability table |
 | Migrations | `--pretend` for seeders; a lock for databases that need one |
-| HTTP | Trusted proxies, base path, typed request bodies, files, multipart, streaming, assets, maintenance mode, request id headers |
+| HTTP | TLS, `X-Forwarded-Host`, base path, typed request bodies, files, multipart, streaming, assets, maintenance mode, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |

@@ -2,7 +2,7 @@
 
 The Laika Rust framework: LPHP's module-first architecture in Rust.
 
-**Early development. There is no authentication or rate limiting yet, so do not expose it to a network you do not trust.** Design and current gaps: [docs/architecture.md](docs/architecture.md).
+**Early development, not ready for production.** It serves plain HTTP only and has had no security review. Design and current gaps: [docs/architecture.md](docs/architecture.md).
 
 ## Setup
 
@@ -22,6 +22,7 @@ From the project directory:
 cargo run -p app -- migrate
 cargo run -p app -- db:seed --force
 cargo run -p app -- notes:add "Hello"
+cargo run -p app -- accounts:create you@example.com   # asks for a password
 cargo run -p app -- serve                 # http://127.0.0.1:8080/notes
 cargo run -p app                          # list every command
 ```
@@ -66,4 +67,12 @@ For sessions, take `sessions: Arc<Sessions>` and call `let session = sessions.op
 CSRF protection is on for every `POST`, `PUT`, `PATCH` and `DELETE`. Put `{{ csrf_field() }}` inside each form, and read fields with `request.input("title")`. Scripts send the value of the `__Host-XSRF-TOKEN` cookie in an `X-CSRF-TOKEN` header. A route called with a bearer token or a signed webhook opts out with `.without_csrf()`. Set the `APP_KEY` environment variable to the output of `security:key` so that tokens are signed.
 
 The session and CSRF cookies are HTTPS-only. Chrome and Edge also accept them on `http://localhost`; for other plain-HTTP setups, set `cookie.secure = false` in `config/session.toml`.
+To require a login, add `.auth()` to a route; anybody else gets a 401. A handler takes `auth: Arc<Auth>` and calls `auth.identity(&request.ctx)`. Log in with `auth.attempt(&request.ctx, login, password)` and out with `auth.logout(&request.ctx)`. `modules/Accounts` keeps accounts in the database and has the pages at `/login` and `/account`. To keep users somewhere else, implement `UserProvider` on a service, name it with `m.user_provider::<Service>()` and disable `Accounts`.
+
+Password guessing is limited without any setup: 5 failures for one account from one address in 15 minutes, 30 failures from one address in 15 minutes, and 100 failures for one account in an hour, each answered past the limit with a 429. Change them with `throttle.per_login_ip`, `throttle.per_ip` and `throttle.per_login` in `config/auth.toml`. To limit a route per client address, add `.rate_limit("60/1m")`. Counts are kept in memory.
+
+Behind a reverse proxy, list it in `config/http.toml`, for example `trusted_proxies = ["10.0.0.0/8"]`. Without that every visitor appears to be the proxy and shares its limits.
+
+Every response gets LPHP's security headers, and HTML pages a Content-Security-Policy under which only scripts from your own origin run: inline `<script>` and `onclick` do not. Change it with `csp` in `config/security.toml` under `[headers]`, add or remove headers under `[headers.extra]` (an empty value removes one), and set `hsts_days` once the site is on HTTPS behind a trusted proxy.
+
 A migration is a file in `Database/Migrations/` named `YYYY_MM_DD_HHMMSS_what_it_does.rs` with a `migration()` function. A seeder in `Database/Seeders/` has a `run` function. Neither needs registering.

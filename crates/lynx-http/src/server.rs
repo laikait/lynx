@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,8 +58,8 @@ pub async fn serve(
             } => accepted,
             () = &mut shutdown => break,
         };
-        let stream = match accepted {
-            Ok((stream, _)) => stream,
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
             // Out of file descriptors and the like: back off rather than spin.
             Err(error) => {
                 tracing::warn!(%error, "accept failed");
@@ -71,7 +72,7 @@ pub async fn serve(
         }
 
         let app = app.clone();
-        let service = service_fn(move |request| respond(app.clone(), options, request));
+        let service = service_fn(move |request| respond(app.clone(), options, peer.ip(), request));
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(options.header_timeout)
@@ -98,27 +99,29 @@ pub async fn serve(
 async fn respond(
     app: Arc<HttpApp>,
     options: ServerOptions,
+    peer: IpAddr,
     request: hyper::Request<Incoming>,
 ) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
     let work = async {
         let (parts, body) = request.into_parts();
         let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let Ok(mut request) = Request::new(parts.method, target) else {
-            return document(400, "Bad Request", false);
+            return app.protected(document(400, "Bad Request", false));
         };
+        request.peer = Some(peer);
         request.headers = parts.headers;
         request.body = match Limited::new(body, options.max_body_bytes).collect().await {
             Ok(body) => body.to_bytes(),
             Err(error) if error.is::<http_body_util::LengthLimitError>() => {
-                return document(413, "Payload Too Large", request.wants_json());
+                return app.protected(document(413, "Payload Too Large", request.wants_json()));
             }
-            Err(_) => return document(400, "Bad Request", request.wants_json()),
+            Err(_) => return app.protected(document(400, "Bad Request", request.wants_json())),
         };
         app.handle(request).await
     };
     let response = tokio::time::timeout(options.request_timeout, work)
         .await
-        .unwrap_or_else(|_| document(503, "Service Unavailable", false));
+        .unwrap_or_else(|_| app.protected(document(503, "Service Unavailable", false)));
     Ok(into_hyper(response))
 }
 

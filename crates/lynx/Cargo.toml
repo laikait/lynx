@@ -17,6 +17,7 @@ lynx-module.workspace = true
 lynx-http.workspace = true
 lynx-session.workspace = true
 lynx-security.workspace = true
+lynx-auth.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

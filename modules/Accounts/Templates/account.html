@@ -1,0 +1,10 @@
+{% extends "layout" %}
+{% block title %}Your account{% endblock %}
+{% block content %}
+<h1>Your account</h1>
+<p>Signed in as {{ name }}.</p>
+<form method="post" action="/logout">
+{{ csrf_field() }}
+<button>Log out</button>
+</form>
+{% endblock %}

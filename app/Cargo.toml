@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 lynx.workspace = true
+module-accounts = { path = "../modules/Accounts" }
 module-shared = { path = "../modules/Shared" }
 module-notes = { path = "../modules/Notes" }
 

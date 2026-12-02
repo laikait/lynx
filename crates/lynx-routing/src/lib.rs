@@ -1,6 +1,7 @@
 //! Route declarations and matching, with LPHP's semantics. Knows nothing about HTTP types.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use lynx_core::{Error, Result};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -11,6 +12,45 @@ pub const METHODS: [&str; 7] = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "PO
 
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 
+/// How often something may happen: so many times in a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limit {
+    pub attempts: u32,
+    pub window: Duration,
+}
+
+impl Limit {
+    /// Reads `"60/1m"`, `"5/15m"`, `"1000/h"`: attempts, then a number of
+    /// seconds, minutes, hours or days. Anything else is refused, not guessed at.
+    pub fn parse(text: &str) -> Result<Self> {
+        Self::read(text).ok_or_else(|| {
+            Error::boot(format!(
+                "rate limit \"{text}\" cannot be read: write <attempts>/<window>, as in \"60/1m\""
+            ))
+        })
+    }
+
+    fn read(text: &str) -> Option<Self> {
+        let (attempts, window) = text.split_once('/')?;
+        let window = window.trim();
+        let unit = window.chars().next_back()?;
+        let seconds: u64 = match unit.to_ascii_lowercase() {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            _ => return None,
+        };
+        let count = window[..window.len() - unit.len_utf8()].trim();
+        let count: u32 = if count.is_empty() { 1 } else { count.parse().ok()? };
+        let attempts: u32 = attempts.trim().parse().ok()?;
+        (attempts > 0 && count > 0).then(|| Self {
+            attempts,
+            window: Duration::from_secs(u64::from(count) * seconds),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Route<H> {
     pub method: &'static str,
@@ -20,6 +60,10 @@ pub struct Route<H> {
     pub handler: H,
     /// On unless the route opts out.
     pub csrf: bool,
+    /// Off unless the route asks: somebody must be logged in.
+    pub auth: bool,
+    /// Per client address. An unreadable one keeps its text, to stop the boot.
+    pub rate_limit: Option<std::result::Result<Limit, String>>,
     constraints: HashMap<String, String>,
 }
 
@@ -32,6 +76,8 @@ impl<H> Route<H> {
             module,
             handler,
             csrf: true,
+            auth: false,
+            rate_limit: None,
             constraints: HashMap::new(),
         }
     }
@@ -45,12 +91,26 @@ impl<H> Route<H> {
             name: self.name,
             module: self.module,
             csrf: self.csrf,
+            auth: self.auth,
+            rate_limit: self.rate_limit,
             constraints: self.constraints,
         })
     }
 
     pub fn name(&mut self, name: impl Into<String>) -> &mut Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Refuses anybody not logged in, with a 401.
+    pub fn auth(&mut self) -> &mut Self {
+        self.auth = true;
+        self
+    }
+
+    /// At most this often from one client address, as in `"60/1m"`; past it, a 429.
+    pub fn rate_limit(&mut self, limit: &str) -> &mut Self {
+        self.rate_limit = Some(Limit::parse(limit).map_err(|_| limit.to_owned()));
         self
     }
 
@@ -337,6 +397,21 @@ mod tests {
         assert_eq!(found(&router, "GET", "/n/abc"), None);
         assert_eq!(router.url("n.show", &[("id", "12")]).unwrap(), "/n/12");
         assert!(router.url("n.show", &[("id", "x")]).is_err());
+    }
+
+    #[test]
+    fn limits_are_read_strictly() {
+        let limit = |attempts, seconds| Limit {
+            attempts,
+            window: Duration::from_secs(seconds),
+        };
+
+        assert_eq!(Limit::parse("60/1m").unwrap(), limit(60, 60));
+        assert_eq!(Limit::parse(" 5 / 15M ").unwrap(), limit(5, 900));
+        assert_eq!(Limit::parse("1000/h").unwrap(), limit(1000, 3600));
+        for bad in ["", "5", "0/1m", "5/0m", "5/1w", "5/m1", "-1/1m", "5/1.5m", "5/1é"] {
+            assert!(Limit::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

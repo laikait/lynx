@@ -2,6 +2,9 @@
 
 mod run;
 
+pub use lynx_auth::{
+    AUTH_FAILED, AUTH_LOGIN, AUTH_LOGOUT, AUTH_THROTTLED, Account, Auth, Identity, Passwords, UserProvider,
+};
 pub use lynx_console::{Command, Input};
 pub use lynx_core::{
     BoxFuture, Config, Error, HookKey, Hooks, Inject, RequestContext, Result, ServiceBuilder, Services,
@@ -13,7 +16,7 @@ pub use lynx_http::{
 };
 pub use lynx_migration::{Migration, Migrator, Seeder, seed};
 pub use lynx_module::{Booted, Embedded, Engine, ModuleContext};
-pub use lynx_security::{CSRF_FIELD, Csrf, CsrfExempt};
+pub use lynx_security::{CSRF_FIELD, Csrf, CsrfExempt, Limit, RateLimiter};
 pub use lynx_session::{Session, Sessions};
 pub use lynx_template::Views;
 pub use run::run;

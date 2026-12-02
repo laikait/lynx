@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use bytes::Bytes;
 use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, SET_COOKIE};
 use http::{HeaderMap, Method, StatusCode};
@@ -15,6 +17,9 @@ pub struct Request {
     pub query: Option<String>,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// The other end of the connection: a proxy, if there is one in front.
+    /// `ctx.client_ip()` is who the request is from.
+    pub peer: Option<IpAddr>,
     pub ctx: RequestContext,
     pub(crate) params: Vec<(String, String)>,
 }
@@ -36,6 +41,7 @@ impl Request {
             query,
             headers: HeaderMap::new(),
             body: Bytes::new(),
+            peer: None,
             ctx: RequestContext::new(),
             params: Vec::new(),
         })

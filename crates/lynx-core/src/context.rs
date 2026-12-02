@@ -1,7 +1,8 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Everything that varies from one request (or command) to the next.
 ///
@@ -12,6 +13,7 @@ pub struct RequestContext(Arc<Inner>);
 
 struct Inner {
     id: u64,
+    client: OnceLock<IpAddr>,
     values: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
     depth: Mutex<Vec<(&'static str, usize)>>,
 }
@@ -28,6 +30,7 @@ impl RequestContext {
     pub fn new() -> Self {
         Self(Arc::new(Inner {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            client: OnceLock::new(),
             values: Mutex::default(),
             depth: Mutex::default(),
         }))
@@ -36,6 +39,16 @@ impl RequestContext {
     /// Unique within this process.
     pub fn id(&self) -> u64 {
         self.0.id
+    }
+
+    /// The address the request came from. `None` outside HTTP, such as in a command.
+    pub fn client_ip(&self) -> Option<IpAddr> {
+        self.0.client.get().copied()
+    }
+
+    /// For the HTTP layer. The first call decides.
+    pub fn set_client_ip(&self, address: IpAddr) {
+        let _ = self.0.client.set(address);
     }
 
     /// Stores one value per type, replacing any earlier one.

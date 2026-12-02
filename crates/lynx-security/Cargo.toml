@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 lynx-core.workspace = true
 lynx-http.workspace = true
+lynx-routing.workspace = true
 lynx-session.workspace = true
 base64.workspace = true
 getrandom.workspace = true

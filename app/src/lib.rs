@@ -6,4 +6,5 @@ pub fn install(engine: Engine) -> Engine {
     engine
         .module("Shared", module_shared::module)
         .module("Notes", module_notes::module)
+        .module("Accounts", module_accounts::module)
 }

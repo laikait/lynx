@@ -7,6 +7,9 @@ pub enum Error {
     Boot(String),
     /// An HTTP failure whose message is safe to show a client.
     Http { status: u16, message: String },
+    /// A 429: the caller may try again in `retry_after` seconds. `limit` is the
+    /// number allowed, for the limits a client is told about.
+    Throttled { retry_after: u64, limit: Option<u32> },
     /// Anything else. The message is logged, never sent to a client.
     Internal(String),
 }
@@ -39,6 +42,7 @@ impl fmt::Display for Error {
         match self {
             Self::Boot(message) => write!(f, "boot failed: {message}"),
             Self::Http { status, message } => write!(f, "{status} {message}"),
+            Self::Throttled { retry_after, .. } => write!(f, "429 retry after {retry_after}s"),
             Self::Internal(message) => f.write_str(message),
         }
     }

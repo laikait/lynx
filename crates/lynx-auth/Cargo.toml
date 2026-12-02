@@ -1,0 +1,18 @@
+[package]
+name = "lynx-auth"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lynx-core.workspace = true
+lynx-security.workspace = true
+lynx-session.workspace = true
+argon2.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

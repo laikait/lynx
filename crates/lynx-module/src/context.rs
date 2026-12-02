@@ -1,4 +1,7 @@
 use std::future::Future;
+use std::sync::Arc;
+
+use lynx_auth::UserProvider;
 
 use lynx_console::{Command, Commands, Input};
 use lynx_core::{Binder, Filters, HookKey, Hooks, Inject, RequestContext, Result, ServiceBuilder, Services, binder};
@@ -10,6 +13,13 @@ use serde_json::{Map, Value};
 
 /// A route handler still waiting for its services.
 pub type HandlerBinder = Binder<Request, Result<Response>>;
+
+/// Gets the declared user provider out of the services.
+pub(crate) type Users = fn(&mut ServiceBuilder) -> Result<Arc<dyn UserProvider>>;
+
+fn users<P: UserProvider>(builder: &mut ServiceBuilder) -> Result<Arc<dyn UserProvider>> {
+    Ok(builder.get::<P>()?)
+}
 
 pub(crate) struct SlotDeclaration {
     pub(crate) slot: String,
@@ -41,6 +51,7 @@ pub struct ModuleContext {
     pub(crate) config: Map<String, Value>,
     pub(crate) embedded: Embedded,
     pub(crate) services: Deferred<ServiceBuilder>,
+    pub(crate) users: Option<Users>,
     pub(crate) routes: Routes,
     pub(crate) commands: CommandDeclarations,
     pub(crate) slots: Vec<SlotDeclaration>,
@@ -58,6 +69,7 @@ impl ModuleContext {
             config: Map::new(),
             embedded: Embedded::default(),
             services: Vec::new(),
+            users: None,
             routes: Vec::new(),
             commands: Vec::new(),
             slots: Vec::new(),
@@ -98,6 +110,13 @@ impl ModuleContext {
             declare(builder);
             Ok(())
         }));
+        self
+    }
+
+    /// Says that the service `P` is where the application's users are. Only one
+    /// module may.
+    pub fn user_provider<P: UserProvider>(&mut self) -> &mut Self {
+        self.users = Some(users::<P>);
         self
     }
 

@@ -1,0 +1,19 @@
+[package]
+name = "module-accounts"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+lynx.workspace = true
+getrandom.workspace = true
+rpassword = "7"
+serde_json.workspace = true
+
+[build-dependencies]
+lynx-build.workspace = true

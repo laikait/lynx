@@ -34,6 +34,13 @@ pub(crate) struct State {
     pub(crate) resend: bool,
 }
 
+fn writable(key: &str) -> Result<()> {
+    if key.starts_with('_') {
+        return Err(Error::internal(format!("session key \"{key}\" is reserved")));
+    }
+    Ok(())
+}
+
 /// One request's session. Clones are the same session.
 #[derive(Clone)]
 pub struct Session(Arc<Mutex<State>>);
@@ -57,18 +64,41 @@ impl Session {
         self.state().data.contains_key(key)
     }
 
+    /// For the engine: reads a key application code cannot write.
+    #[doc(hidden)]
+    pub fn reserved<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        self.get(key)
+    }
+
+    /// For the engine: writes a key beginning with `_`.
+    #[doc(hidden)]
+    pub fn set_reserved(&self, key: &str, value: impl Serialize) -> Result<()> {
+        self.put(key, serde_json::to_value(value).map_err(Error::internal)?);
+        Ok(())
+    }
+
     /// Keep an id here and load the object it names: stored objects go stale.
+    /// Keys beginning with `_` are the engine's, so that a key taken from user
+    /// input cannot say who is logged in.
     pub fn set(&self, key: &str, value: impl Serialize) -> Result<()> {
-        let value = serde_json::to_value(value).map_err(Error::internal)?;
+        writable(key)?;
+        self.put(key, serde_json::to_value(value).map_err(Error::internal)?);
+        Ok(())
+    }
+
+    fn put(&self, key: &str, value: Value) {
         let mut state = self.state();
         state.expiring.remove(key);
         state.flashing.remove(key);
         state.data.insert(key.to_owned(), value.clone());
         state.changes.push(Change::Set(key.to_owned(), value));
-        Ok(())
     }
 
+    /// Reserved keys are left as they are.
     pub fn forget(&self, key: &str) {
+        if writable(key).is_err() {
+            return;
+        }
         let mut state = self.state();
         state.flashing.remove(key);
         state.data.remove(key);
@@ -84,6 +114,7 @@ impl Session {
 
     /// For this request only; stored nowhere.
     pub fn now(&self, key: &str, value: impl Serialize) -> Result<()> {
+        writable(key)?;
         let value = serde_json::to_value(value).map_err(Error::internal)?;
         self.state().data.insert(key.to_owned(), value);
         Ok(())

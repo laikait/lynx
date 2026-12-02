@@ -1,0 +1,280 @@
+//! Who is making a request, following LPHP.
+//!
+//! - The engine does not know what a user is: a module implements `UserProvider`.
+//! - The session keeps an account id, and the account is read again on every
+//!   request, so suspending it takes effect at once.
+//! - Nothing is looked up until something asks who the request is.
+//! - Every failed login is the same failure.
+//! - Password guessing is limited.
+
+mod password;
+mod throttle;
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use lynx_core::{BoxFuture, Error, HookKey, Hooks, RequestContext, Result};
+use lynx_security::{CsrfExempt, RateLimiter};
+use lynx_session::Sessions;
+use serde::Serialize;
+
+pub use password::Passwords;
+pub use throttle::Throttle;
+
+/// Fired after somebody has logged in.
+pub const AUTH_LOGIN: HookKey<Identity> = HookKey::new("auth.login");
+/// Fired after somebody has logged out.
+pub const AUTH_LOGOUT: HookKey<Identity> = HookKey::new("auth.logout");
+/// Fired after a password check has failed, with the login that was tried.
+pub const AUTH_FAILED: HookKey<String> = HookKey::new("auth.failed");
+/// Fired when a login is refused unchecked, with the name of the limit reached.
+pub const AUTH_THROTTLED: HookKey<String> = HookKey::new("auth.throttled");
+
+// Reserved session keys: application code cannot write them.
+const ID: &str = "_auth.id";
+const REVISION: &str = "_auth.revision";
+
+/// Who a request is. A guest is an identity too, with an empty id.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Identity {
+    pub id: String,
+    pub name: String,
+    pub roles: Vec<String>,
+}
+
+impl Identity {
+    pub fn guest() -> Self {
+        Self {
+            name: "guest".to_owned(),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_guest(&self) -> bool {
+        self.id.is_empty()
+    }
+}
+
+/// What a `UserProvider` hands back. No `Debug`: it holds the password hash.
+#[derive(Clone)]
+pub struct Account {
+    pub identity: Identity,
+    /// An account without one cannot log in with a password.
+    pub password_hash: Option<String>,
+    pub active: bool,
+    /// Change this to end the sessions started before, as after a password change.
+    pub revision: Option<String>,
+}
+
+impl Account {
+    fn can_use_password(&self) -> bool {
+        self.active && self.password_hash.as_deref().is_some_and(|h| !h.is_empty())
+    }
+}
+
+/// Where the application keeps its users. A module implements this on one of its
+/// services and names it with `ModuleContext::user_provider`.
+pub trait UserProvider: Send + Sync + 'static {
+    /// Called on every request of somebody logged in.
+    fn by_id<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Account>>>;
+
+    /// `login` is whatever was typed: a name, an email address.
+    fn by_login<'a>(&'a self, login: &'a str) -> BoxFuture<'a, Result<Option<Account>>>;
+
+    /// Stores a fresh hash of an unchanged password, offered at login when the
+    /// stored one was made with older settings. By default it is dropped.
+    fn rehash<'a>(&'a self, _id: &'a str, _hash: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The provider of an application that has none: every request is a guest.
+pub struct NoUsers;
+
+impl UserProvider for NoUsers {
+    fn by_id<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<Account>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn by_login<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<Account>>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+// Who this request has turned out to be, and whether the session cookie said so.
+#[derive(Default)]
+struct Current(Mutex<Option<(Identity, bool)>>);
+
+impl Current {
+    fn lock(&self) -> MutexGuard<'_, Option<(Identity, bool)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The authentication service.
+pub struct Auth {
+    users: Arc<dyn UserProvider>,
+    sessions: Arc<Sessions>,
+    passwords: Arc<Passwords>,
+    hooks: Arc<Hooks>,
+    // None when `auth.throttle.enabled` is false.
+    throttle: Option<(Throttle, Arc<RateLimiter>)>,
+}
+
+impl Auth {
+    pub fn new(
+        users: Arc<dyn UserProvider>,
+        sessions: Arc<Sessions>,
+        passwords: Arc<Passwords>,
+        hooks: Arc<Hooks>,
+        throttle: Option<(Throttle, Arc<RateLimiter>)>,
+    ) -> Self {
+        Self {
+            users,
+            sessions,
+            passwords,
+            hooks,
+            throttle,
+        }
+    }
+
+    /// Who this request is. On a route without the CSRF check the session cookie
+    /// identifies nobody: a browser attaches it to requests other sites make.
+    pub async fn identity(&self, ctx: &RequestContext) -> Result<Identity> {
+        let exempt = ctx.get::<CsrfExempt>().is_some();
+        let current = ctx.get_or_insert_with(Current::default);
+        if let Some((identity, by_session)) = current.lock().as_ref() {
+            return Ok(if exempt && *by_session {
+                Identity::guest()
+            } else {
+                identity.clone()
+            });
+        }
+        if exempt {
+            return Ok(Identity::guest());
+        }
+        let found = self.resume(ctx).await?;
+        let by_session = found.is_some();
+        let identity = found.unwrap_or_else(Identity::guest);
+        *current.lock() = Some((identity.clone(), by_session));
+        Ok(identity)
+    }
+
+    async fn resume(&self, ctx: &RequestContext) -> Result<Option<Identity>> {
+        // A visitor without a session cookie costs no query.
+        if !self.sessions.is_resumable(ctx) {
+            return Ok(None);
+        }
+        let session = self.sessions.open(ctx).await?;
+        let Some(id) = session.reserved::<String>(ID).filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        let account = self.users.by_id(&id).await?;
+        Ok(account
+            .filter(|a| a.active && a.revision == session.reserved::<String>(REVISION))
+            .map(|a| a.identity))
+    }
+
+    /// Whether somebody is logged in.
+    pub async fn check(&self, ctx: &RequestContext) -> Result<bool> {
+        Ok(!self.identity(ctx).await?.is_guest())
+    }
+
+    /// Checks a password and logs in if it is right. `None` for every kind of
+    /// failure; do not tell the visitor which it was.
+    ///
+    /// Too many failures are answered with a 429 error, as `verify` describes.
+    pub async fn attempt(&self, ctx: &RequestContext, login: &str, password: &str) -> Result<Option<Identity>> {
+        let Some(account) = self.verify(ctx, login, password).await? else {
+            return Ok(None);
+        };
+        self.login(ctx, &account).await?;
+        Ok(Some(account.identity))
+    }
+
+    /// `attempt` without the logging in, for a second step before `login`.
+    ///
+    /// Failures are counted per login and client address (see `Throttle`). Past a
+    /// limit the password is not looked at and the result is `Error::Throttled`,
+    /// so a right guess there says no more than a wrong one.
+    pub async fn verify(&self, ctx: &RequestContext, login: &str, password: &str) -> Result<Option<Account>> {
+        // Counted before the check, so that guesses sent all at once cannot all
+        // be looked at; given back unless this one turns out to be a failure.
+        let reserved = match &self.throttle {
+            Some((throttle, limiter)) => {
+                let keys = throttle.keys(login, ctx.client_ip());
+                if let Err(refused) = limiter.take(&keys.limits()) {
+                    let name = keys.name(refused.index).to_owned();
+                    self.hooks.fire(AUTH_THROTTLED, ctx, &name).await?;
+                    return Err(Error::Throttled {
+                        retry_after: refused.retry_after,
+                        limit: None,
+                    });
+                }
+                Some((keys, limiter))
+            }
+            None => None,
+        };
+        let checked = self.check_password(login, password).await;
+        if let Some((keys, limiter)) = reserved {
+            match &checked {
+                Ok(Some(_)) => keys.succeeded(limiter),
+                Ok(None) => {}
+                // Nothing was learnt about the password.
+                Err(_) => keys.give_back(limiter),
+            }
+        }
+        let Some(account) = checked? else {
+            self.hooks.fire(AUTH_FAILED, ctx, &login.to_owned()).await?;
+            return Ok(None);
+        };
+        // The one moment the password is at hand.
+        if account
+            .password_hash
+            .as_deref()
+            .is_some_and(|h| self.passwords.needs_rehash(h))
+        {
+            let hash = self.passwords.hash(password).await?;
+            self.users.rehash(&account.identity.id, &hash).await?;
+        }
+        Ok(Some(account))
+    }
+
+    // The account, if this is its password and it may use it.
+    async fn check_password(&self, login: &str, password: &str) -> Result<Option<Account>> {
+        let account = self.users.by_login(login).await?;
+        let stored = account.as_ref().and_then(|a| a.password_hash.as_deref());
+        // Runs whether or not there is an account.
+        let matches = self.passwords.verify(password, stored).await?;
+        Ok(account.filter(|a| matches && a.can_use_password()))
+    }
+
+    /// Makes this account the current one, without asking for a password.
+    ///
+    /// The session id changes and the old one stops working at once, so an id
+    /// planted before the login gains nothing.
+    pub async fn login(&self, ctx: &RequestContext, account: &Account) -> Result<()> {
+        if !account.active || account.identity.is_guest() {
+            return Err(Error::internal("a suspended or unnamed account cannot log in"));
+        }
+        let session = self.sessions.open(ctx).await?;
+        session.regenerate_for_privilege_change();
+        session.set_reserved(ID, &account.identity.id)?;
+        session.set_reserved(REVISION, &account.revision)?;
+        *ctx.get_or_insert_with(Current::default).lock() = Some((account.identity.clone(), false));
+        self.hooks.fire(AUTH_LOGIN, ctx, &account.identity).await
+    }
+
+    /// Ends the whole session, not only the login: nothing in it is left for
+    /// whoever uses the browser next.
+    pub async fn logout(&self, ctx: &RequestContext) -> Result<()> {
+        let previous = self.identity(ctx).await?;
+        if self.sessions.is_resumable(ctx) {
+            self.sessions.open(ctx).await?.invalidate();
+        }
+        *ctx.get_or_insert_with(Current::default).lock() = Some((Identity::guest(), false));
+        if previous.is_guest() {
+            return Ok(());
+        }
+        self.hooks.fire(AUTH_LOGOUT, ctx, &previous).await
+    }
+}

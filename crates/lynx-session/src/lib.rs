@@ -90,6 +90,13 @@ impl Sessions {
         self.connections.get(self.connection.as_deref())
     }
 
+    /// Whether there is a session to look at: one already opened, or a cookie
+    /// naming one. Asking does not open it.
+    pub fn is_resumable(&self, ctx: &RequestContext) -> bool {
+        ctx.get::<Opened>().is_some_and(|o| o.0.get().is_some())
+            || ctx.get::<Cookies>().is_some_and(|c| c.get(&self.cookie.name).is_some())
+    }
+
     /// This request's session, read the first time it is asked for. Changes are
     /// saved when the response leaves; a response with a 5xx status saves nothing.
     pub async fn open(&self, ctx: &RequestContext) -> Result<Session> {

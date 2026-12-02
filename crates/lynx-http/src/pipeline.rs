@@ -3,17 +3,21 @@ use std::sync::Arc;
 
 use futures_util::FutureExt;
 use http::StatusCode;
-use http::header::{ALLOW, HeaderValue};
-use lynx_core::{Bound, Error, Filters, HookKey, Hooks, RequestContext, Result};
+use http::header::{ALLOW, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE};
+use lynx_core::{Bound, BoxFuture, Error, Filters, HookKey, Hooks, RequestContext, Result};
 use lynx_routing::{Match, Route, Router};
 
-use crate::{Cookies, Request, Response};
+use crate::{Cookies, Request, Response, SecurityHeaders, TrustedProxies};
 
 pub type Handler = Bound<Request, Result<Response>>;
 
 /// Looks at a request once its route is known and before anything handles it.
-/// An error refuses the request.
-pub type Guard = Box<dyn Fn(&Request, &Route<Handler>) -> Result<()> + Send + Sync>;
+/// An error refuses the request. A check that has to wait for something returns
+/// the rest of its work, so that routes without one allocate nothing.
+pub type Guard = Box<dyn Fn(&Request, &Route<Handler>) -> Result<Option<Pending>> + Send + Sync>;
+
+/// The part of a guard's check that is still running.
+pub type Pending = BoxFuture<'static, Result<()>>;
 
 #[derive(Clone)]
 pub struct RequestInfo {
@@ -34,6 +38,8 @@ pub struct HttpApp {
     hooks: Arc<Hooks>,
     filters: Arc<Filters>,
     guard: Option<Guard>,
+    proxies: TrustedProxies,
+    headers: SecurityHeaders,
 }
 
 impl HttpApp {
@@ -43,12 +49,31 @@ impl HttpApp {
             hooks,
             filters,
             guard: None,
+            proxies: TrustedProxies::default(),
+            headers: SecurityHeaders::default(),
         }
     }
 
     pub fn guarded(mut self, guard: Guard) -> Self {
         self.guard = Some(guard);
         self
+    }
+
+    /// Whose `X-Forwarded-For` is believed.
+    pub fn trusting(mut self, proxies: TrustedProxies) -> Self {
+        self.proxies = proxies;
+        self
+    }
+
+    pub fn sending(mut self, headers: SecurityHeaders) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    // For the documents the server makes without a request reaching `handle`.
+    pub(crate) fn protected(&self, mut response: Response) -> Response {
+        self.headers.apply(&mut response.headers, false);
+        response
     }
 
     pub fn router(&self) -> &Router<Handler> {
@@ -58,6 +83,11 @@ impl HttpApp {
     /// Always produces a response: failures and panics become error documents.
     pub async fn handle(&self, request: Request) -> Response {
         let ctx = request.ctx.clone();
+        let mut secure = false;
+        if let Some(peer) = request.peer {
+            ctx.set_client_ip(self.proxies.client(peer, &request.headers));
+            secure = self.proxies.https(peer, &request.headers);
+        }
         if request.headers.contains_key(http::header::COOKIE) {
             ctx.insert(Cookies::parse(&request.headers));
         }
@@ -78,6 +108,7 @@ impl HttpApp {
                 document(500, "Internal Server Error", json)
             }
         };
+        self.headers.apply(&mut response.headers, secure);
         if head {
             response
                 .headers
@@ -115,8 +146,10 @@ impl HttpApp {
         };
 
         self.fire(ROUTE_MATCHED, &ctx, &info).await?;
-        if let Some(guard) = &self.guard {
-            guard(&request, route)?;
+        if let Some(guard) = &self.guard
+            && let Some(pending) = guard(&request, route)?
+        {
+            pending.await?;
         }
         self.fire(DISPATCH_BEFORE, &ctx, &info).await?;
         let response = (route.handler)(request).await?;
@@ -135,6 +168,7 @@ impl HttpApp {
     async fn failed(&self, ctx: &RequestContext, error: Error, json: bool) -> Response {
         let (status, message) = match &error {
             Error::Http { status, message } => (*status, message.clone()),
+            Error::Throttled { .. } => (429, "Too many requests. Try again later.".to_owned()),
             _ => {
                 tracing::error!(request = ctx.id(), %error, "request failed");
                 (500, "Internal Server Error".to_owned())
@@ -146,7 +180,22 @@ impl HttpApp {
                 tracing::error!(request = ctx.id(), %error, "request.failed listener failed");
             }
         }
-        let response = document(status, &message, json);
+        let mut response = document(status, &message, json);
+        if let Error::Throttled { retry_after, limit } = error {
+            let headers = &mut response.headers;
+            headers.insert(RETRY_AFTER, retry_after.into());
+            if let Some(limit) = limit {
+                headers.insert("ratelimit-limit", limit.into());
+                headers.insert("ratelimit-remaining", 0.into());
+                headers.insert("ratelimit-reset", retry_after.into());
+            }
+        }
+        // A 401 has to name a scheme. As LPHP does, never Basic, which would
+        // make the browser show a login box of its own.
+        if status == 401 {
+            let scheme = HeaderValue::from_static("Bearer");
+            response.headers.insert(WWW_AUTHENTICATE, scheme);
+        }
         match self.filters.apply(ERROR_RESPONSE, ctx, response).await {
             Ok(response) => response,
             Err(error) => {

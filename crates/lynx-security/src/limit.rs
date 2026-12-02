@@ -1,0 +1,239 @@
+//! Counting how often things happen, following LPHP's fixed windows.
+//!
+//! A window starts with the first attempt and is not extended by later ones, so
+//! up to twice the limit can pass across the boundary between two windows.
+//!
+//! Counts are kept in this process: they start again when it restarts, and each
+//! instance of an application counts on its own.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use lynx_core::{Error, Result};
+use lynx_routing::Limit;
+use sha2::{Digest, Sha256};
+
+// The most keys held. Each costs under 100 bytes.
+const CAPACITY: usize = 100_000;
+
+// Keys are hashed: some are made of what a client typed, which may be long or private.
+type Key = [u8; 32];
+
+struct Counter {
+    count: u32,
+    until: Instant,
+}
+
+/// Which of the limits given to `take` was already used up.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub index: usize,
+    /// Seconds until its window ends.
+    pub retry_after: u64,
+}
+
+/// The rate limiter. What a key stands for is the caller's decision: an address,
+/// an account, both. Name it narrowly, as in `export:<address>`.
+pub struct RateLimiter {
+    counters: Mutex<HashMap<Key, Counter>>,
+    capacity: usize,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::with_capacity(CAPACITY)
+    }
+}
+
+fn hashed(key: &str) -> Key {
+    Sha256::digest(key.as_bytes()).into()
+}
+
+// Rounded up: a client told to wait 0 seconds would come back too soon.
+fn seconds(left: Duration) -> u64 {
+    left.as_secs() + u64::from(left.subsec_nanos() > 0)
+}
+
+/// How a client address is named in a key. An IPv6 client usually has a whole
+/// /64 to pick addresses from, so that is what is counted. Clients without an
+/// address share one name, which limits them more, not less.
+pub fn client_key(address: Option<IpAddr>) -> String {
+    match address.map(|a| a.to_canonical()) {
+        Some(IpAddr::V4(v4)) => v4.to_string(),
+        Some(IpAddr::V6(v6)) => {
+            let [a, b, c, d, ..] = v6.segments();
+            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
+        }
+        None => "unknown".to_owned(),
+    }
+}
+
+impl RateLimiter {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            counters: Mutex::default(),
+            capacity,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<Key, Counter>> {
+        self.counters.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Counts one attempt: how many are left, or `Error::Throttled` past the limit.
+    pub fn attempt(&self, key: &str, limit: Limit) -> Result<u32> {
+        match self.take_at(Instant::now(), &[(key, limit)]) {
+            Ok(remaining) => Ok(remaining),
+            Err(refused) => Err(Error::Throttled {
+                retry_after: refused.retry_after,
+                limit: Some(limit.attempts),
+            }),
+        }
+    }
+
+    /// Counts one attempt against every key, or against none if any of them has
+    /// no room left.
+    pub fn take(&self, limits: &[(&str, Limit)]) -> Result<(), Refused> {
+        self.take_at(Instant::now(), limits).map(drop)
+    }
+
+    /// Takes back one attempt, for a caller that counts only what then fails.
+    pub fn give_back(&self, key: &str) {
+        let key = hashed(key);
+        let mut counters = self.lock();
+        if let Some(counter) = counters.get_mut(&key) {
+            counter.count -= 1;
+            if counter.count == 0 {
+                counters.remove(&key);
+            }
+        }
+    }
+
+    /// Forgets a key.
+    pub fn clear(&self, key: &str) {
+        self.lock().remove(&hashed(key));
+    }
+
+    // The least number of attempts any of the keys has left afterwards.
+    fn take_at(&self, now: Instant, limits: &[(&str, Limit)]) -> Result<u32, Refused> {
+        let keys: Vec<Key> = limits.iter().map(|(key, _)| hashed(key)).collect();
+        let mut counters = self.lock();
+        for (index, (key, (_, limit))) in keys.iter().zip(limits).enumerate() {
+            if let Some(counter) = counters.get(key)
+                && counter.until > now
+                && counter.count >= limit.attempts
+            {
+                return Err(Refused {
+                    index,
+                    retry_after: seconds(counter.until - now),
+                });
+            }
+        }
+        let mut remaining = u32::MAX;
+        for (key, (_, limit)) in keys.into_iter().zip(limits) {
+            if counters.len() >= self.capacity && !counters.contains_key(&key) {
+                make_room(&mut counters, now, self.capacity);
+            }
+            let counter = counters.entry(key).or_insert(Counter {
+                count: 0,
+                until: now + limit.window,
+            });
+            if counter.until <= now {
+                counter.count = 0;
+                counter.until = now + limit.window;
+            }
+            counter.count += 1;
+            remaining = remaining.min(limit.attempts.saturating_sub(counter.count));
+        }
+        Ok(remaining)
+    }
+}
+
+// Drops what has expired and, if that is not enough, the tenth closest to
+// expiring, so that a flood of new keys cannot grow the map without end.
+fn make_room(counters: &mut HashMap<Key, Counter>, now: Instant, capacity: usize) {
+    counters.retain(|_, counter| counter.until > now);
+    let keep = capacity - (capacity / 10).max(1);
+    if counters.len() <= keep {
+        return;
+    }
+    let mut ends: Vec<(Instant, Key)> = counters.iter().map(|(k, c)| (c.until, *k)).collect();
+    let excess = ends.len() - keep;
+    ends.select_nth_unstable(excess - 1);
+    for (_, key) in &ends[..excess] {
+        counters.remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limit(attempts: u32) -> Limit {
+        Limit {
+            attempts,
+            window: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn a_window_starts_with_the_first_attempt_and_is_not_extended() {
+        let limiter = RateLimiter::default();
+        let start = Instant::now();
+        let at = |s| limiter.take_at(start + Duration::from_secs(s), &[("k", limit(2))]);
+
+        assert_eq!(at(0), Ok(1));
+        assert_eq!(at(30), Ok(0));
+        assert_eq!(at(40).unwrap_err().retry_after, 20);
+        assert_eq!(at(59).unwrap_err().retry_after, 1);
+        assert_eq!(at(60), Ok(1));
+    }
+
+    #[test]
+    fn a_refusal_counts_against_none_of_the_keys() {
+        let limiter = RateLimiter::default();
+        let both = [("wide", limit(3)), ("narrow", limit(1))];
+
+        assert!(limiter.take(&both).is_ok());
+        assert_eq!(limiter.take(&both).unwrap_err().index, 1);
+        assert_eq!(limiter.attempt("wide", limit(3)).unwrap(), 1);
+    }
+
+    #[test]
+    fn what_is_given_back_or_cleared_is_not_counted() {
+        let limiter = RateLimiter::default();
+
+        for _ in 0..5 {
+            limiter.attempt("k", limit(1)).unwrap();
+            limiter.give_back("k");
+        }
+        limiter.attempt("k", limit(1)).unwrap();
+        assert!(limiter.attempt("k", limit(1)).is_err());
+        limiter.clear("k");
+        assert!(limiter.attempt("k", limit(1)).is_ok());
+    }
+
+    #[test]
+    fn the_number_of_keys_is_bounded() {
+        let limiter = RateLimiter::with_capacity(20);
+
+        for n in 0..100 {
+            limiter.attempt(&n.to_string(), limit(1)).unwrap();
+        }
+
+        assert!(limiter.lock().len() <= 20);
+        assert!(limiter.attempt("99", limit(1)).is_err(), "the newest is kept");
+    }
+
+    #[test]
+    fn an_ipv6_client_is_its_network() {
+        let key = |a: &str| client_key(Some(a.parse().unwrap()));
+
+        assert_eq!(key("2001:db8:1:2:3::4"), key("2001:db8:1:2:ffff::1"));
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("::ffff:203.0.113.9"), "203.0.113.9");
+        assert_eq!(client_key(None), "unknown");
+    }
+}
