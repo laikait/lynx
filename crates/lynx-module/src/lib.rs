@@ -6,5 +6,7 @@ mod context;
 mod engine;
 mod resolve;
 
-pub use context::{CommandCollector, Embedded, FilterCollector, HookCollector, ModuleContext, RouteCollector};
+pub use context::{
+    CommandCollector, Embedded, FilterCollector, HandlerBinder, HookCollector, ModuleContext, RouteCollector,
+};
 pub use engine::{Booted, Engine, ModuleInfo};

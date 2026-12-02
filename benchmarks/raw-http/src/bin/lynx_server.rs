@@ -8,8 +8,10 @@ use lynx::{Config, Engine, ModuleContext, Request, Response, ServerOptions};
 
 fn module(m: &mut ModuleContext) {
     m.routes(|r| {
-        r.get("/plaintext", |_| async { Ok(Response::text(PLAINTEXT)) });
-        r.get("/json", |_| async { Response::json(&Message { message: PLAINTEXT }) });
+        r.get("/plaintext", |_: Request| async { Ok(Response::text(PLAINTEXT)) });
+        r.get("/json", |_: Request| async {
+            Response::json(&Message { message: PLAINTEXT })
+        });
         r.get("/users/{id}", |request: Request| async move {
             Response::json(&User {
                 id: request.param("id").unwrap_or_default(),

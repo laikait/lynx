@@ -1,0 +1,17 @@
+[package]
+name = "lynx-security"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lynx-core.workspace = true
+lynx-http.workspace = true
+lynx-session.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+subtle.workspace = true

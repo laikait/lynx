@@ -11,11 +11,14 @@ use lynx_database::{Connections, Database};
 use lynx_http::{HttpApp, ServerOptions};
 use lynx_migration::{Migrator, seed};
 use lynx_module::{Booted, Engine};
+use lynx_security::{Csrf, generate_key};
+use lynx_session::Sessions;
 
 const ENGINE: &str = "Engine";
 
 /// Loads `config/`, boots the modules `install` adds, and runs one command.
-/// `LYNX_DATABASE_URL` overrides the default connection.
+/// `LYNX_DATABASE_URL` overrides the default connection, `APP_KEY` overrides
+/// `security.key`.
 pub fn run(base: impl AsRef<Path>, install: impl FnOnce(Engine) -> Engine) -> ExitCode {
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
     let base = base.as_ref().to_owned();
@@ -46,18 +49,22 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Command
         let name = config.str("database.default").unwrap_or("default").to_owned();
         config.set(&format!("database.connections.{name}.url"), url);
     }
+    if let Ok(key) = std::env::var("APP_KEY") {
+        config.set("security.key", key);
+    }
     let booted = install(Engine::new(config, base.join("templates"))).boot()?;
     let services = booted.services.clone();
-    Ok((with_builtins(booted)?, services))
+    let commands = with_builtins(booted)?;
+    commands.check(&services)?;
+    Ok((commands, services))
 }
 
-fn database(input: &Input) -> Result<Database> {
-    input.services.get::<Connections>()?.get(input.value("connection"))
+fn database(input: &Input, connections: &Connections) -> Result<Database> {
+    connections.get(input.value("connection"))
 }
 
 // Destructive commands need --force unless `app.env` says this is not production.
-fn guard(input: &Input) -> Result<()> {
-    let config = input.services.get::<Config>()?;
+fn guard(input: &Input, config: &Config) -> Result<()> {
     if config.str("app.env").unwrap_or("production") == "production" && !input.flag("force") {
         return Err(Error::internal("this is production: add --force"));
     }
@@ -76,16 +83,25 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
 
     let app: Arc<HttpApp> = http.clone();
     commands
-        .add("serve", ENGINE, move |input| listen(app.clone(), input))?
+        .add(
+            "serve",
+            ENGINE,
+            move |input: Input, config: Arc<Config>, csrf: Arc<Csrf>| {
+                if csrf.enabled() && !csrf.is_signed() {
+                    tracing::warn!("no application key: CSRF tokens are not signed (see security:key)");
+                }
+                listen(app.clone(), input, config)
+            },
+        )?
         .describe("Serve HTTP until interrupted.")
         .option("address", Some('a'), Some("127.0.0.1:8080"));
 
     let all = migrations.clone();
     commands
-        .add("migrate", ENGINE, move |input| {
+        .add("migrate", ENGINE, move |input: Input, db: Arc<Connections>| {
             let all = all.clone();
             async move {
-                let migrator = Migrator::new(database(&input)?, &all);
+                let migrator = Migrator::new(database(&input, &db)?, &all);
                 if input.flag("pretend") {
                     for (id, statements) in migrator.pretend().await? {
                         println!("{id}");
@@ -105,10 +121,10 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
 
     let all = migrations.clone();
     commands
-        .add("migrate:status", ENGINE, move |input| {
+        .add("migrate:status", ENGINE, move |input: Input, db: Arc<Connections>| {
             let all = all.clone();
             async move {
-                for status in Migrator::new(database(&input)?, &all).status().await? {
+                for status in Migrator::new(database(&input, &db)?, &all).status().await? {
                     match status.batch {
                         Some(batch) => println!("batch {batch:<3} {}", status.id),
                         None => println!("pending   {}", status.id),
@@ -121,46 +137,73 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
         .option("connection", None, None);
 
     commands
-        .add("migrate:rollback", ENGINE, move |input| {
-            let all = migrations.clone();
-            async move {
-                guard(&input)?;
-                let batches = input.required("batches")?.parse().ok().filter(|n| *n > 0);
-                let batches = batches.ok_or_else(|| Error::internal("--batches must be 1 or more"))?;
-                for id in Migrator::new(database(&input)?, &all).rollback(batches).await? {
-                    println!("rolled back {id}");
+        .add(
+            "migrate:rollback",
+            ENGINE,
+            move |input: Input, db: Arc<Connections>, config: Arc<Config>| {
+                let all = migrations.clone();
+                async move {
+                    guard(&input, &config)?;
+                    let batches = input.required("batches")?.parse().ok().filter(|n| *n > 0);
+                    let batches = batches.ok_or_else(|| Error::internal("--batches must be 1 or more"))?;
+                    for id in Migrator::new(database(&input, &db)?, &all).rollback(batches).await? {
+                        println!("rolled back {id}");
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-        })?
+            },
+        )?
         .describe("Undo the last batch of migrations.")
         .option("connection", None, None)
         .option("batches", None, Some("1"))
         .flag("force", None);
 
     commands
-        .add("db:seed", ENGINE, move |input| {
-            let seeders = seeders.clone();
-            async move {
-                guard(&input)?;
-                for id in seed(&database(&input)?, &seeders, input.value("module")).await? {
-                    println!("seeded {id}");
+        .add(
+            "db:seed",
+            ENGINE,
+            move |input: Input, db: Arc<Connections>, config: Arc<Config>| {
+                let seeders = seeders.clone();
+                async move {
+                    guard(&input, &config)?;
+                    for id in seed(&database(&input, &db)?, &seeders, input.value("module")).await? {
+                        println!("seeded {id}");
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-        })?
+            },
+        )?
         .describe("Run every module's seeders.")
         .option("connection", None, None)
         .option("module", None, None)
         .flag("force", None);
 
     commands
-        .add("route:list", ENGINE, move |_| {
+        .add("session:gc", ENGINE, |_: Input, sessions: Arc<Sessions>| async move {
+            println!("{} session(s) deleted", sessions.sweep().await?);
+            Ok(())
+        })?
+        .describe("Delete expired sessions.");
+
+    // Prints and does not write: replacing a live key by accident ends every token it signed.
+    commands
+        .add("security:key", ENGINE, |_: Input| async {
+            println!("{}", generate_key()?);
+            Ok(())
+        })?
+        .describe("Print a new application key.");
+
+    commands
+        .add("route:list", ENGINE, move |_: Input| {
             let http = http.clone();
             async move {
                 for route in http.router().routes() {
                     let name = route.name.as_deref().unwrap_or("-");
-                    println!("{:<7} {:<24} {:<14} {name}", route.method, route.path, route.module);
+                    let exempt = if route.csrf { "" } else { "  (no CSRF check)" };
+                    println!(
+                        "{:<7} {:<24} {:<14} {name}{exempt}",
+                        route.method, route.path, route.module
+                    );
                 }
                 Ok(())
             }
@@ -168,7 +211,7 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
         .describe("List routes.");
 
     commands
-        .add("module:list", ENGINE, move |_| {
+        .add("module:list", ENGINE, move |_: Input| {
             let modules = modules.clone();
             async move {
                 for module in modules {
@@ -187,8 +230,7 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
     Ok(commands)
 }
 
-async fn listen(app: Arc<HttpApp>, input: Input) -> Result<()> {
-    let config = input.services.get::<Config>()?;
+async fn listen(app: Arc<HttpApp>, input: Input, config: Arc<Config>) -> Result<()> {
     let defaults = ServerOptions::default();
     let options = ServerOptions {
         max_body_bytes: config.u64("http.max_body_bytes", defaults.max_body_bytes as u64) as usize,

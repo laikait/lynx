@@ -3,32 +3,77 @@
 //! Lookup order, first hit wins: the theme, `templates/`, `templates/<Module>/`,
 //! the module's embedded copy.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use lynx_core::{Error, Result};
-use minijinja::{AutoEscape, Environment, ErrorKind, State, Value, context};
+use lynx_core::{Binder, Bound, Error, RequestContext, Result, Services};
+use minijinja::{AutoEscape, Environment, ErrorKind, Value, context};
 use serde::Serialize;
+
+/// Loads what one slot partial shows.
+pub type SlotData = Binder<RequestContext, Result<serde_json::Value>>;
+type Loader = Bound<RequestContext, Result<serde_json::Value>>;
+
+// A partial may hold slots of its own, but not for ever.
+const MAX_SLOT_DEPTH: usize = 8;
+
+struct Entry {
+    module: &'static str,
+    template: String,
+    priority: i32,
+    data: Option<SlotData>,
+    loader: OnceLock<Loader>,
+}
 
 /// Templates registered into layout slots, in the order they print.
 #[derive(Default)]
 pub struct Slots {
-    entries: HashMap<String, Vec<(i32, String)>>,
+    entries: HashMap<String, Vec<Entry>>,
 }
 
 impl Slots {
-    pub fn add(&mut self, slot: &str, template: &str, priority: i32) {
+    pub fn add(&mut self, slot: &str, module: &'static str, template: &str, priority: i32, data: Option<SlotData>) {
         let list = self.entries.entry(slot.to_owned()).or_default();
-        let at = list.partition_point(|(p, _)| *p <= priority);
-        list.insert(at, (priority, template.to_owned()));
+        let at = list.partition_point(|e| e.priority <= priority);
+        let entry = Entry {
+            module,
+            template: template.to_owned(),
+            priority,
+            data,
+            loader: OnceLock::new(),
+        };
+        list.insert(at, entry);
     }
 }
+
+// A place in a rendered page where a slot's partials still have to go.
+struct Pending {
+    marker: String,
+    slot: String,
+    passed: Value,
+}
+
+thread_local! {
+    // Filled by `slot()` while one template renders, which never awaits.
+    static PENDING: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A value every template sees, computed from the request it renders for.
+pub type Provided = Box<dyn Fn(&RequestContext) -> Result<Option<String>> + Send + Sync>;
+
+// The provided value that `csrf_field()` reads.
+const CSRF_TOKEN: &str = "csrf_token";
 
 /// One compiled environment per theme, so a theme's layout is never cached for another.
 pub struct Views {
     default: Environment<'static>,
     themes: HashMap<String, Environment<'static>>,
+    slots: Slots,
+    provided: Vec<(&'static str, Provided)>,
 }
 
 impl Views {
@@ -45,38 +90,144 @@ impl Views {
             }
         }
         let embedded = Arc::new(embedded);
-        let slots = Arc::new(slots);
-        let build = |theme: Option<&str>| environment(&root, theme.map(str::to_owned), embedded.clone(), slots.clone());
+        let build = |theme: Option<&str>| environment(&root, theme.map(str::to_owned), embedded.clone());
         Ok(Self {
             default: build(None),
             themes: themes.iter().map(|t| (t.clone(), build(Some(t)))).collect(),
+            slots,
+            provided: Vec::new(),
         })
     }
 
-    /// `name` has no extension: `home`, `@Notes/index`.
-    pub fn render(&self, name: &str, data: impl Serialize) -> Result<String> {
-        render(&self.default, name, data)
+    /// Makes `name` a variable in every template, over anything else of that name.
+    pub fn provide(&mut self, name: &'static str, value: Provided) {
+        self.provided.push((name, value));
     }
 
-    pub fn render_themed(&self, theme: &str, name: &str, data: impl Serialize) -> Result<String> {
-        let environment = self
-            .themes
-            .get(theme)
-            .ok_or_else(|| Error::internal(format!("no theme \"{theme}\" is registered")))?;
-        render(environment, name, data)
+    fn provided(&self, ctx: &RequestContext) -> Result<Value> {
+        let mut values = std::collections::BTreeMap::new();
+        for (name, provide) in &self.provided {
+            if let Some(value) = provide(ctx)? {
+                values.insert(*name, value);
+            }
+        }
+        Ok(Value::from(minijinja::value::Serde(values)))
+    }
+
+    // Renders one template with the provided values laid over its data.
+    fn render_one(
+        &self,
+        environment: &Environment<'static>,
+        ctx: &RequestContext,
+        name: &str,
+        data: Value,
+    ) -> Result<Rendered> {
+        let provided = self.provided(ctx)?;
+        render(environment, name, context! { ..provided, ..data })
+    }
+
+    /// Gives every slot's data function its services. Fails if one is missing.
+    pub fn bind(&self, services: &Services) -> Result<()> {
+        for (slot, entries) in &self.slots.entries {
+            for entry in entries {
+                if let Some(data) = &entry.data {
+                    let loader = data(services)
+                        .map_err(|e| Error::boot(format!("slot {slot} (module {}): {e}", entry.module)))?;
+                    let _ = entry.loader.set(loader);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `name` has no extension: `home`, `@Notes/index`. `ctx` reaches the slots' data functions.
+    pub fn render(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+        data: impl Serialize,
+    ) -> impl Future<Output = Result<String>> + Send {
+        // The template renders now, so `data` is not held across the await.
+        let data = Value::from(minijinja::value::Serde(&data));
+        let first = self.render_one(&self.default, ctx, name, data);
+        self.fill(&self.default, ctx.clone(), first)
+    }
+
+    pub fn render_themed(
+        &self,
+        ctx: &RequestContext,
+        theme: &str,
+        name: &str,
+        data: impl Serialize,
+    ) -> impl Future<Output = Result<String>> + Send {
+        let environment = self.themes.get(theme);
+        let first = match environment {
+            Some(environment) => {
+                let data = Value::from(minijinja::value::Serde(&data));
+                self.render_one(environment, ctx, name, data)
+            }
+            None => Err(Error::internal(format!("no theme \"{theme}\" is registered"))),
+        };
+        self.fill(environment.unwrap_or(&self.default), ctx.clone(), first)
+    }
+
+    // Fills the slots a template asked for, loading only those partials' data.
+    async fn fill(
+        &self,
+        environment: &Environment<'static>,
+        ctx: RequestContext,
+        first: Result<Rendered>,
+    ) -> Result<String> {
+        let (mut page, mut pending) = first?;
+        for _ in 0..MAX_SLOT_DEPTH {
+            if pending.is_empty() {
+                return Ok(page);
+            }
+            let mut nested = Vec::new();
+            for wanted in pending {
+                let mut output = String::new();
+                for entry in self
+                    .slots
+                    .entries
+                    .get(&wanted.slot)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    let loaded = match entry.loader.get() {
+                        Some(loader) => Value::from(minijinja::value::Serde(loader(ctx.clone()).await?)),
+                        None if entry.data.is_some() => {
+                            return Err(Error::internal("slot data was never bound to its services"));
+                        }
+                        None => context! {},
+                    };
+                    // What the template passed wins over what the module loaded.
+                    let data = context! { ..wanted.passed.clone(), ..loaded };
+                    let (part, more) = self.render_one(environment, &ctx, &entry.template, data)?;
+                    output.push_str(&part);
+                    nested.extend(more);
+                }
+                page = page.replace(&wanted.marker, &output);
+            }
+            pending = nested;
+        }
+        Err(Error::internal("slots are nested too deeply"))
     }
 }
 
-fn render(environment: &Environment<'static>, name: &str, data: impl Serialize) -> Result<String> {
+type Rendered = (String, Vec<Pending>);
+
+fn render(environment: &Environment<'static>, name: &str, data: Value) -> Result<Rendered> {
+    PENDING.with_borrow_mut(Vec::clear);
     let template = environment.get_template(name).map_err(Error::internal)?;
-    template.render(minijinja::value::Serde(&data)).map_err(Error::internal)
+    let output = template.render(data).map_err(Error::internal);
+    let pending = PENDING.take();
+    Ok((output?, pending))
 }
 
 fn environment(
     root: &std::path::Path,
     theme: Option<String>,
     embedded: Arc<HashMap<String, &'static str>>,
-    slots: Arc<Slots>,
 ) -> Environment<'static> {
     let mut environment = Environment::new();
     environment.set_auto_escape_callback(|_| AutoEscape::Html);
@@ -118,19 +269,32 @@ fn environment(
             .map(|source| (*source).to_owned()))
     });
 
-    // `{{ slot("layout.sidebar") }}`. Each partial gets only what the call passes.
-    environment.add_function(
-        "slot",
-        move |state: &State, name: String, data: Option<Value>| -> std::result::Result<Value, minijinja::Error> {
-            let mut output = String::new();
-            for (_, template) in slots.entries.get(&name).map(Vec::as_slice).unwrap_or_default() {
-                let template = state.env().get_template(template)?;
-                let data = data.clone().unwrap_or_else(|| context! {});
-                output.push_str(&template.render(data)?);
-            }
-            Ok(Value::from_safe_string(output))
-        },
-    );
+    // The hidden field a form needs. Empty when CSRF protection is off.
+    environment.add_function("csrf_field", |state: &minijinja::State| -> Value {
+        let token = state.lookup(CSRF_TOKEN);
+        let token = token.as_ref().and_then(|t| t.as_str()).filter(|t| !t.is_empty());
+        Value::from_safe_string(token.map_or_else(String::new, |token| {
+            let token = minijinja::HtmlEscape(token);
+            format!("<input type=\"hidden\" name=\"_token\" value=\"{token}\">")
+        }))
+    });
+
+    // `{{ slot("layout.sidebar") }}` leaves a marker that `Views::fill` replaces, so
+    // partials can load data asynchronously. Print the result; do not filter or test it.
+    let keys = RandomState::new();
+    environment.add_function("slot", move |name: String, passed: Option<Value>| -> Value {
+        PENDING.with_borrow_mut(|pending| {
+            // Unguessable, so stored content cannot pose as a marker.
+            let number = pending.len();
+            let marker = format!("\0slot:{:016x}:{number}\0", keys.hash_one((number, &name)));
+            pending.push(Pending {
+                marker: marker.clone(),
+                slot: name,
+                passed: passed.unwrap_or_else(|| context! {}),
+            });
+            Value::from_safe_string(marker)
+        })
+    });
     environment
 }
 
@@ -145,6 +309,7 @@ fn is_plain(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lynx_core::binder;
 
     fn write(root: &std::path::Path, name: &str, text: &str) {
         let path = root.join(name);
@@ -152,8 +317,32 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    #[test]
-    fn theme_then_application_then_module_and_themes_do_not_share_a_cache() {
+    #[tokio::test]
+    async fn slots_load_their_own_data_nest_and_keep_priority() {
+        let embedded = HashMap::from([
+            (
+                "M/page".to_owned(),
+                "<{{ slot(\"side\", {\"from\": \"page\"}) }}|{{ slot(\"none\") }}>",
+            ),
+            ("M/first".to_owned(), "{{ loaded }}{{ slot(\"inner\") }},"),
+            ("M/second".to_owned(), "{{ from }}"),
+            ("M/inner".to_owned(), "!"),
+        ]);
+        let mut slots = Slots::default();
+        slots.add("side", "M", "@M/second", 20, None);
+        let data: SlotData = binder(|_: RequestContext| async { Ok(serde_json::json!({ "loaded": "<x>" })) });
+        slots.add("side", "M", "@M/first", 10, Some(data));
+        slots.add("inner", "M", "@M/inner", 10, None);
+        let views = Views::new(PathBuf::from("no-such-directory"), &[], embedded, slots).unwrap();
+        views.bind(&Services::default()).unwrap();
+
+        let page = views.render(&RequestContext::new(), "@M/page", ()).await.unwrap();
+
+        assert_eq!(page, "<&lt;x&gt;!,page|>");
+    }
+
+    #[tokio::test]
+    async fn theme_then_application_then_module_and_themes_do_not_share_a_cache() {
         let root = std::env::temp_dir().join(format!("lynx-templates-{}", std::process::id()));
         write(&root, "layout.html", "plain[{% block c %}{% endblock %}]");
         write(&root, "dark/layout.html", "dark[{% block c %}{% endblock %}]");
@@ -168,16 +357,17 @@ mod tests {
         ]);
         let views = Views::new(root.clone(), &["dark".to_owned()], embedded, Slots::default()).unwrap();
 
-        let render = |name| views.render(name, ()).unwrap();
-        let themed = |name| views.render_themed("dark", name, ()).unwrap();
+        let ctx = RequestContext::new();
+        let render = async |name| views.render(&ctx, name, ()).await.unwrap();
+        let themed = async |name| views.render_themed(&ctx, "dark", name, ()).await.unwrap();
 
-        assert_eq!(render("@Notes/own"), "plain[own]");
-        assert_eq!(themed("@Notes/own"), "dark[own]");
-        assert_eq!(render("@Notes/own"), "plain[own]");
-        assert_eq!(render("@Notes/overridden"), "site copy");
-        assert_eq!(themed("@Notes/overridden"), "theme copy");
-        assert!(views.render("../Cargo", ()).is_err());
-        assert!(views.render_themed("unknown", "layout", ()).is_err());
+        assert_eq!(render("@Notes/own").await, "plain[own]");
+        assert_eq!(themed("@Notes/own").await, "dark[own]");
+        assert_eq!(render("@Notes/own").await, "plain[own]");
+        assert_eq!(render("@Notes/overridden").await, "site copy");
+        assert_eq!(themed("@Notes/overridden").await, "theme copy");
+        assert!(views.render(&ctx, "../Cargo", ()).await.is_err());
+        assert!(views.render_themed(&ctx, "unknown", "layout", ()).await.is_err());
 
         std::fs::remove_dir_all(root).unwrap();
     }

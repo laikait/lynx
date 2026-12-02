@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use lynx::{
     Config, Connections, Error, HookKey, Hooks, Input, ModuleContext, Query, Request, RequestContext, Response, Result,
-    Row, Views,
+    Row, Sessions, Views,
 };
 use serde::Serialize;
 
@@ -44,6 +44,12 @@ impl Notes {
         row.as_ref().map(note).transpose()
     }
 
+    pub async fn titled(&self, title: &str) -> Result<bool> {
+        let mut db = self.connections.get(None)?;
+        let query = Query::table("notes").filter("title", "=", title);
+        Ok(query.first(&mut db).await?.is_some())
+    }
+
     pub async fn add(&self, ctx: &RequestContext, title: &str) -> Result<()> {
         let title = title.trim();
         if title.is_empty() {
@@ -74,7 +80,7 @@ pub fn module(m: &mut ModuleContext) {
         s.singleton(|b| {
             Ok(Notes {
                 connections: b.get::<Connections>()?,
-                hooks: (*b.get::<Arc<Hooks>>()?).clone(),
+                hooks: b.get::<Hooks>()?,
                 page_size: b.get::<Config>()?.u64("Notes.page_size", 25),
             })
         });
@@ -82,6 +88,7 @@ pub fn module(m: &mut ModuleContext) {
 
     m.routes(|r| {
         r.get("/notes", index).name("notes.index");
+        r.post("/notes", store).name("notes.store");
         r.get("/notes/{id}", show).name("notes.show").constrain("id", r"\d+");
     });
 
@@ -92,30 +99,46 @@ pub fn module(m: &mut ModuleContext) {
         Ok(())
     });
 
-    m.slot("layout.sidebar", "@Notes/sidebar", 20);
+    m.slot_with("layout.sidebar", "@Notes/sidebar", 20, sidebar);
 }
 
-async fn index(request: Request) -> Result<Response> {
-    let notes = request.service::<Notes>()?.latest().await?;
-    let page = request
-        .service::<Views>()?
-        .render("@Notes/index", serde_json::json!({ "notes": notes }))?;
+async fn index(request: Request, notes: Arc<Notes>, views: Arc<Views>, sessions: Arc<Sessions>) -> Result<Response> {
+    let status = sessions.open(&request.ctx).await?.get::<String>("status");
+    let data = serde_json::json!({ "notes": notes.latest().await?, "status": status });
+    let page = views.render(&request.ctx, "@Notes/index", data).await?;
     Ok(Response::html(page))
 }
 
-async fn show(request: Request) -> Result<Response> {
+// The CSRF token was checked before this runs.
+async fn store(request: Request, notes: Arc<Notes>, sessions: Arc<Sessions>) -> Result<Response> {
+    let title = request.input("title").unwrap_or_default();
+    let title = title.trim();
+    let status = if title.is_empty() {
+        "A note needs a title."
+    } else if notes.titled(title).await? {
+        "There is already a note with that title."
+    } else {
+        notes.add(&request.ctx, title).await?;
+        "Note added."
+    };
+    sessions.open(&request.ctx).await?.flash("status", status)?;
+    Response::redirect("/notes")
+}
+
+async fn show(request: Request, notes: Arc<Notes>) -> Result<Response> {
     let id = request.param_int("id")?;
-    let note = request
-        .service::<Notes>()?
-        .find(id)
-        .await?
-        .ok_or_else(Error::not_found)?;
+    let note = notes.find(id).await?.ok_or_else(Error::not_found)?;
     Response::json(&note)
 }
 
-async fn add(input: Input) -> Result<()> {
-    let title = input.required("title")?.to_owned();
-    input.services.get::<Notes>()?.add(&input.ctx, &title).await?;
+// The sidebar is on every page that uses the layout, so it loads its own notes.
+async fn sidebar(_: RequestContext, notes: Arc<Notes>) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({ "recent": notes.latest().await? }))
+}
+
+async fn add(input: Input, notes: Arc<Notes>) -> Result<()> {
+    let title = input.required("title")?;
+    notes.add(&input.ctx, title).await?;
     println!("added \"{title}\"");
     Ok(())
 }

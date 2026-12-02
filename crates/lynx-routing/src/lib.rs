@@ -18,6 +18,8 @@ pub struct Route<H> {
     pub name: Option<String>,
     pub module: &'static str,
     pub handler: H,
+    /// On unless the route opts out.
+    pub csrf: bool,
     constraints: HashMap<String, String>,
 }
 
@@ -29,12 +31,33 @@ impl<H> Route<H> {
             name: None,
             module,
             handler,
+            csrf: true,
             constraints: HashMap::new(),
         }
     }
 
+    /// The same route with another kind of handler.
+    pub fn try_map<T>(self, map: impl FnOnce(H) -> Result<T>) -> Result<Route<T>> {
+        Ok(Route {
+            handler: map(self.handler)?,
+            method: self.method,
+            path: self.path,
+            name: self.name,
+            module: self.module,
+            csrf: self.csrf,
+            constraints: self.constraints,
+        })
+    }
+
     pub fn name(&mut self, name: impl Into<String>) -> &mut Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Accepts unsafe requests without a CSRF token. Only for callers that prove
+    /// themselves another way, such as a bearer token or a signed webhook.
+    pub fn without_csrf(&mut self) -> &mut Self {
+        self.csrf = false;
         self
     }
 

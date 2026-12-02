@@ -1,12 +1,22 @@
 use std::future::Future;
-use std::sync::Arc;
 
 use lynx_console::{Command, Commands, Input};
-use lynx_core::{Filters, HookKey, Hooks, RequestContext, Result, ServiceBuilder, Services};
-use lynx_http::{Handler, Request, Response};
+use lynx_core::{Binder, Filters, HookKey, Hooks, Inject, RequestContext, Result, ServiceBuilder, Services, binder};
+use lynx_http::{Request, Response};
 use lynx_migration::{Migration, Seeder};
 use lynx_routing::Route;
+use lynx_template::SlotData;
 use serde_json::{Map, Value};
+
+/// A route handler still waiting for its services.
+pub type HandlerBinder = Binder<Request, Result<Response>>;
+
+pub(crate) struct SlotDeclaration {
+    pub(crate) slot: String,
+    pub(crate) template: String,
+    pub(crate) priority: i32,
+    pub(crate) data: Option<SlotData>,
+}
 
 type Deferred<T> = Vec<Box<dyn FnOnce(&mut T) -> Result<()>>>;
 type Routes = Vec<Box<dyn FnOnce(&mut RouteCollector)>>;
@@ -33,7 +43,7 @@ pub struct ModuleContext {
     pub(crate) services: Deferred<ServiceBuilder>,
     pub(crate) routes: Routes,
     pub(crate) commands: CommandDeclarations,
-    pub(crate) slots: Vec<(String, String, i32)>,
+    pub(crate) slots: Vec<SlotDeclaration>,
     pub(crate) hooks: HookDeclarations,
     pub(crate) filters: FilterDeclarations,
     pub(crate) boot: BootCallbacks,
@@ -103,7 +113,29 @@ impl ModuleContext {
 
     /// Prints `template` where a layout says `{{ slot("name") }}`.
     pub fn slot(&mut self, slot: &str, template: &str, priority: i32) -> &mut Self {
-        self.slots.push((slot.to_owned(), template.to_owned(), priority));
+        self.add_slot(slot, template, priority, None)
+    }
+
+    /// A slot partial with data of its own, so it works on any module's page.
+    /// `data` takes the request context and any services, and what it returns is
+    /// the partial's context. It runs only when a page prints the slot.
+    pub fn slot_with<Args>(
+        &mut self,
+        slot: &str,
+        template: &str,
+        priority: i32,
+        data: impl Inject<RequestContext, Result<Value>, Args>,
+    ) -> &mut Self {
+        self.add_slot(slot, template, priority, Some(binder(data)))
+    }
+
+    fn add_slot(&mut self, slot: &str, template: &str, priority: i32, data: Option<SlotData>) -> &mut Self {
+        self.slots.push(SlotDeclaration {
+            slot: slot.to_owned(),
+            template: template.to_owned(),
+            priority,
+            data,
+        });
         self
     }
 
@@ -126,16 +158,17 @@ impl ModuleContext {
 
 pub struct RouteCollector<'a> {
     pub(crate) module: &'static str,
-    pub(crate) routes: &'a mut Vec<Route<Handler>>,
+    pub(crate) routes: &'a mut Vec<Route<HandlerBinder>>,
 }
 
 macro_rules! verbs {
     ($($name:ident => $method:literal),*) => {$(
-        pub fn $name<F, Fut>(&mut self, path: &str, handler: F) -> &mut Route<Handler>
-        where
-            F: Fn(Request) -> Fut + Send + Sync + 'static,
-            Fut: Future<Output = Result<Response>> + Send + 'static,
-        {
+        /// The handler takes the request, then any services as `Arc<Service>`.
+        pub fn $name<Args>(
+            &mut self,
+            path: &str,
+            handler: impl Inject<Request, Result<Response>, Args>,
+        ) -> &mut Route<HandlerBinder> {
             self.add($method, path, handler)
         }
     )*};
@@ -144,13 +177,13 @@ macro_rules! verbs {
 impl RouteCollector<'_> {
     verbs!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE");
 
-    fn add<F, Fut>(&mut self, method: &'static str, path: &str, handler: F) -> &mut Route<Handler>
-    where
-        F: Fn(Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Response>> + Send + 'static,
-    {
-        let handler: Handler = Arc::new(move |request| Box::pin(handler(request)));
-        self.routes.push(Route::new(method, path, self.module, handler));
+    fn add<Args>(
+        &mut self,
+        method: &'static str,
+        path: &str,
+        handler: impl Inject<Request, Result<Response>, Args>,
+    ) -> &mut Route<HandlerBinder> {
+        self.routes.push(Route::new(method, path, self.module, binder(handler)));
         self.routes.last_mut().expect("just pushed")
     }
 }
@@ -161,11 +194,8 @@ pub struct CommandCollector<'a> {
 }
 
 impl CommandCollector<'_> {
-    pub fn add<F, Fut>(&mut self, name: &str, handler: F) -> Result<&mut Command>
-    where
-        F: Fn(Input) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
+    /// The handler takes the input, then any services as `Arc<Service>`.
+    pub fn add<Args>(&mut self, name: &str, handler: impl Inject<Input, Result<()>, Args>) -> Result<&mut Command> {
         self.commands.add(name, self.module, handler)
     }
 }

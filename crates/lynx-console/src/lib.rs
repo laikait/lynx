@@ -1,21 +1,15 @@
 //! Command declarations, parsing and dispatch. Independent of HTTP.
 
+use lynx_core::{Binder, Error, Inject, RequestContext, Result, Services, binder};
 use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
-use std::sync::Arc;
-
-use lynx_core::{BoxFuture, Error, RequestContext, Result, Services};
 
 pub const OK: i32 = 0;
 pub const FAILURE: i32 = 1;
 pub const USAGE: i32 = 2;
 pub const NOT_FOUND: i32 = 127;
 
-pub type Handler = Arc<dyn Fn(Input) -> BoxFuture<'static, Result<()>> + Send + Sync>;
-
-/// What a command receives.
+/// What a command receives. Services are named as further parameters of the handler.
 pub struct Input {
-    pub services: Services,
     pub ctx: RequestContext,
     values: HashMap<String, String>,
     flags: Vec<String>,
@@ -55,7 +49,7 @@ pub struct Command {
     pub description: String,
     arguments: Vec<Argument>,
     options: Vec<Opt>,
-    handler: Handler,
+    handler: Binder<Input, Result<()>>,
 }
 
 impl Command {
@@ -178,30 +172,39 @@ pub struct Commands {
 }
 
 impl Commands {
-    pub fn add<F, Fut>(&mut self, name: &str, module: &'static str, handler: F) -> Result<&mut Command>
-    where
-        F: Fn(Input) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
+    pub fn add<Args>(
+        &mut self,
+        name: &str,
+        module: &'static str,
+        handler: impl Inject<Input, Result<()>, Args>,
+    ) -> Result<&mut Command> {
         if let Some(existing) = self.commands.get(name) {
             return Err(Error::boot(format!(
                 "command \"{name}\" is declared by both {} and {module}",
                 existing.module
             )));
         }
-        let handler: Handler = Arc::new(move |input| Box::pin(handler(input)));
         Ok(self.commands.entry(name.to_owned()).or_insert(Command {
             name: name.to_owned(),
             module,
             description: String::new(),
             arguments: Vec::new(),
             options: Vec::new(),
-            handler,
+            handler: binder(handler),
         }))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Command> {
         self.commands.values()
+    }
+
+    /// Fails if any command needs a service that is not registered.
+    pub fn check(&self, services: &Services) -> Result<()> {
+        for command in self.iter() {
+            (command.handler)(services)
+                .map_err(|e| Error::boot(format!("command {} (module {}): {e}", command.name, command.module)))?;
+        }
+        Ok(())
     }
 
     /// Runs `args[0]` and returns the exit code.
@@ -224,12 +227,15 @@ impl Commands {
             }
         };
         let input = Input {
-            services,
             ctx: RequestContext::new(),
             values,
             flags,
         };
-        match (command.handler)(input).await {
+        let outcome = match (command.handler)(&services) {
+            Ok(handler) => handler(input).await,
+            Err(error) => Err(error),
+        };
+        match outcome {
             Ok(()) => OK,
             Err(error) => {
                 eprintln!("{name}: {error}");
@@ -246,7 +252,7 @@ mod tests {
     fn sync_command() -> Commands {
         let mut commands = Commands::default();
         commands
-            .add("sync", "Test", |_| async { Ok(()) })
+            .add("sync", "Test", |_: Input| async { Ok(()) })
             .unwrap()
             .argument("since", false)
             .option("limit", Some('l'), Some("25"))

@@ -2,7 +2,7 @@
 
 The Laika Rust framework: LPHP's module-first architecture in Rust.
 
-**Early development. There is no authentication, session or CSRF protection yet, so do not expose it to a network you do not trust.** Design and current gaps: [docs/architecture.md](docs/architecture.md).
+**Early development. There is no authentication or rate limiting yet, so do not expose it to a network you do not trust.** Design and current gaps: [docs/architecture.md](docs/architecture.md).
 
 ## Setup
 
@@ -53,4 +53,17 @@ cargo fmt --all --check
 2. Add it as a dependency in `app/Cargo.toml`.
 3. Add one `.module("Name", module_name::module)` line in `app/src/lib.rs`.
 
+A route handler, command or slot data function names the services it needs as parameters, after the request, input or request context:
+
+```rust
+async fn show(request: Request, notes: Arc<Notes>) -> Result<Response>
+```
+
+The application refuses to start if one is not registered. To put a block on every page that uses the layout, use `m.slot_with("layout.sidebar", "@Notes/sidebar", 20, sidebar)`, where `sidebar` returns the partial's data. Templates print a slot with `{{ slot("layout.sidebar") }}`; they cannot filter or test what it returns.
+
+For sessions, take `sessions: Arc<Sessions>` and call `let session = sessions.open(&request.ctx).await?`, then `get`, `set`, `flash` or `invalidate`. Run `migrate` first. Run `session:gc` periodically to delete expired sessions.
+
+CSRF protection is on for every `POST`, `PUT`, `PATCH` and `DELETE`. Put `{{ csrf_field() }}` inside each form, and read fields with `request.input("title")`. Scripts send the value of the `__Host-XSRF-TOKEN` cookie in an `X-CSRF-TOKEN` header. A route called with a bearer token or a signed webhook opts out with `.without_csrf()`. Set the `APP_KEY` environment variable to the output of `security:key` so that tokens are signed.
+
+The session and CSRF cookies are HTTPS-only. Chrome and Edge also accept them on `http://localhost`; for other plain-HTTP setups, set `cookie.secure = false` in `config/session.toml`.
 A migration is a file in `Database/Migrations/` named `YYYY_MM_DD_HHMMSS_what_it_does.rs` with a `migration()` function. A seeder in `Database/Seeders/` has a `run` function. Neither needs registering.

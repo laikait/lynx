@@ -1,0 +1,122 @@
+//! Reading the `Cookie` header and writing `Set-Cookie`.
+
+use http::header::{COOKIE, HeaderMap};
+use lynx_core::{Error, Result};
+
+/// The cookies a request arrived with. The pipeline puts them in the request
+/// context, so code that only has the context can read them.
+#[derive(Default)]
+pub struct Cookies(Vec<(String, String)>);
+
+impl Cookies {
+    pub(crate) fn parse(headers: &HeaderMap) -> Self {
+        let pairs = headers
+            .get_all(COOKIE)
+            .iter()
+            .filter_map(|header| header.to_str().ok())
+            .flat_map(|header| header.split(';'))
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()));
+        Self(pairs.collect())
+    }
+
+    /// The first cookie of that name.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+/// A cookie to send. `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/` unless changed.
+#[derive(Debug, Clone)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    pub path: String,
+    pub domain: Option<String>,
+    /// Seconds. Absent means until the browser closes; zero removes the cookie.
+    pub max_age: Option<u64>,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: SameSite,
+}
+
+impl Cookie {
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            path: "/".to_owned(),
+            domain: None,
+            max_age: None,
+            secure: true,
+            http_only: true,
+            same_site: SameSite::Lax,
+        }
+    }
+
+    /// The header value. Refuses anything that could add an attribute or a header.
+    pub(crate) fn header(&self) -> Result<String> {
+        let token = |c: char| c.is_ascii_graphic() && !"()<>@,;:\\\"/[]?={}".contains(c);
+        let value = |c: char| c.is_ascii_graphic() && !"\",;\\".contains(c);
+        let attribute = |c: char| (c == ' ' || c.is_ascii_graphic()) && c != ';';
+        let valid = !self.name.is_empty()
+            && self.name.chars().all(token)
+            && self.value.chars().all(value)
+            && self.path.chars().all(attribute)
+            && self.domain.iter().all(|d| d.chars().all(attribute));
+        if !valid {
+            return Err(Error::internal(format!(
+                "cookie \"{}\" has a character that is not allowed",
+                self.name.escape_debug()
+            )));
+        }
+
+        let mut header = format!("{}={}; Path={}", self.name, self.value, self.path);
+        if let Some(domain) = &self.domain {
+            header.push_str(&format!("; Domain={domain}"));
+        }
+        if let Some(max_age) = self.max_age {
+            header.push_str(&format!("; Max-Age={max_age}"));
+        }
+        if self.secure {
+            header.push_str("; Secure");
+        }
+        if self.http_only {
+            header.push_str("; HttpOnly");
+        }
+        header.push_str(match self.same_site {
+            SameSite::Strict => "; SameSite=Strict",
+            SameSite::Lax => "; SameSite=Lax",
+            SameSite::None => "; SameSite=None",
+        });
+        Ok(header)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_by_default_and_closed_to_injection() {
+        assert_eq!(
+            Cookie::new("session", "abc").header().unwrap(),
+            "session=abc; Path=/; Secure; HttpOnly; SameSite=Lax"
+        );
+        for (name, value) in [
+            ("a b", "v"),
+            ("a", "v; Domain=evil"),
+            ("a", "v\r\nSet-Cookie: x=1"),
+            ("", "v"),
+        ] {
+            assert!(Cookie::new(name, value).header().is_err(), "{name:?} {value:?}");
+        }
+    }
+}

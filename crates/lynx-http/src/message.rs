@@ -1,13 +1,13 @@
-use std::sync::Arc;
-
 use bytes::Bytes;
-use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
+use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, SET_COOKIE};
 use http::{HeaderMap, Method, StatusCode};
-use lynx_core::{Error, RequestContext, Result, Services};
+use lynx_core::{Error, RequestContext, Result};
 use serde::Serialize;
 
+use crate::{Cookie, Cookies};
+
 /// One request, owned by whoever is handling it. Nothing here is shared with
-/// other requests except the immutable services.
+/// other requests.
 pub struct Request {
     pub method: Method,
     /// Percent-decoded.
@@ -17,7 +17,6 @@ pub struct Request {
     pub body: Bytes,
     pub ctx: RequestContext,
     pub(crate) params: Vec<(String, String)>,
-    pub(crate) services: Services,
 }
 
 impl Request {
@@ -39,7 +38,6 @@ impl Request {
             body: Bytes::new(),
             ctx: RequestContext::new(),
             params: Vec::new(),
-            services: Services::default(),
         })
     }
 
@@ -54,8 +52,22 @@ impl Request {
             .ok_or_else(Error::not_found)
     }
 
-    pub fn service<T: Send + Sync + 'static>(&self) -> Result<Arc<T>> {
-        self.services.get()
+    /// A field of a submitted form: the first of that name in an
+    /// `application/x-www-form-urlencoded` body. The query string is not looked
+    /// at, and multipart bodies are not read yet.
+    pub fn input(&self, name: &str) -> Option<String> {
+        let kind = self.headers.get(CONTENT_TYPE)?.to_str().ok()?;
+        let kind = kind.split(';').next().unwrap_or(kind).trim();
+        if !kind.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+            return None;
+        }
+        form_urlencoded::parse(&self.body)
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.into_owned())
+    }
+
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        Cookies::parse(&self.headers).get(name).map(str::to_owned)
     }
 
     pub fn wants_json(&self) -> bool {
@@ -92,6 +104,19 @@ impl Response {
     pub fn json(value: &impl Serialize) -> Result<Self> {
         let body = serde_json::to_vec(value).map_err(Error::internal)?;
         Ok(Self::new(StatusCode::OK, body).typed("application/json"))
+    }
+
+    /// 303 See Other: the browser follows with a GET, whatever the request was.
+    pub fn redirect(location: &str) -> Result<Self> {
+        let location = HeaderValue::from_str(location).map_err(Error::internal)?;
+        Ok(Self::new(StatusCode::SEE_OTHER, Bytes::new()).with_header(LOCATION, location))
+    }
+
+    /// Adds a cookie, keeping any already added.
+    pub fn with_cookie(mut self, cookie: &Cookie) -> Result<Self> {
+        let value = HeaderValue::from_str(&cookie.header()?).map_err(Error::internal)?;
+        self.headers.append(SET_COOKIE, value);
+        Ok(self)
     }
 
     pub fn with_status(mut self, status: StatusCode) -> Self {

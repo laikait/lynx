@@ -1,1 +1,8 @@
-<nav><a href="/notes">Notes</a></nav>
+<nav>
+<a href="/notes">Notes</a>
+<ul>
+{% for note in recent %}
+<li><a href="/notes/{{ note.id }}">{{ note.title }}</a></li>
+{% endfor %}
+</ul>
+</nav>

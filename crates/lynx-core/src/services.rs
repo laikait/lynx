@@ -20,8 +20,13 @@ pub struct ServiceBuilder {
 
 impl ServiceBuilder {
     pub fn instance<T: Send + Sync + 'static>(&mut self, value: T) {
+        self.shared(Arc::new(value));
+    }
+
+    /// An instance something else already holds.
+    pub fn shared<T: Send + Sync + 'static>(&mut self, value: Arc<T>) {
         self.pending.remove(&TypeId::of::<T>());
-        self.built.insert(TypeId::of::<T>(), Arc::new(value));
+        self.built.insert(TypeId::of::<T>(), value);
     }
 
     /// A later registration for the same type replaces an earlier one.

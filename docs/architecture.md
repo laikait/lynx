@@ -268,26 +268,55 @@ Accepted 2026-12-02.
 
 ## 10. Built so far
 
-Steps 1 to 3 of section 8: the baseline, the core and the thin slice. Step 4, reviewing the design, is next.
+Steps 1 to 3 of section 8: the baseline, the core and the thin slice. Step 4, reviewing the design, is under way: service checking at boot and slot data are done; the maintainer's review of how a module is written is next.
 
 ### Differences from section 5
 
 - A `lynx-build` crate was added. A module's `build.rs` calls it to embed migrations, seeders and templates, so adding or deleting a file is enough.
-- Services check their dependencies on each other at boot. A handler asks for a service with `request.service::<T>()`, so a service that only a handler needs and nobody registered fails that request, not the boot. Section 5.3 intended otherwise.
-- Handlers receive a `Request`; there are no typed parameter extractors yet.
+- Route handlers, commands and slot data functions name their services as parameters (`async fn show(request: Request, notes: Arc<Notes>)`, up to six). The engine fills them in at boot, so a service nobody registered stops the application. `Request` and `Input` have no run-time service lookup. `on_boot` callbacks still receive `Services`, which also fails at boot.
+- Route parameters and the request body have no typed extractors yet: a handler reads them from `Request`.
+- A slot partial can have its own data function (`m.slot_with`). `slot()` leaves a marker while the template renders; afterwards the data functions of only the printed slots run and the partials replace the markers. So rendering a page is `async` and takes the request context, a template can print a slot but not filter or test its output, and a failing data function fails the page.
 - An asynchronous hook listener gets a clone of the payload.
 - `RequestContext` holds per-request values behind a lock.
 - A dropped transaction rolls back (tested with a cancelled future).
+
+### Sessions
+
+`lynx-session` follows LPHP's session reference: lazy loading, hashed ids, flash data, change-log commits, idle and absolute limits, and a grace period after regeneration. A handler takes `sessions: Arc<Sessions>` and calls `sessions.open(&request.ctx)`; the engine saves on `response.instance`. `session:gc` removes expired rows, and the engine owns the `sessions` migration.
+
+Differences from LPHP:
+
+- Only the database store exists.
+- The cookie is `Secure` unless `session.cookie.secure` is false. LPHP follows the request's scheme, which LYNX cannot know behind a proxy until trusted proxies exist. Chrome and Edge accept it on `http://localhost` and `http://127.0.0.1` (checked); other browsers have not been checked.
+- A response with a 5xx status saves nothing.
+- A response that used the session gets `Cache-Control: no-store` unless it set its own.
+- Login uses `regenerate_for_privilege_change()`; there is no `followable` argument.
+- The table is always `sessions`.
+- There is no `session.regenerated` hook. CSRF asks the session whether its id is changing, which covers its own need.
+
+### CSRF
+
+`lynx-security` follows LPHP: `POST`, `PUT`, `PATCH` and `DELETE` are refused unless the token in the CSRF cookie comes back in a `_token` field or an `X-CSRF-TOKEN` / `X-XSRF-TOKEN` header, and an `Origin` header, if sent, must name this host. The cookie is `__Host-XSRF-TOKEN`. The token is signed with `security.key` (`APP_KEY`) when there is one, kept while valid, and replaced when the session id changes. A route opts out with `.without_csrf()`; `route:list` marks it. Templates have `csrf_field()` and `csrf_token`. A refusal is a 403 that says which proof was missing.
+
+Settings: `security.key`, `security.csrf.enabled`, `check_origin`, `lifetime` (7200), `host_prefix`, and `secure` (follows `session.cookie.secure`).
+
+Differences from LPHP:
+
+- The cookie is sent with HTML responses, after a change of session id, and when code asks for the token. LPHP sends it with every response that lacks one, which would put a cookie on every API response.
+- `_token` is read from URL-encoded bodies only. JSON and multipart requests use the header.
+- Whether the cookie is `Secure` is a setting, not read from the request, for the same reason as the session cookie.
+- On an exempt route the request context holds `CsrfExempt`. Nothing acts on it yet: authentication must not take identity from the session there, and until it exists a handler on an exempt route must not trust the session either.
+- There is no `security:check` command; `serve` warns when there is no key.
 
 ### Not built
 
 | Area | Missing |
 |---|---|
-| Security | CSRF, sessions, authentication, rate limiting, request guard, security headers. **Not safe to expose.** |
+| Security | Authentication, rate limiting, request size rules per route, security headers, `security:check`. **Not safe to expose.** |
 | Database | Drivers other than SQLite; savepoints, isolation levels, retries; joins, grouping, aggregates, `whereIn`, upsert; foreign keys and `alter` in the schema builder; capability table |
 | Migrations | `--pretend` for seeders; a lock for databases that need one |
-| HTTP | Trusted proxies, base path, cookies, redirects, files, multipart, streaming, assets, maintenance mode, request id headers |
-| Templates | Themes selected by route; module template filters and functions; translations. A slot partial receives only what the layout passes, so slots needing their own data are still undesigned |
+| HTTP | Trusted proxies, base path, typed request bodies, files, multipart, streaming, assets, maintenance mode, request id headers |
+| Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
 | Observability | Request ids, profiling, query diagnostics |

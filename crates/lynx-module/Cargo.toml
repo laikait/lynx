@@ -14,6 +14,8 @@ lynx-database.workspace = true
 lynx-migration.workspace = true
 lynx-template.workspace = true
 lynx-http.workspace = true
+lynx-session.workspace = true
+lynx-security.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

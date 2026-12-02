@@ -3,17 +3,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lynx_console::Commands;
-use lynx_core::{Config, Error, Filters, Hooks, Result, ServiceBuilder, Services};
+use lynx_core::{Config, Error, Filters, Hooks, RequestContext, Result, ServiceBuilder, Services};
 use lynx_database::Connections;
-use lynx_http::HttpApp;
+use lynx_http::{HttpApp, RESPONSE_INSTANCE, Response};
 use lynx_migration::{Migration, Owned, Seeder};
 use lynx_routing::Router;
+use lynx_security::{Csrf, CsrfExempt};
+use lynx_session::Sessions;
 use lynx_template::{Slots, Views};
 
 use crate::context::{CommandCollector, FilterCollector, HookCollector, ModuleContext, RouteCollector};
 use crate::resolve::{Declared, SHARED, order};
 
 type Declare = fn(&mut ModuleContext);
+
+// Owns what the engine itself declares; no module may take the name.
+const ENGINE: &str = "Engine";
 
 pub struct Engine {
     config: Config,
@@ -102,7 +107,11 @@ impl Engine {
         }
 
         let mut embedded_templates = HashMap::new();
-        let mut migrations = Vec::new();
+        let mut migrations = vec![Owned {
+            module: ENGINE,
+            name: lynx_session::MIGRATION_NAME,
+            item: lynx_session::MIGRATION,
+        }];
         let mut seeders = Vec::new();
         for context in &mut contexts {
             let module = context.id;
@@ -127,6 +136,10 @@ impl Engine {
         let mut builder = ServiceBuilder::default();
         builder.instance(config.clone());
         builder.instance(Connections::from_config(&config));
+        let sessions = Arc::new(Sessions::from_config(&config, builder.get::<Connections>()?)?);
+        builder.shared(sessions.clone());
+        let csrf = Arc::new(Csrf::from_config(&config)?);
+        builder.shared(csrf.clone());
         for context in &mut contexts {
             for declare in context.services.drain(..) {
                 declare(&mut builder)?;
@@ -145,17 +158,21 @@ impl Engine {
         }
 
         let mut slots = Slots::default();
-        for context in &contexts {
-            for (slot, template, priority) in &context.slots {
-                slots.add(slot, template, *priority);
+        for context in &mut contexts {
+            for d in context.slots.drain(..) {
+                slots.add(&d.slot, context.id, &d.template, d.priority, d.data);
             }
         }
-        builder.instance(Views::new(
+        let mut views = Views::new(
             templates,
             &config.strings("templates.themes"),
             embedded_templates,
             slots,
-        )?);
+        )?;
+        let tokens = csrf.clone();
+        views.provide("csrf_token", Box::new(move |ctx| tokens.token(ctx)));
+        let views = Arc::new(views);
+        builder.shared(views.clone());
 
         let mut commands = Commands::default();
         for context in &mut contexts {
@@ -189,13 +206,40 @@ impl Engine {
             }
         }
 
+        // Last, so that a module's response filters can still change the session.
+        // The token goes first: it depends on what the session was asked to do.
+        let tokens = csrf.clone();
+        filters.add(RESPONSE_INSTANCE, i32::MAX, ENGINE, move |ctx, response| {
+            tokens.commit(ctx, response)
+        })?;
+        filters.add_async(
+            RESPONSE_INSTANCE,
+            i32::MAX,
+            ENGINE,
+            move |ctx: RequestContext, response: Response| {
+                let sessions = sessions.clone();
+                async move { sessions.commit(&ctx, response).await }
+            },
+        )?;
+
         // Boot: hooks are immutable now, so services may hold them.
         let hooks = Arc::new(hooks);
         let filters = Arc::new(filters);
-        builder.instance(hooks.clone());
-        builder.instance(filters.clone());
+        builder.shared(hooks.clone());
+        builder.shared(filters.clone());
         let services = builder.build()?;
+
+        // Every function that names services gets them now, or the boot fails.
+        let routes = routes
+            .into_iter()
+            .map(|route| {
+                let at = format!("route {} {} (module {})", route.method, route.path, route.module);
+                route.try_map(|bind| bind(&services).map_err(|e| Error::boot(format!("{at}: {e}"))))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let router = Router::compile(routes)?;
+        views.bind(&services)?;
+        commands.check(&services)?;
 
         for context in &mut contexts {
             for run in context.boot.drain(..) {
@@ -214,7 +258,15 @@ impl Engine {
         info.extend(inactive);
 
         Ok(Booted {
-            http: Arc::new(HttpApp::new(router, hooks, filters, services.clone())),
+            http: Arc::new(
+                HttpApp::new(router, hooks, filters).guarded(Box::new(move |request, route| {
+                    if route.csrf {
+                        return csrf.check(request);
+                    }
+                    request.ctx.insert(CsrfExempt);
+                    Ok(())
+                })),
+            ),
             commands,
             services,
             migrations: Arc::new(migrations),
@@ -228,7 +280,7 @@ fn check_ids(modules: &[(&'static str, Declare)], disabled: &[String]) -> Result
     for (index, (id, _)) in modules.iter().enumerate() {
         let valid = id.starts_with(|c: char| c.is_ascii_uppercase())
             && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !valid {
+        if !valid || *id == ENGINE {
             return Err(Error::boot(format!("\"{id}\" is not a module name")));
         }
         if modules[..index].iter().any(|(other, _)| other == id) {

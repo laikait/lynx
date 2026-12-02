@@ -2,6 +2,12 @@
 {% block title %}Notes{% endblock %}
 {% block content %}
 <h1>Notes</h1>
+{% if status %}<p role="status">{{ status }}</p>{% endif %}
+<form method="post" action="/notes">
+{{ csrf_field() }}
+<label>Title <input name="title" required maxlength="200"></label>
+<button>Add note</button>
+</form>
 <ul>
 {% for note in notes %}
 <li><a href="/notes/{{ note.id }}">{{ note.title }}</a></li>

@@ -1,5 +1,7 @@
 //! The module every application has: the home page and the health check.
 
+use std::sync::Arc;
+
 use lynx::{ModuleContext, RESPONSE_INSTANCE, Request, Response, Result, Views, header};
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
@@ -23,8 +25,8 @@ pub fn module(m: &mut ModuleContext) {
     });
 }
 
-async fn home(request: Request) -> Result<Response> {
-    Ok(Response::html(request.service::<Views>()?.render("home", ())?))
+async fn home(request: Request, views: Arc<Views>) -> Result<Response> {
+    Ok(Response::html(views.render(&request.ctx, "home", ()).await?))
 }
 
 async fn health(_: Request) -> Result<Response> {

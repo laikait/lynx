@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lynx::{
-    Booted, Config, Connections, DISPATCH_BEFORE, Engine, Method, Migrator, ModuleContext, Request, Response,
-    ServerOptions, StatusCode, seed,
+    Booted, Config, Connections, DISPATCH_BEFORE, Engine, Input, Method, Migrator, ModuleContext, Request,
+    RequestContext, Response, ServerOptions, StatusCode, seed,
 };
 
 fn templates() -> PathBuf {
@@ -46,7 +46,8 @@ async fn command_writes_and_page_reads_with_escaping_and_slot() {
 
     assert_eq!(status, StatusCode::OK);
     assert!(page.contains("Welcome to LYNX"), "the seeded note: {page}");
-    assert_eq!(page.matches("Welcome to LYNX").count(), 1, "seeding twice adds nothing");
+    let main = page.split("<aside>").next().unwrap();
+    assert_eq!(main.matches("Welcome to LYNX").count(), 1, "seeding twice adds nothing");
     assert!(page.contains("&lt;script&gt;") && !page.contains("<script>"), "{page}");
     assert!(
         page.contains("<nav>"),
@@ -67,7 +68,7 @@ async fn json_and_errors() {
 
     assert_eq!(get(&booted, "/notes/999").await.0, StatusCode::NOT_FOUND);
     assert_eq!(get(&booted, "/notes/abc").await.0, StatusCode::NOT_FOUND);
-    let wrong_method = booted.http.handle(Request::new(Method::POST, "/notes").unwrap()).await;
+    let wrong_method = booted.http.handle(Request::new(Method::PUT, "/notes").unwrap()).await;
     assert_eq!(wrong_method.status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(wrong_method.headers["x-content-type-options"], "nosniff");
 }
@@ -81,6 +82,64 @@ async fn disabling_a_module_removes_its_routes_commands_and_slot() {
     assert_eq!(get(&booted, "/notes").await.0, StatusCode::NOT_FOUND);
     assert_eq!(command(&booted, &["notes:add", "x"]).await, 127);
     assert!(!get(&booted, "/").await.1.contains("<nav>"));
+}
+
+#[tokio::test]
+async fn a_slot_shows_its_modules_data_on_another_modules_page() {
+    let booted = boot_with(Config::default(), |e| e).await;
+
+    let (status, home) = get(&booted, "/").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(home.contains("Welcome to LYNX"), "{home}");
+    assert!(!home.contains('\0'), "no marker is left behind");
+}
+
+struct Unregistered;
+
+fn needs_in_a_route(m: &mut ModuleContext) {
+    m.routes(|r| {
+        r.get("/broken", |_: Request, _: Arc<Unregistered>| async {
+            Ok(Response::text(""))
+        });
+    });
+}
+
+fn needs_in_a_command(m: &mut ModuleContext) {
+    m.commands(|c| {
+        c.add("broken", |_: Input, _: Arc<Unregistered>| async { Ok(()) })?;
+        Ok(())
+    });
+}
+
+fn needs_in_a_slot(m: &mut ModuleContext) {
+    m.slot_with(
+        "layout.sidebar",
+        "x",
+        1,
+        |_: RequestContext, _: Arc<Unregistered>| async { Ok(serde_json::Value::Null) },
+    );
+}
+
+type Declare = fn(&mut ModuleContext);
+
+#[test]
+fn a_service_nobody_registered_stops_the_boot() {
+    let cases: [(Declare, &str); 3] = [
+        (needs_in_a_route, "route GET /broken"),
+        (needs_in_a_command, "command broken"),
+        (needs_in_a_slot, "slot layout.sidebar"),
+    ];
+    for (module, place) in cases {
+        let engine = app::install(Engine::new(Config::default(), templates())).module("Broken", module);
+
+        let Err(error) = engine.boot() else {
+            panic!("{place}: booted without the service");
+        };
+
+        let message = error.to_string();
+        assert!(message.contains(place) && message.contains("Unregistered"), "{message}");
+    }
 }
 
 #[derive(Debug)]
@@ -102,8 +161,8 @@ fn probe(m: &mut ModuleContext) {
             let user = request.ctx.get::<User>().expect("set by the hook");
             Ok(Response::text(user.0.clone()))
         });
-        r.get("/panic", |_| async { panic!("boom") });
-        r.get("/slow", |_| async {
+        r.get("/panic", |_: Request| async { panic!("boom") });
+        r.get("/slow", |_: Request| async {
             tokio::time::sleep(Duration::from_secs(5)).await;
             Ok(Response::text("late"))
         });

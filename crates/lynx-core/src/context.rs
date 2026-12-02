@@ -44,6 +44,13 @@ impl RequestContext {
         values.insert(TypeId::of::<T>(), Arc::new(value));
     }
 
+    /// The value of that type, made first if there is none. `make` must not use the context.
+    pub fn get_or_insert_with<T: Send + Sync + 'static>(&self, make: impl FnOnce() -> T) -> Arc<T> {
+        let mut values = self.0.values.lock().unwrap_or_else(|e| e.into_inner());
+        let value = values.entry(TypeId::of::<T>()).or_insert_with(|| Arc::new(make()));
+        value.clone().downcast::<T>().expect("keyed by TypeId")
+    }
+
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         let values = self.0.values.lock().unwrap_or_else(|e| e.into_inner());
         values

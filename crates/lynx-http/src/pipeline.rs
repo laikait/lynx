@@ -4,12 +4,16 @@ use std::sync::Arc;
 use futures_util::FutureExt;
 use http::StatusCode;
 use http::header::{ALLOW, HeaderValue};
-use lynx_core::{BoxFuture, Error, Filters, HookKey, Hooks, RequestContext, Result, Services};
-use lynx_routing::{Match, Router};
+use lynx_core::{Bound, Error, Filters, HookKey, Hooks, RequestContext, Result};
+use lynx_routing::{Match, Route, Router};
 
-use crate::{Request, Response};
+use crate::{Cookies, Request, Response};
 
-pub type Handler = Arc<dyn Fn(Request) -> BoxFuture<'static, Result<Response>> + Send + Sync>;
+pub type Handler = Bound<Request, Result<Response>>;
+
+/// Looks at a request once its route is known and before anything handles it.
+/// An error refuses the request.
+pub type Guard = Box<dyn Fn(&Request, &Route<Handler>) -> Result<()> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RequestInfo {
@@ -29,17 +33,22 @@ pub struct HttpApp {
     router: Router<Handler>,
     hooks: Arc<Hooks>,
     filters: Arc<Filters>,
-    services: Services,
+    guard: Option<Guard>,
 }
 
 impl HttpApp {
-    pub fn new(router: Router<Handler>, hooks: Arc<Hooks>, filters: Arc<Filters>, services: Services) -> Self {
+    pub fn new(router: Router<Handler>, hooks: Arc<Hooks>, filters: Arc<Filters>) -> Self {
         Self {
             router,
             hooks,
             filters,
-            services,
+            guard: None,
         }
+    }
+
+    pub fn guarded(mut self, guard: Guard) -> Self {
+        self.guard = Some(guard);
+        self
     }
 
     pub fn router(&self) -> &Router<Handler> {
@@ -47,9 +56,11 @@ impl HttpApp {
     }
 
     /// Always produces a response: failures and panics become error documents.
-    pub async fn handle(&self, mut request: Request) -> Response {
-        request.services = self.services.clone();
+    pub async fn handle(&self, request: Request) -> Response {
         let ctx = request.ctx.clone();
+        if request.headers.contains_key(http::header::COOKIE) {
+            ctx.insert(Cookies::parse(&request.headers));
+        }
         let json = request.wants_json();
         let head = request.method == http::Method::HEAD;
 
@@ -90,10 +101,10 @@ impl HttpApp {
 
         self.fire(REQUEST_RECEIVED, &ctx, &info).await?;
 
-        let handler = match self.router.find(request.method.as_str(), &request.path) {
+        let route = match self.router.find(request.method.as_str(), &request.path) {
             Match::Found { route, params } => {
                 request.params = params;
-                route.handler.clone()
+                route
             }
             Match::MethodNotAllowed(allowed) => {
                 let allow = HeaderValue::from_str(&allowed.join(", ")).map_err(Error::internal)?;
@@ -104,8 +115,11 @@ impl HttpApp {
         };
 
         self.fire(ROUTE_MATCHED, &ctx, &info).await?;
+        if let Some(guard) = &self.guard {
+            guard(&request, route)?;
+        }
         self.fire(DISPATCH_BEFORE, &ctx, &info).await?;
-        let response = handler(request).await?;
+        let response = (route.handler)(request).await?;
         self.fire(DISPATCH_AFTER, &ctx, &info).await?;
         Ok(response)
     }

@@ -10,6 +10,7 @@ publish.workspace = true
 lynx-core.workspace = true
 lynx-routing.workspace = true
 bytes.workspace = true
+form_urlencoded.workspace = true
 futures-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
