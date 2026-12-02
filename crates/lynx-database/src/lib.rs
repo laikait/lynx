@@ -14,10 +14,10 @@ mod write;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use lynx_core::{BoxFuture, Config, Error, Result};
+use lynx_core::{BoxFuture, Cipher, Config, Error, Result};
 
 pub use grammar::Dialect;
-pub use model::{Model, Tracked, delete, find, group_by, index_by, store};
+pub use model::{Model, Tracked, delete, find, group_by, index_by, load, reseal, store};
 pub use page::{CursorPage, Page};
 pub use query::Query;
 pub use schema::{Column, Table, Tables};
@@ -28,6 +28,11 @@ pub trait Executor: Send {
     fn dialect(&self) -> Dialect;
     fn fetch<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>>;
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>>;
+
+    /// What encrypts the encrypted fields of models stored through this.
+    fn cipher(&self) -> Option<&dyn Cipher> {
+        None
+    }
 }
 
 /// One adapter per driver implements this.
@@ -47,6 +52,7 @@ pub(crate) trait DriverTransaction: Executor {
 #[derive(Clone)]
 pub struct Database {
     driver: Arc<dyn Driver>,
+    cipher: Option<Arc<dyn Cipher>>,
 }
 
 impl Database {
@@ -55,15 +61,23 @@ impl Database {
         if url.starts_with("sqlite:") {
             return Ok(Self {
                 driver: Arc::new(sqlite::Sqlite::open(url, max_connections)?),
+                cipher: None,
             });
         }
         // The URL is not echoed: it can hold a password.
         Err(Error::boot("only sqlite: database URLs are supported so far"))
     }
 
+    /// Needed to store or load a model with encrypted fields.
+    pub fn with_cipher(mut self, cipher: Arc<dyn Cipher>) -> Self {
+        self.cipher = Some(cipher);
+        self
+    }
+
     pub async fn begin(&self) -> Result<Transaction> {
         Ok(Transaction {
             inner: self.driver.begin().await?,
+            cipher: self.cipher.clone(),
         })
     }
 }
@@ -80,11 +94,16 @@ impl Executor for Database {
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
         self.driver.execute(sql, bindings)
     }
+
+    fn cipher(&self) -> Option<&dyn Cipher> {
+        self.cipher.as_deref()
+    }
 }
 
 /// Rolls back when dropped without `commit`, including when a request is cancelled.
 pub struct Transaction {
     inner: Box<dyn DriverTransaction>,
+    cipher: Option<Arc<dyn Cipher>>,
 }
 
 impl Transaction {
@@ -109,6 +128,10 @@ impl Executor for Transaction {
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
         self.inner.execute(sql, bindings)
     }
+
+    fn cipher(&self) -> Option<&dyn Cipher> {
+        self.cipher.as_deref()
+    }
 }
 
 struct Declared {
@@ -122,6 +145,7 @@ struct Declared {
 pub struct Connections {
     declared: HashMap<String, Declared>,
     default: String,
+    cipher: Option<Arc<dyn Cipher>>,
 }
 
 impl Connections {
@@ -129,6 +153,7 @@ impl Connections {
         let mut connections = Self {
             declared: HashMap::new(),
             default: config.str("database.default").unwrap_or("default").to_owned(),
+            cipher: None,
         };
         if let Some(map) = config.get("database.connections").and_then(|v| v.as_object()) {
             for (name, options) in map {
@@ -148,6 +173,12 @@ impl Connections {
         connections
     }
 
+    /// Gives every connection opened from here this cipher.
+    pub fn with_cipher(mut self, cipher: Arc<dyn Cipher>) -> Self {
+        self.cipher = Some(cipher);
+        self
+    }
+
     pub fn default_name(&self) -> &str {
         &self.default
     }
@@ -161,7 +192,10 @@ impl Connections {
         if let Some(database) = declared.opened.get() {
             return Ok(database.clone());
         }
-        let database = Database::open(&declared.url, declared.max_connections)?;
+        let mut database = Database::open(&declared.url, declared.max_connections)?;
+        if let Some(cipher) = &self.cipher {
+            database = database.with_cipher(cipher.clone());
+        }
         Ok(declared.opened.get_or_init(|| database).clone())
     }
 }

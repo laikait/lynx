@@ -380,7 +380,20 @@ Differences from LPHP:
 - Ids are integers, and the column is `id`.
 - A row fills the fields directly, past any constructor; LPHP builds a model through its constructor.
 - `skip_serializing_if` on a field that then disappears is an error, not a silent lost change.
-- **No encrypted attributes yet**: there is no encrypter.
+- Encrypted fields are listed in `Model::ENCRYPTED`, not marked with an attribute.
+
+### Encryption
+
+`Encrypter` is LPHP's: XChaCha20-Poly1305 with a random nonce, the purpose authenticated with the value, and a key derived from `APP_KEY` by HKDF so that it is not the one that signs. `APP_PREVIOUS_KEYS` only decrypt. Without a key, `encrypt` fails and `decrypt` returns `None`.
+
+A model's `ENCRYPTED` columns are encrypted by `store` and decrypted by `find` and `load`, for the purpose `<table>.<column>`. The key reaches them with the database connection, which the engine sets up; a `Database` opened by hand needs `with_cipher`. Nothing is stored as plain text when something is wrong: no key, a name matching no field, or a field that is not text all fail. A column that does not decrypt is an error, never a quiet `NULL`. `reseal` writes the encrypted columns again under the current key.
+
+Differences from LPHP:
+
+- Tokens are LYNX's own and not readable by LPHP, nor the reverse.
+- The purpose names the table and column, not the class and property: renaming either column or table leaves old values unreadable.
+- `Query` writes and reads what is stored. LPHP's `insertMany()` and `updateWhere()` encrypt.
+- No encrypted cookies yet, and no `security:check` to warn about a previous key left in place.
 
 ### Rate limits
 
@@ -410,7 +423,7 @@ Differences from LPHP:
 
 | Area | Missing |
 |---|---|
-| Security | Database-managed roles, guest roles, API tokens, password reset, two-factor and social login, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
+| Security | Database-managed roles, guest roles, API tokens, password reset, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | Drivers other than SQLite; savepoints, isolation levels, retries; joins, grouping, aggregates other than a count, upsert; foreign keys and `alter` in the schema builder; capability table |
 | Migrations | `--pretend` for seeders; a lock for databases that need one |
 | HTTP | TLS, `X-Forwarded-Host`, base path, files, multipart, streaming, assets, maintenance mode, request id headers |
@@ -418,7 +431,7 @@ Differences from LPHP:
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
 | Observability | Request ids, profiling, query diagnostics |
-| Models | Encrypted attributes, non-integer ids, version checks, batch store |
+| Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |
 
 ### Benchmarks

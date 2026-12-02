@@ -9,7 +9,7 @@ use lynx_database::Connections;
 use lynx_http::{HttpApp, RESPONSE_INSTANCE, Response, SecurityHeaders, TrustedProxies};
 use lynx_migration::{Migration, Owned, Seeder};
 use lynx_routing::Router;
-use lynx_security::{Csrf, CsrfExempt, RateLimiter, client_key};
+use lynx_security::{Csrf, CsrfExempt, Encrypter, RateLimiter, client_key};
 use lynx_session::Sessions;
 use lynx_template::{Slots, Views};
 
@@ -136,7 +136,9 @@ impl Engine {
 
         let mut builder = ServiceBuilder::default();
         builder.instance(config.clone());
-        builder.instance(Connections::from_config(&config));
+        let encrypter = Arc::new(Encrypter::from_config(&config)?);
+        builder.shared(encrypter.clone());
+        builder.instance(Connections::from_config(&config).with_cipher(encrypter));
         let sessions = Arc::new(Sessions::from_config(&config, builder.get::<Connections>()?)?);
         builder.shared(sessions.clone());
         let csrf = Arc::new(Csrf::from_config(&config)?);

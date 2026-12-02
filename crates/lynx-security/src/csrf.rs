@@ -9,13 +9,13 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use hmac::{Hmac, Mac};
 use lynx_core::{Config, Error, RequestContext, Result};
 use lynx_http::{Cookie, Cookies, Method, Request, Response, header};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
+
+use crate::key::{KEY_BYTES, random, read_key};
 
 /// The form field that carries the token.
 pub const CSRF_FIELD: &str = "_token";
@@ -23,8 +23,6 @@ pub const CSRF_FIELD: &str = "_token";
 const HEADERS: [&str; 2] = ["x-csrf-token", "x-xsrf-token"];
 // The de-facto standard name, so that script libraries echo it unasked.
 const COOKIE: &str = "XSRF-TOKEN";
-const KEY_PREFIX: &str = "base64:";
-const KEY_BYTES: usize = 32;
 // What a signature is bound to, so a CSRF token is never valid as anything else.
 const PURPOSE: &[u8] = b"csrf\0";
 
@@ -42,17 +40,6 @@ struct State {
     rotated: bool,
 }
 
-/// A new application key, in the form `security.key` expects.
-pub fn generate_key() -> Result<String> {
-    Ok(format!("{KEY_PREFIX}{}", BASE64.encode(random()?)))
-}
-
-fn random() -> Result<[u8; KEY_BYTES]> {
-    let mut bytes = [0; KEY_BYTES];
-    getrandom::fill(&mut bytes).map_err(Error::internal)?;
-    Ok(bytes)
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -67,17 +54,8 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-// The key never appears in a message: only what is wrong with it.
-fn read_key(text: &str) -> Result<Hmac<Sha256>> {
-    let encoded = text.strip_prefix(KEY_PREFIX).unwrap_or(text);
-    let bytes = BASE64
-        .decode(encoded)
-        .map_err(|_| Error::boot("security.key is not base64; make one with security:key"))?;
-    if bytes.len() < KEY_BYTES {
-        return Err(Error::boot(format!(
-            "security.key is shorter than {KEY_BYTES} bytes; make one with security:key"
-        )));
-    }
+fn mac(key: &str) -> Result<Hmac<Sha256>> {
+    let bytes = read_key("security.key", key)?;
     Hmac::new_from_slice(&bytes).map_err(|_| Error::boot("security.key cannot be used"))
 }
 
@@ -103,7 +81,7 @@ impl Csrf {
         let key = config
             .str("security.key")
             .filter(|k| !k.is_empty())
-            .map(read_key)
+            .map(mac)
             .transpose()?;
         // Follows the session cookie unless said otherwise: both depend on HTTPS.
         let secure = config.bool("security.csrf.secure", config.bool("session.cookie.secure", true));
@@ -240,7 +218,7 @@ impl Csrf {
     }
 
     fn issue(&self) -> Result<String> {
-        let value = hex(&random()?);
+        let value = hex(&random::<KEY_BYTES>()?);
         let Some(key) = &self.key else {
             return Ok(value);
         };

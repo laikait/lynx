@@ -109,6 +109,16 @@ lynx::store(&mut db, &mut Tracked::new(another)).await?; // INSERT, filling in t
 
 `lynx::delete` removes a loaded model, and `Tracked::loaded` tracks one you read with a query of your own. Nothing loads lazily: fetch related rows with `filter_in` and match them up with `index_by` or `group_by`.
 
+To keep a text field encrypted in the database, name its column in the model:
+
+```rust
+const ENCRYPTED: &'static [&'static str] = &["tax_number"];
+```
+
+`find`, `load` and `store` then encrypt and decrypt it; a `Query` of your own sees the stored token. The `Encrypter` service does the same for other values: `encrypter.encrypt(token, "billing.api-token")?`, and `decrypt` with the same purpose. Both need `APP_KEY`. Keep it safe: what it encrypted cannot be read without it.
+
+To replace the key, set the new one as `APP_KEY` and the old one in `APP_PREVIOUS_KEYS` (comma separated), run `lynx::reseal` over every row with encrypted fields, encrypt again anything you stored yourself, and then remove the old key.
+
 CSRF protection is on for every `POST`, `PUT`, `PATCH` and `DELETE`. Put `{{ csrf_field() }}` inside each form, and read fields with `request.input("title")`. Scripts send the value of the `__Host-XSRF-TOKEN` cookie in an `X-CSRF-TOKEN` header. A route called with a bearer token or a signed webhook opts out with `.without_csrf()`. Set the `APP_KEY` environment variable to the output of `security:key` so that tokens are signed.
 
 The session and CSRF cookies are HTTPS-only. Chrome and Edge also accept them on `http://localhost`; for other plain-HTTP setups, set `cookie.secure = false` in `config/session.toml`.

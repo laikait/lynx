@@ -19,7 +19,8 @@ const ENGINE: &str = "Engine";
 
 /// Loads `config/`, boots the modules `install` adds, and runs one command.
 /// `LYNX_DATABASE_URL` overrides the default connection, `APP_KEY` overrides
-/// `security.key`.
+/// `security.key`, and `APP_PREVIOUS_KEYS` (comma separated)
+/// `security.previous_keys`.
 pub fn run(base: impl AsRef<Path>, install: impl FnOnce(Engine) -> Engine) -> ExitCode {
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
     let base = base.as_ref().to_owned();
@@ -52,6 +53,10 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Command
     }
     if let Ok(key) = std::env::var("APP_KEY") {
         config.set("security.key", key);
+    }
+    if let Ok(keys) = std::env::var("APP_PREVIOUS_KEYS") {
+        let keys: Vec<&str> = keys.split(',').map(str::trim).filter(|k| !k.is_empty()).collect();
+        config.set("security.previous_keys", keys);
     }
     let booted = install(Engine::new(config, base.join("templates"))).boot()?;
     let services = booted.services.clone();

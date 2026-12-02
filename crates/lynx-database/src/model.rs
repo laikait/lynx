@@ -4,6 +4,10 @@
 //! A model has no `save` of its own and loads nothing by itself. A repository
 //! calls [`find`], [`store`] and [`delete`], and loads related rows with a query
 //! of its own, matching them up with [`index_by`] or [`group_by`].
+//!
+//! Fields named in [`Model::ENCRYPTED`] are plain text in the model and tokens
+//! in the database, encrypted for `<table>.<column>`. Only these functions do
+//! that: a [`Query`] reads and writes what is stored.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -14,7 +18,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::write::columns;
-use crate::{Executor, Query, Value};
+use crate::{Executor, Query, Row, Value};
 
 const ID: &str = "id";
 
@@ -23,6 +27,10 @@ const ID: &str = "id";
 /// out. A row is read straight into the fields, past any constructor.
 pub trait Model: Serialize + DeserializeOwned + Send {
     const TABLE: &'static str;
+
+    /// Columns to keep encrypted. Each must be text or `NULL`; none can be
+    /// searched, sorted or made unique, as no two encryptions are alike.
+    const ENCRYPTED: &'static [&'static str] = &[];
 
     /// The field holding `id`: `None` until the model is stored.
     fn id_mut(&mut self) -> &mut Option<i64>;
@@ -46,8 +54,20 @@ impl<M: Model> Tracked<M> {
         Self { model, stored: None }
     }
 
-    /// A model just read from its row, for queries other than [`find`].
-    pub fn loaded(mut model: M) -> Result<Self> {
+    /// A model just read from its row with a query of your own. One with
+    /// encrypted fields was read as stored, so it is refused: use [`load`].
+    pub fn loaded(model: M) -> Result<Self> {
+        if !M::ENCRYPTED.is_empty() {
+            return Err(Error::internal(format!(
+                "a {} model has encrypted fields: read it with load",
+                M::TABLE
+            )));
+        }
+        Self::wrap(model)
+    }
+
+    // A model whose fields hold what the row means.
+    fn wrap(mut model: M) -> Result<Self> {
         if model.id_mut().is_none() {
             return Err(Error::internal("a loaded model has no id"));
         }
@@ -126,10 +146,16 @@ impl<M> DerefMut for Tracked<M> {
 /// The model with this id.
 pub async fn find<M: Model>(on: &mut dyn Executor, id: i64) -> Result<Option<Tracked<M>>> {
     let query = Query::table(M::TABLE).filter(ID, "=", id);
-    match query.first_as::<M>(on).await? {
-        Some(model) => Tracked::loaded(model).map(Some),
-        None => Ok(None),
+    Ok(load(on, query.limit(1)).await?.into_iter().next())
+}
+
+/// The models a query of the model's own table matches, tracked and decrypted.
+pub async fn load<M: Model>(on: &mut dyn Executor, query: Query) -> Result<Vec<Tracked<M>>> {
+    let mut rows = query.get(on).await?;
+    for row in &mut rows {
+        open::<M>(on, row)?;
     }
+    rows.iter().map(|row| Tracked::wrap(row.read()?)).collect()
 }
 
 /// Inserts a new model, filling in its id, or writes the columns that changed.
@@ -137,7 +163,10 @@ pub async fn find<M: Model>(on: &mut dyn Executor, id: i64) -> Result<Option<Tra
 ///
 /// If the transaction this ran in is rolled back, load the model again.
 pub async fn store<M: Model>(on: &mut dyn Executor, tracked: &mut Tracked<M>) -> Result<bool> {
-    let (changed, mut now) = tracked.difference(columns(&tracked.model)?)?;
+    let now = columns(&tracked.model)?;
+    check_encrypted::<M>(&now)?;
+    let (mut changed, mut now) = tracked.difference(now)?;
+    seal::<M>(on, &mut changed)?;
     if changed.is_empty() {
         if tracked.is_new() {
             return Err(Error::internal("a model with no columns cannot be stored"));
@@ -160,12 +189,78 @@ pub async fn store<M: Model>(on: &mut dyn Executor, tracked: &mut Tracked<M>) ->
     Ok(true)
 }
 
+/// [`store`], writing every encrypted column again even if unchanged, so that
+/// it is under the current key. Run it over every row before removing a key from
+/// `security.previous_keys`.
+pub async fn reseal<M: Model>(on: &mut dyn Executor, tracked: &mut Tracked<M>) -> Result<bool> {
+    if let Some(stored) = &mut tracked.stored {
+        stored.retain(|(c, _)| !M::ENCRYPTED.contains(&c.as_str()));
+    }
+    store(on, tracked).await
+}
+
 /// Deletes the row the model was loaded from. `false` means it had already gone.
 pub async fn delete<M: Model>(on: &mut dyn Executor, tracked: Tracked<M>) -> Result<bool> {
     let id = tracked
         .stored_id()
         .ok_or_else(|| Error::internal("a model that was never stored cannot be deleted"))?;
     Ok(Query::table(M::TABLE).filter(ID, "=", id).delete(on).await? > 0)
+}
+
+// A name that matches no field would leave the field meant stored as it is.
+fn check_encrypted<M: Model>(columns: &[(String, Value)]) -> Result<()> {
+    for name in M::ENCRYPTED {
+        let value = columns.iter().find(|(c, _)| c == name).map(|(_, v)| v);
+        if *name == ID || !matches!(value, Some(Value::Text(_) | Value::Null)) {
+            return Err(unfit::<M>(name, "is not a text field of the model"));
+        }
+    }
+    Ok(())
+}
+
+fn seal<M: Model>(on: &dyn Executor, changed: &mut [(String, Value)]) -> Result<()> {
+    for (column, value) in changed {
+        if let Value::Text(text) = value
+            && M::ENCRYPTED.contains(&column.as_str())
+        {
+            let cipher = on
+                .cipher()
+                .ok_or_else(|| unfit::<M>(column, "has no cipher to encrypt it"))?;
+            *text = cipher.seal(text, &purpose::<M>(column))?;
+        }
+    }
+    Ok(())
+}
+
+// Anything that does not decrypt is an error, never a quiet `None`: another
+// key, a changed token, or plain text from before the field was encrypted.
+fn open<M: Model>(on: &dyn Executor, row: &mut Row) -> Result<()> {
+    for name in M::ENCRYPTED {
+        let at = row.columns.iter().position(|c| c == name);
+        let at = at.ok_or_else(|| unfit::<M>(name, "was not read"))?;
+        match &row.values[at] {
+            Value::Null => {}
+            Value::Text(token) => {
+                let cipher = on
+                    .cipher()
+                    .ok_or_else(|| unfit::<M>(name, "has no cipher to decrypt it"))?;
+                let value = cipher.open(token, &purpose::<M>(name));
+                row.values[at] = Value::Text(value.ok_or_else(|| unfit::<M>(name, "does not decrypt"))?);
+            }
+            _ => return Err(unfit::<M>(name, "does not decrypt")),
+        }
+    }
+    Ok(())
+}
+
+// A token is good in the one column it was made for.
+fn purpose<M: Model>(column: &str) -> String {
+    format!("{}.{column}", M::TABLE)
+}
+
+// Names the column and never the value.
+fn unfit<M: Model>(column: &str, problem: &str) -> Error {
+    Error::internal(format!("the encrypted column \"{}.{column}\" {problem}", M::TABLE))
 }
 
 /// Items by a key each has its own of, for a relation to one.

@@ -1,5 +1,6 @@
 //! Shared foundation: errors, configuration, services, request context, hooks and filters.
 
+mod cipher;
 mod config;
 mod context;
 mod error;
@@ -7,6 +8,7 @@ mod hooks;
 mod inject;
 mod services;
 
+pub use cipher::Cipher;
 pub use config::Config;
 pub use context::RequestContext;
 pub use error::{Error, Invalid, Result};
