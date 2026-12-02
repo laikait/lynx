@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "modules/*", "app", "benchmarks/raw-http"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+lynx = { path = "crates/lynx" }
+lynx-build = { path = "crates/lynx-build" }
+lynx-core = { path = "crates/lynx-core" }
+lynx-routing = { path = "crates/lynx-routing" }
+lynx-console = { path = "crates/lynx-console" }
+lynx-database = { path = "crates/lynx-database" }
+lynx-migration = { path = "crates/lynx-migration" }
+lynx-template = { path = "crates/lynx-template" }
+lynx-module = { path = "crates/lynx-module" }
+lynx-http = { path = "crates/lynx-http" }
+
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "http1"] }
+minijinja = { version = "3", features = ["serde"] }
+percent-encoding = "2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+unicode-normalization = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

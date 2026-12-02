@@ -1,0 +1,5 @@
+default = "default"
+
+# LYNX_DATABASE_URL overrides this. The system/ folder is created below.
+[connections.default]
+url = "sqlite://system/app.db"

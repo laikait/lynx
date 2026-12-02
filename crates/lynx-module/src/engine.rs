@@ -1,0 +1,247 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use lynx_console::Commands;
+use lynx_core::{Config, Error, Filters, Hooks, Result, ServiceBuilder, Services};
+use lynx_database::Connections;
+use lynx_http::HttpApp;
+use lynx_migration::{Migration, Owned, Seeder};
+use lynx_routing::Router;
+use lynx_template::{Slots, Views};
+
+use crate::context::{CommandCollector, FilterCollector, HookCollector, ModuleContext, RouteCollector};
+use crate::resolve::{Declared, SHARED, order};
+
+type Declare = fn(&mut ModuleContext);
+
+pub struct Engine {
+    config: Config,
+    templates: PathBuf,
+    modules: Vec<(&'static str, Declare)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleInfo {
+    pub id: &'static str,
+    pub version: String,
+    pub enabled: bool,
+}
+
+/// A started application. Nothing in it changes from here on.
+pub struct Booted {
+    pub http: Arc<HttpApp>,
+    pub commands: Commands,
+    pub services: Services,
+    pub migrations: Arc<Vec<Owned<Migration>>>,
+    pub seeders: Arc<Vec<Owned<Seeder>>>,
+    /// Enabled modules in registration order, then disabled ones.
+    pub modules: Vec<ModuleInfo>,
+}
+
+impl Engine {
+    pub fn new(config: Config, templates: impl Into<PathBuf>) -> Self {
+        Self {
+            config,
+            templates: templates.into(),
+            modules: Vec::new(),
+        }
+    }
+
+    /// `id` is the module's folder name.
+    pub fn module(mut self, id: &'static str, declare: Declare) -> Self {
+        self.modules.push((id, declare));
+        self
+    }
+
+    pub fn boot(self) -> Result<Booted> {
+        let Self {
+            mut config,
+            templates,
+            modules,
+        } = self;
+        let disabled = config.strings("modules.disabled");
+        check_ids(&modules, &disabled)?;
+
+        // Load: a disabled module's code never runs.
+        let mut contexts = Vec::new();
+        let mut inactive = Vec::new();
+        for (id, declare) in modules {
+            if disabled.iter().any(|d| d == id) {
+                inactive.push(ModuleInfo {
+                    id,
+                    version: String::new(),
+                    enabled: false,
+                });
+                continue;
+            }
+            let mut context = ModuleContext::new(id);
+            declare(&mut context);
+            contexts.push(context);
+        }
+
+        // Resolve.
+        let declared: Vec<Declared<'_>> = contexts
+            .iter()
+            .map(|c| Declared {
+                id: c.id,
+                version: &c.version,
+                requires: &c.requires,
+            })
+            .collect();
+        let positions = order(&declared, &disabled)?;
+        let mut slotted: Vec<Option<ModuleContext>> = contexts.into_iter().map(Some).collect();
+        let mut contexts: Vec<ModuleContext> = positions
+            .into_iter()
+            .map(|i| slotted[i].take().expect("each position once"))
+            .collect();
+
+        // Register, one category at a time.
+        for context in &mut contexts {
+            config.defaults(context.id, std::mem::take(&mut context.config));
+        }
+
+        let mut embedded_templates = HashMap::new();
+        let mut migrations = Vec::new();
+        let mut seeders = Vec::new();
+        for context in &mut contexts {
+            let module = context.id;
+            let embedded = std::mem::take(&mut context.embedded);
+            for (name, source) in embedded.templates {
+                embedded_templates.insert(format!("{module}/{name}"), source);
+            }
+            migrations.extend(
+                embedded
+                    .migrations
+                    .into_iter()
+                    .map(|(name, item)| Owned { module, name, item }),
+            );
+            seeders.extend(
+                embedded
+                    .seeders
+                    .into_iter()
+                    .map(|(name, item)| Owned { module, name, item }),
+            );
+        }
+
+        let mut builder = ServiceBuilder::default();
+        builder.instance(config.clone());
+        builder.instance(Connections::from_config(&config));
+        for context in &mut contexts {
+            for declare in context.services.drain(..) {
+                declare(&mut builder)?;
+            }
+        }
+
+        let mut routes = Vec::new();
+        for context in &mut contexts {
+            let mut collector = RouteCollector {
+                module: context.id,
+                routes: &mut routes,
+            };
+            for declare in context.routes.drain(..) {
+                declare(&mut collector);
+            }
+        }
+
+        let mut slots = Slots::default();
+        for context in &contexts {
+            for (slot, template, priority) in &context.slots {
+                slots.add(slot, template, *priority);
+            }
+        }
+        builder.instance(Views::new(
+            templates,
+            &config.strings("templates.themes"),
+            embedded_templates,
+            slots,
+        )?);
+
+        let mut commands = Commands::default();
+        for context in &mut contexts {
+            let mut collector = CommandCollector {
+                module: context.id,
+                commands: &mut commands,
+            };
+            for declare in context.commands.drain(..) {
+                declare(&mut collector)?;
+            }
+        }
+
+        let mut hooks = Hooks::default();
+        for context in &mut contexts {
+            let mut collector = HookCollector {
+                module: context.id,
+                hooks: &mut hooks,
+            };
+            for declare in context.hooks.drain(..) {
+                declare(&mut collector)?;
+            }
+        }
+        let mut filters = Filters::default();
+        for context in &mut contexts {
+            let mut collector = FilterCollector {
+                module: context.id,
+                filters: &mut filters,
+            };
+            for declare in context.filters.drain(..) {
+                declare(&mut collector)?;
+            }
+        }
+
+        // Boot: hooks are immutable now, so services may hold them.
+        let hooks = Arc::new(hooks);
+        let filters = Arc::new(filters);
+        builder.instance(hooks.clone());
+        builder.instance(filters.clone());
+        let services = builder.build()?;
+        let router = Router::compile(routes)?;
+
+        for context in &mut contexts {
+            for run in context.boot.drain(..) {
+                run(&services)?;
+            }
+        }
+
+        let mut info: Vec<ModuleInfo> = contexts
+            .iter()
+            .map(|c| ModuleInfo {
+                id: c.id,
+                version: c.version.clone(),
+                enabled: true,
+            })
+            .collect();
+        info.extend(inactive);
+
+        Ok(Booted {
+            http: Arc::new(HttpApp::new(router, hooks, filters, services.clone())),
+            commands,
+            services,
+            migrations: Arc::new(migrations),
+            seeders: Arc::new(seeders),
+            modules: info,
+        })
+    }
+}
+
+fn check_ids(modules: &[(&'static str, Declare)], disabled: &[String]) -> Result<()> {
+    for (index, (id, _)) in modules.iter().enumerate() {
+        let valid = id.starts_with(|c: char| c.is_ascii_uppercase())
+            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(Error::boot(format!("\"{id}\" is not a module name")));
+        }
+        if modules[..index].iter().any(|(other, _)| other == id) {
+            return Err(Error::boot(format!("module {id} is installed twice")));
+        }
+    }
+    for name in disabled {
+        if name == SHARED {
+            return Err(Error::boot("Shared cannot be disabled"));
+        }
+        if !modules.iter().any(|(id, _)| id == name) {
+            return Err(Error::boot(format!("cannot disable {name}: it is not installed")));
+        }
+    }
+    Ok(())
+}

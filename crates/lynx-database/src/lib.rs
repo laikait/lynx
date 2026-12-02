@@ -1,0 +1,190 @@
+//! SQL access: named connections, raw SQL, a query builder, transactions and schema.
+//! Knows nothing about modules or migrations. Only `grammar` and `schema` write SQL.
+
+mod grammar;
+mod query;
+mod schema;
+mod sqlite;
+mod value;
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+use lynx_core::{BoxFuture, Config, Error, Result};
+
+pub use grammar::Dialect;
+pub use query::Query;
+pub use schema::{Column, Table, Tables};
+pub use value::{Row, Value};
+
+/// Anything statements can run on: a database or an open transaction.
+pub trait Executor: Send {
+    fn dialect(&self) -> Dialect;
+    fn fetch<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>>;
+    fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>>;
+}
+
+/// One adapter per driver implements this.
+pub(crate) trait Driver: Send + Sync {
+    fn dialect(&self) -> Dialect;
+    fn fetch<'a>(&'a self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>>;
+    fn execute<'a>(&'a self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>>;
+    fn begin(&self) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>>;
+}
+
+pub(crate) trait DriverTransaction: Executor {
+    fn commit(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
+    fn rollback(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
+}
+
+/// A pooled connection. Cheap to clone.
+#[derive(Clone)]
+pub struct Database {
+    driver: Arc<dyn Driver>,
+}
+
+impl Database {
+    /// Opens nothing until the first statement.
+    pub fn open(url: &str, max_connections: u32) -> Result<Self> {
+        if url.starts_with("sqlite:") {
+            return Ok(Self {
+                driver: Arc::new(sqlite::Sqlite::open(url, max_connections)?),
+            });
+        }
+        // The URL is not echoed: it can hold a password.
+        Err(Error::boot("only sqlite: database URLs are supported so far"))
+    }
+
+    pub async fn begin(&self) -> Result<Transaction> {
+        Ok(Transaction {
+            inner: self.driver.begin().await?,
+        })
+    }
+}
+
+impl Executor for Database {
+    fn dialect(&self) -> Dialect {
+        self.driver.dialect()
+    }
+
+    fn fetch<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>> {
+        self.driver.fetch(sql, bindings)
+    }
+
+    fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
+        self.driver.execute(sql, bindings)
+    }
+}
+
+/// Rolls back when dropped without `commit`, including when a request is cancelled.
+pub struct Transaction {
+    inner: Box<dyn DriverTransaction>,
+}
+
+impl Transaction {
+    pub async fn commit(self) -> Result<()> {
+        self.inner.commit().await
+    }
+
+    pub async fn rollback(self) -> Result<()> {
+        self.inner.rollback().await
+    }
+}
+
+impl Executor for Transaction {
+    fn dialect(&self) -> Dialect {
+        self.inner.dialect()
+    }
+
+    fn fetch<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>> {
+        self.inner.fetch(sql, bindings)
+    }
+
+    fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
+        self.inner.execute(sql, bindings)
+    }
+}
+
+struct Declared {
+    url: String,
+    max_connections: u32,
+    opened: OnceLock<Database>,
+}
+
+/// Named connections from `database.connections.<name>.url`.
+#[derive(Default)]
+pub struct Connections {
+    declared: HashMap<String, Declared>,
+    default: String,
+}
+
+impl Connections {
+    pub fn from_config(config: &Config) -> Self {
+        let mut connections = Self {
+            declared: HashMap::new(),
+            default: config.str("database.default").unwrap_or("default").to_owned(),
+        };
+        if let Some(map) = config.get("database.connections").and_then(|v| v.as_object()) {
+            for (name, options) in map {
+                if let Some(url) = options.get("url").and_then(|v| v.as_str()) {
+                    let max = options.get("max_connections").and_then(|v| v.as_u64()).unwrap_or(10);
+                    connections.declared.insert(
+                        name.clone(),
+                        Declared {
+                            url: url.to_owned(),
+                            max_connections: max.clamp(1, 1000) as u32,
+                            opened: OnceLock::new(),
+                        },
+                    );
+                }
+            }
+        }
+        connections
+    }
+
+    pub fn default_name(&self) -> &str {
+        &self.default
+    }
+
+    pub fn get(&self, name: Option<&str>) -> Result<Database> {
+        let name = name.unwrap_or(&self.default);
+        let declared = self
+            .declared
+            .get(name)
+            .ok_or_else(|| Error::internal(format!("no database connection \"{name}\" is configured")))?;
+        if let Some(database) = declared.opened.get() {
+            return Ok(database.clone());
+        }
+        let database = Database::open(&declared.url, declared.max_connections)?;
+        Ok(declared.opened.get_or_init(|| database).clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_dropped_transaction_rolls_back() {
+        let mut database = Database::open("sqlite::memory:", 1).unwrap();
+        database.execute("CREATE TABLE t (n BIGINT)", Vec::new()).await.unwrap();
+
+        // What a request timeout does: the future holding the transaction is dropped.
+        let work = async {
+            let mut transaction = database.begin().await.unwrap();
+            Query::table("t")
+                .insert(&mut transaction, vec![("n", 1.into())])
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+            transaction.commit().await.unwrap();
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), work)
+                .await
+                .is_err()
+        );
+
+        assert!(Query::table("t").get(&mut database).await.unwrap().is_empty());
+    }
+}

@@ -1,0 +1,175 @@
+//! The thin slice end to end, including the isolation test the design calls for.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use lynx::{
+    Booted, Config, Connections, DISPATCH_BEFORE, Engine, Method, Migrator, ModuleContext, Request, Response,
+    ServerOptions, StatusCode, seed,
+};
+
+fn templates() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../templates")
+}
+
+async fn boot_with(config: Config, install: impl FnOnce(Engine) -> Engine) -> Booted {
+    let mut config = config;
+    config.set("database.connections.default.url", "sqlite::memory:");
+    let booted = install(app::install(Engine::new(config, templates()))).boot().unwrap();
+    let database = booted.services.get::<Connections>().unwrap().get(None).unwrap();
+    Migrator::new(database.clone(), &booted.migrations)
+        .migrate()
+        .await
+        .unwrap();
+    seed(&database, &booted.seeders, None).await.unwrap();
+    seed(&database, &booted.seeders, None).await.unwrap();
+    booted
+}
+
+async fn get(booted: &Booted, path: &str) -> (StatusCode, String) {
+    let response = booted.http.handle(Request::new(Method::GET, path).unwrap()).await;
+    (response.status, String::from_utf8(response.body.to_vec()).unwrap())
+}
+
+async fn command(booted: &Booted, line: &[&str]) -> i32 {
+    let args: Vec<String> = line.iter().map(|s| (*s).to_owned()).collect();
+    booted.commands.dispatch(&args, booted.services.clone()).await
+}
+
+#[tokio::test]
+async fn command_writes_and_page_reads_with_escaping_and_slot() {
+    let booted = boot_with(Config::default(), |e| e).await;
+
+    assert_eq!(command(&booted, &["notes:add", "<script>alert(1)</script>"]).await, 0);
+    let (status, page) = get(&booted, "/notes").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Welcome to LYNX"), "the seeded note: {page}");
+    assert_eq!(page.matches("Welcome to LYNX").count(), 1, "seeding twice adds nothing");
+    assert!(page.contains("&lt;script&gt;") && !page.contains("<script>"), "{page}");
+    assert!(
+        page.contains("<nav>"),
+        "the module's slot partial is in the layout: {page}"
+    );
+}
+
+#[tokio::test]
+async fn json_and_errors() {
+    let booted = boot_with(Config::default(), |e| e).await;
+
+    let (status, body) = get(&booted, "/notes/1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["title"],
+        "Welcome to LYNX"
+    );
+
+    assert_eq!(get(&booted, "/notes/999").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&booted, "/notes/abc").await.0, StatusCode::NOT_FOUND);
+    let wrong_method = booted.http.handle(Request::new(Method::POST, "/notes").unwrap()).await;
+    assert_eq!(wrong_method.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(wrong_method.headers["x-content-type-options"], "nosniff");
+}
+
+#[tokio::test]
+async fn disabling_a_module_removes_its_routes_commands_and_slot() {
+    let mut config = Config::default();
+    config.set("modules.disabled", serde_json::json!(["Notes"]));
+    let booted = app::install(Engine::new(config, templates())).boot().unwrap();
+
+    assert_eq!(get(&booted, "/notes").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(command(&booted, &["notes:add", "x"]).await, 127);
+    assert!(!get(&booted, "/").await.1.contains("<nav>"));
+}
+
+#[derive(Debug)]
+struct User(String);
+
+// Identifies the caller before dispatch, then yields so requests interleave.
+fn probe(m: &mut ModuleContext) {
+    m.hooks(|h| {
+        h.on(DISPATCH_BEFORE, 10, |ctx, info| {
+            if let Some(name) = info.path.strip_prefix("/who/") {
+                ctx.insert(User(name.to_owned()));
+            }
+            Ok(())
+        })
+    });
+    m.routes(|r| {
+        r.get("/who/{name}", |request: Request| async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let user = request.ctx.get::<User>().expect("set by the hook");
+            Ok(Response::text(user.0.clone()))
+        });
+        r.get("/panic", |_| async { panic!("boom") });
+        r.get("/slow", |_| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(Response::text("late"))
+        });
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_requests_never_see_each_others_state() {
+    let booted = Arc::new(boot_with(Config::default(), |e| e.module("Probe", probe)).await);
+
+    let requests: Vec<_> = (0..200)
+        .map(|n| {
+            let booted = booted.clone();
+            tokio::spawn(async move {
+                let (_, body) = get(&booted, &format!("/who/user{n}")).await;
+                assert_eq!(body, format!("user{n}"));
+            })
+        })
+        .collect();
+    for request in requests {
+        request.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_handler_is_a_generic_500() {
+    let booted = boot_with(Config::default(), |e| e.module("Probe", probe)).await;
+
+    let (status, body) = get(&booted, "/panic").await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!body.contains("boom"));
+}
+
+#[tokio::test]
+async fn the_server_answers_limits_bodies_times_out_and_shuts_down() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let booted = boot_with(Config::default(), |e| e.module("Probe", probe)).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let options = ServerOptions {
+        max_body_bytes: 16,
+        request_timeout: Duration::from_millis(200),
+        ..ServerOptions::default()
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(lynx::serve(booted.http.clone(), listener, options, async {
+        let _ = stopped.await;
+    }));
+
+    let send = |request: String| async move {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        reply
+    };
+    let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+
+    assert!(send(get("/health")).await.starts_with("HTTP/1.1 200"));
+    assert!(send(get("/who/a%20b")).await.ends_with("a b"));
+    assert!(send(get("/slow")).await.starts_with("HTTP/1.1 503"));
+    let big = "POST /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 17\r\n\r\n12345678901234567";
+    assert!(send(big.to_owned()).await.starts_with("HTTP/1.1 413"));
+
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

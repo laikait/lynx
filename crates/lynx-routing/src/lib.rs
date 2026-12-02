@@ -1,0 +1,326 @@
+//! Route declarations and matching, with LPHP's semantics. Knows nothing about HTTP types.
+
+use std::collections::HashMap;
+
+use lynx_core::{Error, Result};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
+
+pub const METHODS: [&str; 7] = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"];
+
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+
+#[derive(Clone)]
+pub struct Route<H> {
+    pub method: &'static str,
+    pub path: String,
+    pub name: Option<String>,
+    pub module: &'static str,
+    pub handler: H,
+    constraints: HashMap<String, String>,
+}
+
+impl<H> Route<H> {
+    pub fn new(method: &'static str, path: impl Into<String>, module: &'static str, handler: H) -> Self {
+        Self {
+            method,
+            path: path.into(),
+            name: None,
+            module,
+            handler,
+            constraints: HashMap::new(),
+        }
+    }
+
+    pub fn name(&mut self, name: impl Into<String>) -> &mut Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// A regular expression one parameter's segment must match in full.
+    pub fn constrain(&mut self, parameter: impl Into<String>, pattern: impl Into<String>) -> &mut Self {
+        self.constraints.insert(parameter.into(), pattern.into());
+        self
+    }
+}
+
+pub enum Match<'a, H> {
+    Found {
+        route: &'a Route<H>,
+        params: Vec<(String, String)>,
+    },
+    MethodNotAllowed(Vec<&'static str>),
+    NotFound,
+}
+
+#[derive(Default)]
+struct Node {
+    literals: HashMap<String, Node>,
+    params: Vec<Param>,
+    route: Option<usize>,
+    optional: Option<usize>,
+}
+
+struct Param {
+    name: String,
+    pattern: Option<String>,
+    regex: Option<Regex>,
+    node: Node,
+}
+
+pub struct Router<H> {
+    routes: Vec<Route<H>>,
+    fixed: HashMap<&'static str, HashMap<String, usize>>,
+    trees: HashMap<&'static str, Node>,
+    named: HashMap<String, usize>,
+}
+
+impl<H> Router<H> {
+    /// Compiles once. The result is never mutated, so requests share it freely.
+    pub fn compile(routes: Vec<Route<H>>) -> Result<Self> {
+        let mut router = Self {
+            routes: Vec::new(),
+            fixed: HashMap::new(),
+            trees: HashMap::new(),
+            named: HashMap::new(),
+        };
+        for (index, route) in routes.iter().enumerate() {
+            if !METHODS.contains(&route.method) {
+                return Err(Error::boot(format!("unsupported method {}", route.method)));
+            }
+            if let Some(name) = &route.name
+                && let Some(other) = router.named.insert(name.clone(), index)
+            {
+                return Err(Error::boot(format!(
+                    "route name \"{name}\" is used by both {} and {}",
+                    routes[other].module, route.module
+                )));
+            }
+            router.insert(index, route)?;
+        }
+        router.routes = routes;
+        Ok(router)
+    }
+
+    // A later declaration of the same method and path replaces an earlier one.
+    fn insert(&mut self, index: usize, route: &Route<H>) -> Result<()> {
+        let path = normalize(&route.path);
+        if !path.contains('{') {
+            self.fixed.entry(route.method).or_default().insert(path, index);
+            return Ok(());
+        }
+        let segments = segments(&path);
+        let mut node = self.trees.entry(route.method).or_default();
+        for (position, segment) in segments.iter().enumerate() {
+            let Some(inner) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+                node = node.literals.entry((*segment).to_owned()).or_default();
+                continue;
+            };
+            let (name, optional) = match inner.strip_suffix('?') {
+                Some(name) => (name, true),
+                None => (inner, false),
+            };
+            if optional {
+                if position + 1 != segments.len() {
+                    return Err(Error::boot(format!("only the last parameter may be optional: {path}")));
+                }
+                node.optional = Some(index);
+            }
+            let pattern = route.constraints.get(name).cloned();
+            let at = match node.params.iter().position(|p| p.name == name && p.pattern == pattern) {
+                Some(at) => at,
+                None => {
+                    let regex = pattern
+                        .as_ref()
+                        .map(|p| Regex::new(&format!("^(?:{p})$")))
+                        .transpose()
+                        .map_err(|e| Error::boot(format!("bad constraint on {path}: {e}")))?;
+                    node.params.push(Param {
+                        name: name.to_owned(),
+                        pattern,
+                        regex,
+                        node: Node::default(),
+                    });
+                    node.params.len() - 1
+                }
+            };
+            node = &mut node.params[at].node;
+        }
+        node.route = Some(index);
+        Ok(())
+    }
+
+    /// `path` must already be percent-decoded.
+    pub fn find(&self, method: &str, path: &str) -> Match<'_, H> {
+        let path = normalize(path);
+        let found = self
+            .find_method(method, &path)
+            .or_else(|| (method == "HEAD").then(|| self.find_method("GET", &path)).flatten());
+        if let Some((index, params)) = found {
+            return Match::Found {
+                route: &self.routes[index],
+                params,
+            };
+        }
+        let mut allowed: Vec<&'static str> = METHODS
+            .into_iter()
+            .filter(|m| *m != method && self.find_method(m, &path).is_some())
+            .collect();
+        if allowed.contains(&"GET") && !allowed.contains(&"HEAD") && method != "HEAD" {
+            allowed.push("HEAD");
+        }
+        if allowed.is_empty() {
+            return Match::NotFound;
+        }
+        allowed.sort_unstable();
+        Match::MethodNotAllowed(allowed)
+    }
+
+    fn find_method(&self, method: &str, path: &str) -> Option<(usize, Vec<(String, String)>)> {
+        if let Some(index) = self.fixed.get(method).and_then(|paths| paths.get(path)) {
+            return Some((*index, Vec::new()));
+        }
+        let tree = self.trees.get(method)?;
+        let mut params = Vec::new();
+        walk(tree, &segments(path), &mut params).map(|index| (index, params))
+    }
+
+    pub fn url(&self, name: &str, values: &[(&str, &str)]) -> Result<String> {
+        let index = self
+            .named
+            .get(name)
+            .ok_or_else(|| Error::internal(format!("no route is named \"{name}\"")))?;
+        let route = &self.routes[*index];
+        let mut parts = Vec::new();
+        for segment in segments(&normalize(&route.path)) {
+            let Some(inner) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+                parts.push(segment.to_owned());
+                continue;
+            };
+            let (parameter, optional) = match inner.strip_suffix('?') {
+                Some(p) => (p, true),
+                None => (inner, false),
+            };
+            match values.iter().find(|(k, _)| *k == parameter) {
+                Some((_, value)) => {
+                    if let Some(pattern) = route.constraints.get(parameter) {
+                        let regex = Regex::new(&format!("^(?:{pattern})$")).map_err(Error::internal)?;
+                        if !regex.is_match(value) {
+                            return Err(Error::internal(format!(
+                                "\"{parameter}\" is rejected by route \"{name}\""
+                            )));
+                        }
+                    }
+                    parts.push(utf8_percent_encode(value, SEGMENT).to_string());
+                }
+                None if optional => {}
+                None => return Err(Error::internal(format!("route \"{name}\" needs \"{parameter}\""))),
+            }
+        }
+        Ok(format!("/{}", parts.join("/")))
+    }
+
+    pub fn routes(&self) -> &[Route<H>] {
+        &self.routes
+    }
+}
+
+fn walk(node: &Node, segments: &[&str], params: &mut Vec<(String, String)>) -> Option<usize> {
+    let Some((segment, rest)) = segments.split_first() else {
+        return node.route.or(node.optional);
+    };
+    if let Some(child) = node.literals.get(*segment)
+        && let Some(found) = walk(child, rest, params)
+    {
+        return Some(found);
+    }
+    for param in &node.params {
+        if param.regex.as_ref().is_some_and(|r| !r.is_match(segment)) {
+            continue;
+        }
+        params.push((param.name.clone(), (*segment).to_owned()));
+        if let Some(found) = walk(&param.node, rest, params) {
+            return Some(found);
+        }
+        params.pop();
+    }
+    None
+}
+
+fn normalize(path: &str) -> String {
+    let path: String = path.trim_start_matches('/').nfc().collect();
+    format!("/{}", path.trim_end_matches('/'))
+}
+
+fn segments(path: &str) -> Vec<&str> {
+    path.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn router(routes: &[(&'static str, &str, u8)]) -> Router<u8> {
+        Router::compile(routes.iter().map(|(m, p, h)| Route::new(m, *p, "Test", *h)).collect()).unwrap()
+    }
+
+    fn found(router: &Router<u8>, method: &str, path: &str) -> Option<u8> {
+        match router.find(method, path) {
+            Match::Found { route, .. } => Some(route.handler),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn literals_win_over_parameters_and_matching_backtracks() {
+        let router = router(&[
+            ("GET", "/a/{id}/edit", 1),
+            ("GET", "/a/new", 2),
+            ("GET", "/a/new/view", 3),
+        ]);
+
+        assert_eq!(found(&router, "GET", "/a/new"), Some(2));
+        // "new" is a literal branch with no "edit" below it, so the parameter gets a turn.
+        assert_eq!(found(&router, "GET", "/a/new/edit"), Some(1));
+        assert_eq!(found(&router, "GET", "/a/new/view/"), Some(3));
+    }
+
+    #[test]
+    fn the_last_declaration_wins_and_head_falls_back_to_get() {
+        let router = router(&[("GET", "/", 1), ("GET", "/", 2)]);
+
+        assert_eq!(found(&router, "GET", "/"), Some(2));
+        assert_eq!(found(&router, "HEAD", "/"), Some(2));
+    }
+
+    #[test]
+    fn wrong_method_lists_what_is_allowed() {
+        let router = router(&[("GET", "/things", 1), ("POST", "/things", 2)]);
+
+        match router.find("PUT", "/things") {
+            Match::MethodNotAllowed(allowed) => assert_eq!(allowed, ["GET", "HEAD", "POST"]),
+            _ => panic!("expected 405"),
+        }
+    }
+
+    #[test]
+    fn constraints_apply_to_matching_and_to_urls() {
+        let mut route = Route::new("GET", "/n/{id}", "Test", 1u8);
+        route.name("n.show").constrain("id", r"\d+");
+        let router = Router::compile(vec![route]).unwrap();
+
+        assert_eq!(found(&router, "GET", "/n/12"), Some(1));
+        assert_eq!(found(&router, "GET", "/n/abc"), None);
+        assert_eq!(router.url("n.show", &[("id", "12")]).unwrap(), "/n/12");
+        assert!(router.url("n.show", &[("id", "x")]).is_err());
+    }
+
+    #[test]
+    fn an_optional_final_parameter_matches_with_and_without_it() {
+        let router = router(&[("GET", "/p/{page?}", 1)]);
+
+        assert_eq!(found(&router, "GET", "/p"), Some(1));
+        assert_eq!(found(&router, "GET", "/p/2"), Some(1));
+    }
+}

@@ -1,0 +1,298 @@
+# LPHP to LYNX: architecture specification
+
+**Status:** Reviewed 2026-12-02: the recommendations in section 9 were accepted. Section 10 records what has been built.
+**Source audited:** https://github.com/laikait/lphp at commit `a3b1d86` (2026-11-30), `Application::VERSION` 3.2.3.
+
+## 1. How far this audit goes
+
+Nothing from LPHP was executed. Statements about its behaviour come from reading source and its own documentation.
+
+| Depth | Areas |
+|---|---|
+| Source read | Application and execution context, HTTP kernel, module manager and discovery, router, dispatcher, hooks, filters, callback chain, migrator, seed runner |
+| Source read in part | Bootstrap (outline and request pipeline), handler resolver, mutable state in session, auth, localization, theme and model services |
+| Documentation read | Modules, hooks and filters, database, templates, performance, stability policy, non-goals; parts of console, data and sessions |
+| File list only | Assets, cache, queue, scheduler, mail, storage, security internals, MCP, OpenAPI, system operations, update, workflow, schema, network, HTTP client, logging, observability |
+
+Subsystems in the last row need a source read before they are ported.
+
+LPHP's `engine/` is about 75,000 lines of PHP, comments included. The largest parts are CLI (7,600), database (6,300), system operations (6,200), auth (4,300) and HTTP (3,500).
+
+## 2. Invariants to preserve
+
+LPHP enforces these, mostly with `tests/Architecture/ArchitectureTest.php`.
+
+1. A module is one folder that owns its code, migrations, seeders, templates, assets and translations. Deleting it removes the feature.
+2. The engine never references a module.
+3. Module declarations are recorded first and applied afterwards, by category, so ordering is deterministic.
+4. A module declares every module whose code it uses.
+5. HTTP and console share one engine; the console does not reach into HTTP.
+6. The HTTP layer knows nothing about routing or storage; the template layer cannot see HTTP; the database layer knows nothing about migrations or modules.
+7. Only the grammar layer builds SQL. Values are bound and identifiers are validated.
+8. Domain models have no persistence methods. There is no active-record ORM.
+9. Templates cannot reach the service container.
+10. Deliberately absent: facades, service providers, middleware classes, gates and policies.
+
+In Rust, crate boundaries can enforce 2, 5 and 6 at compile time.
+
+## 3. How LPHP works
+
+### 3.1 Module lifecycle
+
+| Stage | Behaviour |
+|---|---|
+| Discover | Scan `modules.paths` for `module.php`, or read the discovery cache (never in debug). Records whether assets, templates, translations and an opt-in marker exist. |
+| Disable | Apply `modules.disabled`, opt-in flags and the CLI switches in `system/Runtime/module-activation.json`. `Shared` cannot be disabled. |
+| Load | Run each module closure. It only records declarations. |
+| Resolve | Check missing, disabled, version and circular dependencies. Order: `Shared` first, then by name, moved only where a dependency forces it. |
+| Register | Config defaults, assets, templates, translations, then services, routes, template helpers, commands, schedules, access, MCP, hooks, filters. Each category runs across all modules before the next. |
+| Boot | `onBoot` callbacks in module order, with injected dependencies. |
+| Ready | `app.booted`, then `app.ready`. |
+
+Registration also fails on duplicate schedules, and on a route or MCP capability that asks for an undeclared permission.
+
+### 3.2 HTTP execution
+
+1. `public/index.php` loads `engine/bootstrap.php`, which builds the `Application`.
+2. An asset request stops after module discovery. Any other request boots every module.
+3. Filter `request.instance`, hook `request.received`, filter `router.path`.
+4. Assets are served directly. Otherwise maintenance mode may intercept, or the MCP transport handles its path, or the router matches and filter `route.match` applies.
+5. The dispatcher fires `route.matched`, filters the handler and parameters, fires `dispatch.before`, calls the handler, and filters the result and response.
+6. Result conversion: string to HTML, array or serializable to JSON, null to 204, response as is.
+7. Any error fires `request.failed` and passes through filter `error.response`.
+8. Filter `response.instance` always runs last.
+
+Security is attached to that pipeline as engine hooks with priorities. LYNX must keep this order.
+
+| Point | Order (priority) |
+|---|---|
+| `request.received` | guard (1), session (2), auth (3) |
+| `dispatch.before` | guard (5), drop session identity on CSRF-exempt routes (6), auth requirement (8) |
+| `response.instance` | session (15), guard (20), security and engine headers (90), report (95) |
+
+### 3.3 Routing semantics
+
+- Static routes match before the parameter tree.
+- Literal segments are tried before parameters, with backtracking.
+- Parameters may carry a regular-expression constraint per segment; a final parameter may be optional.
+- The last declaration for a method and path wins. This is how a module replaces `/` from `Shared`.
+- Duplicate route names are an error.
+- `HEAD` falls back to `GET`. A known path with the wrong method returns 405 with the allowed methods.
+- Paths are Unicode NFC normalised and trailing slashes trimmed.
+
+### 3.4 Console
+
+Commands are declared in `module.php`, never discovered from a folder. Declared arguments and options bind by name; class-typed parameters come from the container. Exit codes are 0 success, 1 failure, 2 usage error, 127 unknown command. Abbreviated names and options are refused.
+
+### 3.5 Database
+
+- Dialects: MySQL/MariaDB, PostgreSQL, SQLite and **SQL Server**, over PDO.
+- Named, lazily opened connections.
+- Raw SQL with bound values; immutable query builder; `update` and `delete` refuse to run without a condition.
+- Nested transactions use savepoints. Optional isolation level and retry on deadlock or serialization failure only.
+- Errors report the SQL and the number of bound values, never the values.
+- A schema builder with a per-dialect capability table.
+- Above SQL: `Repository`, `Data\Query` (also works in memory), read models and explicit relations.
+
+### 3.6 Migrations and seeders
+
+- Files in `Database/Migrations/` and `Database/Seeders/`; the folder is enough.
+- Name `YYYY_MM_DD_HHMMSS_description`, id `<Module>:<name>`.
+- Framework migrations first, then modules in load order, then name order.
+- Batches, rollback, `--pretend`, and a database advisory lock (none on SQLite).
+- All pending files are loaded before any runs. Transactional where the database supports it.
+- Seeders are not recorded: each must be safe to run again, and each runs in its own transaction.
+
+### 3.7 Templates
+
+- Twig by default, PHP templates second.
+- Lookup order: active theme, `templates/`, `templates/<Module>/`, `modules/<Module>/Templates/`.
+- A module's templates are addressed as `@Module/name`.
+- Themes are registered, never discovered, and selected per route or at runtime.
+- Modules add template filters and functions; output is escaped unless declared safe.
+
+**Gap against the LYNX plan:** the plan requires modules to contribute partials to the main application template. I found no such mechanism in LPHP's template engine, default layout or guides: a page includes a partial only by naming it. LYNX needs a new design, proposed in 5.5.
+
+## 4. The main porting hazard: request state in shared objects
+
+PHP serves one request per process, so LPHP safely keeps request data on long-lived services. A Rust server shares those services between concurrent requests. A direct translation would mix users' data.
+
+| LPHP state | LYNX placement |
+|---|---|
+| Current `Request` bound into the container | Argument or request context |
+| `Router` base path, set per request | Request context; router immutable |
+| `SessionManager` request and session | Per-request session handle |
+| `AuthManager` request, identity, session flags | Per-request auth context |
+| `Localization` locale and request | Per-request locale |
+| `ThemeRegistry` active theme | Per-request render context |
+| `TenantContext` current scope | Explicit parameter, or task-local |
+| `ModelManager` identity map | Per request or per unit of work |
+| `Tracer` stack | `tracing` spans |
+| `ErrorHandler` current request | Argument |
+| Hook and filter recursion depth and counters | Depth in request context; counters atomic |
+| `Connection` transaction depth | Owned `Transaction` value borrowed from the pool |
+
+**Rule:** after boot, every shared service is immutable or explicitly synchronised. Anything that varies by request travels in a `RequestContext`. Concurrency tests must run requests for different users in parallel and assert that nothing crosses over.
+
+## 5. Proposed LYNX design
+
+These were written before any code. Section 10 records where the implementation stands and differs.
+
+### 5.1 Workspace
+
+```text
+crates/
+  lynx-core        config, services, hooks, filters, errors, lifecycle
+  lynx-routing     route definitions and matching
+  lynx-console     command definitions, parsing, output
+  lynx-database    connections, grammar, query builder, schema, transactions
+  lynx-migration   migrator and seed runner
+  lynx-template    lookup, themes, slots, MiniJinja backend
+  lynx-module      module contract, dependency resolution, registration
+  lynx-http        server, request and response, dispatcher
+  lynx             what an application depends on
+modules/Shared/    one crate per module
+templates/  lang/  config/  public/  system/
+benchmarks/
+```
+
+`lynx-http` and `lynx-console` runners do not depend on each other. Both take a booted engine.
+
+### 5.2 Modules
+
+Rust has no equivalent of requiring a folder at runtime. Proposal: **each module is a crate, compiled into the application**.
+
+```rust
+pub fn module(m: &mut ModuleContext) {
+    m.name("Billing").version("1.0.0").requires("Shared", "^1.0");
+    m.services(|s| { s.singleton(InvoiceService::new); });
+    m.routes(|r| { r.get("/invoices/{id}", show).name("invoices.show"); });
+    m.commands(|c| { c.add("invoice:send", send); });
+    m.hook(INVOICE_PAID, on_paid, 10);
+}
+```
+
+- Keep LPHP's stages from Load to Ready, run once at startup.
+- Discovery becomes a build step. The application lists its module crates.
+- Runtime enable and disable still work, because a disabled module is compiled in but never registered.
+- Cargo dependencies enforce invariant 4.
+- Migrations are embedded in the binary at build time.
+
+**Cost:** adding or removing a module needs a rebuild, and deleting a folder also means removing its line from the application.
+
+### 5.3 Services, hooks and filters
+
+- Replace reflection-based injection with a typed service registry resolved at startup. A missing service fails the boot.
+- Handlers declare typed parameters that are extracted from the request context.
+- Hooks and filters get typed keys that carry the public name, so a wrong payload type does not compile.
+- Listeners are ordered by priority, then registration order, and the lists are frozen after boot.
+- A point with no listeners must cost one lookup and no allocation. Support synchronous listeners to avoid boxing a future where no I/O is needed.
+- LPHP lets code add or remove listeners at any time. LYNX would allow this only during boot.
+
+### 5.4 Database
+
+- A LYNX-owned connection trait with one adapter per driver. SQLx for PostgreSQL, MySQL/MariaDB and SQLite; avoid its `Any` driver for typed results.
+- SQLx does not provide SQL Server. Parity needs a separate adapter, and the candidate library needs evaluation.
+- Port the grammar and capability table, and port `DialectConformanceTest` as the acceptance test.
+- Keep `DECIMAL` exact; never convert money to floating point.
+- Dropping an unfinished transaction must roll it back, including when a request is cancelled or times out.
+- Raw SQL stays first class. An ORM is not part of the first release.
+
+### 5.5 Templates
+
+- MiniJinja at runtime, so that overrides and themes work. Module templates are embedded as fallbacks.
+- Keep the four-step lookup order and `@Module/name` addressing.
+- A compiled template cache must be keyed by theme as well as name, or one theme's layout will be served to another.
+- Existing Twig templates will need porting; the languages differ. PHP templates have no equivalent.
+
+**New: layout slots.** The layout declares a named slot, and modules register partials for it at boot:
+
+```rust
+m.templates(|t| { t.slot("layout.sidebar", "@Billing/sidebar", 20); });
+```
+
+```jinja
+{{ slot("layout.sidebar") }}
+```
+
+Entries are ordered by priority, then module order. A disabled module contributes nothing. Each partial receives only declared data. How a partial obtains its data without querying from inside a template (invariant 9) needs its own design.
+
+### 5.6 Differences in the runtime
+
+- LYNX needs its own HTTP server, limits, timeouts and graceful shutdown; LPHP relies on a web server.
+- Blocking work, including password hashing, runs off the async workers.
+- Rust's `regex` lacks look-around and backreferences, so some LPHP route constraints may not carry over.
+- Long-lived connections (WebSockets, server-sent events) and in-process workers are new. LPHP deliberately has none.
+
+## 6. Benchmark methodology
+
+1. Publish CPU, memory, OS, Rust and database versions, build profile, concurrency and duration with every result.
+2. Measure on Linux with the load generator on a separate machine. Windows development runs are indicative only.
+3. Warm up, run at least three times, and report the median with the spread.
+4. Report throughput, P50, P95, P99, maximum, errors, CPU and memory.
+5. Measure latency at a fixed request rate as well as maximum throughput.
+6. Express framework overhead against raw Hyper on the same machine. Proposed gate for plain text: at least 85% of raw Hyper's throughput. Confirm the figure once the baseline exists.
+7. Keep the plan's absolute targets as goals, not release gates.
+8. Compare with LPHP under PHP-FPM with opcache on and `cache:warm` run.
+9. Build full-application tests on identical schema, data and responses.
+
+LPHP's documentation reports 1.7 ms to bootstrap and boot every module, on its authors' Windows machine. LYNX pays that once at startup, not per request.
+
+## 7. Scope the plan does not list
+
+LPHP also has: model and repository layer, schema validation, MCP server, OpenAPI, signed URLs, webhooks, rate limiting, CSRF, two-factor and social login, outbox, idempotency and optimistic locking, CSV imports, feature flags, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
+
+Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update in particular does not carry over to a compiled application in its current form.
+
+## 8. Recommended order of work
+
+1. **Baseline:** workspace, plus raw Hyper and raw Axum benchmarks.
+2. **Core:** configuration, services, hooks, filters, module lifecycle, request context.
+3. **Thin slice:** one module with a route, a command, a migration, a query and a template. Run the concurrency isolation test and benchmarks.
+4. **Review:** adjust the design from what the slice shows.
+5. Then HTTP, CLI, database and templates in full, with security services before any release.
+
+The slice tests the riskiest choices early, before four subsystems are built on them.
+
+## 9. Decisions
+
+Accepted 2026-12-02.
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | Must modules be installable without recompiling? | No. Compile them in. |
+| 2 | Is SQL Server required in the first release? | Deferred; the adapter trait leaves room for it. |
+| 3 | Must LYNX take over an existing LPHP database? | Assumed no. Revisit before auth is written if there are live LPHP installations. |
+| 4 | Which items in section 7 are in the first release? | Models and repositories, validation, security services. |
+| 5 | Is rewriting Twig templates in MiniJinja acceptable? | Yes. |
+
+## 10. Built so far
+
+Steps 1 to 3 of section 8: the baseline, the core and the thin slice. Step 4, reviewing the design, is next.
+
+### Differences from section 5
+
+- A `lynx-build` crate was added. A module's `build.rs` calls it to embed migrations, seeders and templates, so adding or deleting a file is enough.
+- Services check their dependencies on each other at boot. A handler asks for a service with `request.service::<T>()`, so a service that only a handler needs and nobody registered fails that request, not the boot. Section 5.3 intended otherwise.
+- Handlers receive a `Request`; there are no typed parameter extractors yet.
+- An asynchronous hook listener gets a clone of the payload.
+- `RequestContext` holds per-request values behind a lock.
+- A dropped transaction rolls back (tested with a cancelled future).
+
+### Not built
+
+| Area | Missing |
+|---|---|
+| Security | CSRF, sessions, authentication, rate limiting, request guard, security headers. **Not safe to expose.** |
+| Database | Drivers other than SQLite; savepoints, isolation levels, retries; joins, grouping, aggregates, `whereIn`, upsert; foreign keys and `alter` in the schema builder; capability table |
+| Migrations | `--pretend` for seeders; a lock for databases that need one |
+| HTTP | Trusted proxies, base path, cookies, redirects, files, multipart, streaming, assets, maintenance mode, request id headers |
+| Templates | Themes selected by route; module template filters and functions; translations. A slot partial receives only what the layout passes, so slots needing their own data are still undesigned |
+| Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
+| Console | "Did you mean", option and argument descriptions in help |
+| Observability | Request ids, profiling, query diagnostics |
+| Models | Repository base, models, read models, validation |
+
+### Benchmarks
+
+See `benchmarks/reports/`. On the development laptop LYNX ran at 90% to 110% of raw Hyper's throughput. Hyper's own rounds varied from 38,600 to 52,200 req/s on one endpoint, and the load generator shared the CPU, so this **does not settle the 85% gate** in section 6. It needs a Linux server and a separate load generator.

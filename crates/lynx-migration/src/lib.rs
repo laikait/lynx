@@ -1,0 +1,286 @@
+//! Module-owned migrations and seeders, run in module order and then name order.
+
+use std::collections::HashMap;
+
+use lynx_core::{BoxFuture, Error, Result};
+use lynx_database::{Database, Executor, Query, Tables, Transaction, Value};
+
+const TABLE: &str = "migrations";
+
+#[derive(Clone, Copy)]
+pub struct Migration {
+    up: fn(&mut Tables),
+    down: Option<fn(&mut Tables)>,
+}
+
+impl Migration {
+    pub const fn new(up: fn(&mut Tables)) -> Self {
+        Self { up, down: None }
+    }
+
+    pub const fn reversible(mut self, down: fn(&mut Tables)) -> Self {
+        self.down = Some(down);
+        self
+    }
+}
+
+/// A seeder must be safe to run again: nothing records that it ran.
+pub type Seeder = for<'a> fn(&'a mut Transaction) -> BoxFuture<'a, Result<()>>;
+
+#[derive(Clone, Copy)]
+pub struct Owned<T> {
+    pub module: &'static str,
+    pub name: &'static str,
+    pub item: T,
+}
+
+impl<T> Owned<T> {
+    pub fn id(&self) -> String {
+        format!("{}:{}", self.module, self.name)
+    }
+}
+
+pub struct Status {
+    pub id: String,
+    pub batch: Option<i64>,
+}
+
+struct Record {
+    batch: i64,
+    position: i64,
+}
+
+/// `migrations` must already be in the order they should run.
+pub struct Migrator<'a> {
+    database: Database,
+    migrations: &'a [Owned<Migration>],
+}
+
+impl<'a> Migrator<'a> {
+    pub fn new(database: Database, migrations: &'a [Owned<Migration>]) -> Self {
+        Self { database, migrations }
+    }
+
+    pub async fn status(&self) -> Result<Vec<Status>> {
+        let ran = self.ran().await?;
+        Ok(self
+            .migrations
+            .iter()
+            .map(|m| Status {
+                id: m.id(),
+                batch: ran.get(&m.id()).map(|r| r.batch),
+            })
+            .collect())
+    }
+
+    /// The statements each pending migration would send. Runs nothing.
+    pub async fn pretend(&self) -> Result<Vec<(String, Vec<String>)>> {
+        let ran = self.ran().await?;
+        let dialect = self.database.dialect();
+        self.migrations
+            .iter()
+            .filter(|m| !ran.contains_key(&m.id()))
+            .map(|m| {
+                let mut tables = Tables::default();
+                (m.item.up)(&mut tables);
+                Ok((m.id(), tables.statements(dialect)?))
+            })
+            .collect()
+    }
+
+    /// Runs every pending migration as one batch, each in its own transaction.
+    pub async fn migrate(&self) -> Result<Vec<String>> {
+        self.create_table().await?;
+        let ran = self.ran().await?;
+        let batch = ran.values().map(|r| r.batch).max().unwrap_or(0) + 1;
+        let mut position = ran.values().map(|r| r.position).max().unwrap_or(0);
+        let mut applied = Vec::new();
+        for migration in self.migrations.iter().filter(|m| !ran.contains_key(&m.id())) {
+            let mut tables = Tables::default();
+            (migration.item.up)(&mut tables);
+            let mut transaction = self.database.begin().await?;
+            apply(&mut transaction, &tables, &migration.id()).await?;
+            position += 1;
+            Query::table(TABLE)
+                .insert(
+                    &mut transaction,
+                    vec![
+                        ("id", migration.id().into()),
+                        ("batch", batch.into()),
+                        ("position", position.into()),
+                    ],
+                )
+                .await?;
+            transaction.commit().await?;
+            applied.push(migration.id());
+        }
+        Ok(applied)
+    }
+
+    /// Undoes the newest `batches` batches. Refused before anything runs if any
+    /// migration in range has gone or cannot be reversed.
+    pub async fn rollback(&self, batches: usize) -> Result<Vec<String>> {
+        let ran = self.ran().await?;
+        let mut numbers: Vec<i64> = ran.values().map(|r| r.batch).collect();
+        numbers.sort_unstable_by(|a, b| b.cmp(a));
+        numbers.dedup();
+        numbers.truncate(batches);
+
+        let mut targets: Vec<(&String, &Record)> = ran.iter().filter(|(_, r)| numbers.contains(&r.batch)).collect();
+        targets.sort_by_key(|(_, r)| std::cmp::Reverse(r.position));
+
+        let mut plan = Vec::new();
+        for (id, _) in targets {
+            let migration = self
+                .migrations
+                .iter()
+                .find(|m| &m.id() == id)
+                .ok_or_else(|| Error::internal(format!("{id} ran but no longer exists")))?;
+            let down = migration
+                .item
+                .down
+                .ok_or_else(|| Error::internal(format!("{id} cannot be reversed")))?;
+            plan.push((id.clone(), down));
+        }
+
+        let mut undone = Vec::new();
+        for (id, down) in plan {
+            let mut tables = Tables::default();
+            down(&mut tables);
+            let mut transaction = self.database.begin().await?;
+            apply(&mut transaction, &tables, &id).await?;
+            Query::table(TABLE)
+                .filter("id", "=", id.as_str())
+                .delete(&mut transaction)
+                .await?;
+            transaction.commit().await?;
+            undone.push(id);
+        }
+        Ok(undone)
+    }
+
+    async fn create_table(&self) -> Result<()> {
+        let mut database = self.database.clone();
+        database
+            .execute(
+                "CREATE TABLE IF NOT EXISTS \"migrations\" (\"id\" TEXT NOT NULL PRIMARY KEY, \
+                 \"batch\" BIGINT NOT NULL, \"position\" BIGINT NOT NULL)",
+                Vec::new(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn ran(&self) -> Result<HashMap<String, Record>> {
+        let mut database = self.database.clone();
+        let exists = database
+            .fetch(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                vec![Value::from(TABLE)],
+            )
+            .await?;
+        if exists.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = Query::table(TABLE).get(&mut database).await?;
+        rows.iter()
+            .map(|row| {
+                let record = Record {
+                    batch: row.int("batch")?,
+                    position: row.int("position")?,
+                };
+                Ok((row.text("id")?.to_owned(), record))
+            })
+            .collect()
+    }
+}
+
+async fn apply(transaction: &mut Transaction, tables: &Tables, id: &str) -> Result<()> {
+    for statement in tables.statements(transaction.dialect())? {
+        transaction
+            .execute(&statement, Vec::new())
+            .await
+            .map_err(|e| Error::internal(format!("migration {id} failed and was rolled back: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Runs seeders in order, each in its own transaction.
+pub async fn seed(database: &Database, seeders: &[Owned<Seeder>], module: Option<&str>) -> Result<Vec<String>> {
+    let mut ran = Vec::new();
+    for seeder in seeders.iter().filter(|s| module.is_none_or(|m| s.module == m)) {
+        let mut transaction = database.begin().await?;
+        (seeder.item)(&mut transaction)
+            .await
+            .map_err(|e| Error::internal(format!("seeder {} failed: {e}", seeder.id())))?;
+        transaction.commit().await?;
+        ran.push(seeder.id());
+    }
+    Ok(ran)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notes() -> Owned<Migration> {
+        fn up(tables: &mut Tables) {
+            tables.create("notes", |t| {
+                t.id();
+                t.string("title").unique();
+            });
+        }
+        fn down(tables: &mut Tables) {
+            tables.drop("notes");
+        }
+        Owned {
+            module: "Notes",
+            name: "2026_12_02_000000_create_notes",
+            item: Migration::new(up).reversible(down),
+        }
+    }
+
+    fn broken() -> Owned<Migration> {
+        // The second statement fails: the table already exists.
+        fn up(tables: &mut Tables) {
+            tables.create("half", |t| {
+                t.id();
+            });
+            tables.create("half", |t| {
+                t.id();
+            });
+        }
+        Owned {
+            module: "Notes",
+            name: "2026_12_02_000001_broken",
+            item: Migration::new(up),
+        }
+    }
+
+    #[tokio::test]
+    async fn migrate_once_then_roll_back() {
+        let database = Database::open("sqlite::memory:", 1).unwrap();
+        let migrations = [notes()];
+        let migrator = Migrator::new(database, &migrations);
+
+        assert_eq!(migrator.migrate().await.unwrap().len(), 1);
+        assert!(migrator.migrate().await.unwrap().is_empty());
+        assert_eq!(migrator.rollback(1).await.unwrap().len(), 1);
+        assert_eq!(migrator.status().await.unwrap()[0].batch, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_migration_leaves_nothing_behind() {
+        let database = Database::open("sqlite::memory:", 1).unwrap();
+        let migrations = [broken()];
+
+        assert!(Migrator::new(database.clone(), &migrations).migrate().await.is_err());
+
+        let mut database = database;
+        let tables = database
+            .fetch("SELECT name FROM sqlite_master WHERE name = 'half'", Vec::new())
+            .await
+            .unwrap();
+        assert!(tables.is_empty());
+    }
+}

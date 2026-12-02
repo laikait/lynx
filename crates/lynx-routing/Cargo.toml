@@ -1,0 +1,13 @@
+[package]
+name = "lynx-routing"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lynx-core.workspace = true
+percent-encoding.workspace = true
+regex.workspace = true
+unicode-normalization.workspace = true

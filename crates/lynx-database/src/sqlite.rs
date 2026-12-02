@@ -1,0 +1,160 @@
+use std::str::FromStr;
+use std::sync::Arc;
+
+use lynx_core::{BoxFuture, Error, Result};
+use sqlx::sqlite::{SqliteArguments, SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
+use sqlx::{AssertSqlSafe, Column as _, Row as _, TypeInfo as _, ValueRef as _};
+
+use crate::{Dialect, Driver, DriverTransaction, Executor, Row, Value};
+
+pub(crate) struct Sqlite {
+    pool: sqlx::SqlitePool,
+}
+
+impl Sqlite {
+    pub fn open(url: &str, max_connections: u32) -> Result<Self> {
+        let options = SqliteConnectOptions::from_str(url)
+            .map_err(|_| Error::boot("the sqlite URL is not valid"))?
+            .create_if_missing(true)
+            .foreign_keys(true);
+        // Every connection to :memory: is a separate database, so keep exactly one alive.
+        let memory = url.contains(":memory:");
+        let mut pool = SqlitePoolOptions::new().max_connections(if memory { 1 } else { max_connections });
+        if memory {
+            pool = pool.min_connections(1).idle_timeout(None).max_lifetime(None);
+        }
+        Ok(Self {
+            pool: pool.connect_lazy_with(options),
+        })
+    }
+}
+
+type Statement = sqlx::query::Query<'static, sqlx::Sqlite, SqliteArguments>;
+
+// SQL here is either written by `grammar`/`schema` or is the application's own
+// raw statement; values only ever arrive as bindings.
+fn statement(sql: &str, bindings: Vec<Value>) -> Statement {
+    let mut query = sqlx::query(AssertSqlSafe(sql.to_owned()));
+    for value in bindings {
+        query = match value {
+            Value::Null => query.bind(None::<i64>),
+            Value::Bool(v) => query.bind(v),
+            Value::Int(v) => query.bind(v),
+            Value::Float(v) => query.bind(v),
+            Value::Text(v) => query.bind(v),
+            Value::Bytes(v) => query.bind(v),
+        };
+    }
+    query
+}
+
+// The database's message is kept; bound values are only counted.
+fn failure(sql: &str, bound: usize, error: sqlx::Error) -> Error {
+    Error::internal(format!("query failed: {error} [sql: {sql}] [bound values: {bound}]"))
+}
+
+fn decode(rows: Vec<SqliteRow>) -> Result<Vec<Row>> {
+    let Some(first) = rows.first() else {
+        return Ok(Vec::new());
+    };
+    let columns: Arc<[String]> = first.columns().iter().map(|c| c.name().to_owned()).collect();
+    rows.iter()
+        .map(|row| {
+            let values = (0..columns.len())
+                .map(|index| {
+                    let raw = row.try_get_raw(index).map_err(Error::internal)?;
+                    if raw.is_null() {
+                        return Ok(Value::Null);
+                    }
+                    let kind = raw.type_info().name().to_owned();
+                    match kind.as_str() {
+                        "INTEGER" | "BOOLEAN" => row.try_get_unchecked(index).map(Value::Int),
+                        "REAL" => row.try_get_unchecked(index).map(Value::Float),
+                        "BLOB" => row.try_get_unchecked(index).map(Value::Bytes),
+                        _ => row.try_get_unchecked(index).map(Value::Text),
+                    }
+                    .map_err(Error::internal)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Row {
+                columns: columns.clone(),
+                values,
+            })
+        })
+        .collect()
+}
+
+impl Driver for Sqlite {
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
+    }
+
+    fn fetch<'a>(&'a self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>> {
+        Box::pin(async move {
+            let bound = bindings.len();
+            let rows = statement(sql, bindings)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| failure(sql, bound, e))?;
+            decode(rows)
+        })
+    }
+
+    fn execute<'a>(&'a self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let bound = bindings.len();
+            let done = statement(sql, bindings)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| failure(sql, bound, e))?;
+            Ok(done.rows_affected())
+        })
+    }
+
+    fn begin(&self) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>> {
+        Box::pin(async move {
+            let transaction = self.pool.begin().await.map_err(Error::internal)?;
+            Ok(Box::new(SqliteTransaction(transaction)) as Box<dyn DriverTransaction>)
+        })
+    }
+}
+
+struct SqliteTransaction(sqlx::Transaction<'static, sqlx::Sqlite>);
+
+impl Executor for SqliteTransaction {
+    fn dialect(&self) -> Dialect {
+        Dialect::Sqlite
+    }
+
+    fn fetch<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>> {
+        Box::pin(async move {
+            let bound = bindings.len();
+            let rows = statement(sql, bindings)
+                .fetch_all(&mut *self.0)
+                .await
+                .map_err(|e| failure(sql, bound, e))?;
+            decode(rows)
+        })
+    }
+
+    fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let bound = bindings.len();
+            let done = statement(sql, bindings)
+                .execute(&mut *self.0)
+                .await
+                .map_err(|e| failure(sql, bound, e))?;
+            Ok(done.rows_affected())
+        })
+    }
+}
+
+impl DriverTransaction for SqliteTransaction {
+    fn commit(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        Box::pin(async move { self.0.commit().await.map_err(Error::internal) })
+    }
+
+    fn rollback(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        Box::pin(async move { self.0.rollback().await.map_err(Error::internal) })
+    }
+}
