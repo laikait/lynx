@@ -1087,10 +1087,12 @@ dependencies = [
 name = "module-accounts"
 version = "0.1.0"
 dependencies = [
+ "form_urlencoded",
  "getrandom 0.3.4",
  "lynx",
  "lynx-build",
  "rpassword",
+ "serde",
  "serde_json",
 ]
 

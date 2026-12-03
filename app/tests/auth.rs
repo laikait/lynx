@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lynx::{
-    Auth, Booted, Config, Connections, Engine, Method, Migrator, ModuleContext, Request, Response, Result, Sessions,
-    StatusCode, header,
+    Auth, Booted, Config, Connections, Engine, Method, Migrator, ModuleContext, Query, Request, Response, Result,
+    Sessions, StatusCode, header,
 };
 use module_accounts::Accounts;
 
@@ -226,6 +226,124 @@ async fn accounts_need_a_fresh_login_name_and_a_long_enough_password() {
     assert!(accounts.create("new@example.test", "", "short").await.is_err());
     assert!(accounts.create("  ", "", PASSWORD).await.is_err());
     assert!(accounts.set_password("nobody@example.test", PASSWORD).await.is_err());
+}
+
+#[tokio::test]
+async fn an_account_is_stored_under_its_email_with_when_it_was_made() {
+    let booted = boot().await;
+    let mut db = booted.services.get::<Connections>().unwrap().get(None).unwrap();
+
+    let row = Query::table("accounts").first(&mut db).await.unwrap().unwrap();
+    assert_eq!(row.text("email").unwrap(), "ada@example.test");
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+    assert!((now - 60..=now).contains(&row.int("created_at").unwrap()));
+}
+
+// A browser asking for a page, as opposed to a script.
+async fn visit(booted: &Booted, method: Method, target: &str) -> Response {
+    let mut request = Request::new(method, target).unwrap();
+    let accept = "text/html,application/xhtml+xml,*/*;q=0.8";
+    request.headers.insert(header::ACCEPT, accept.parse().unwrap());
+    booted.http.handle(request).await
+}
+
+#[tokio::test]
+async fn a_browser_is_sent_to_log_in_and_then_back() {
+    let booted = boot().await;
+    let refused = visit(&booted, Method::GET, "/account?tab=a%20b&x=1").await;
+    assert_eq!(refused.status, StatusCode::SEE_OTHER);
+    let location = refused.headers[header::LOCATION].to_str().unwrap().to_owned();
+    assert_eq!(location, "/login?next=%2Faccount%3Ftab%3Da%2520b%26x%3D1");
+
+    let mut browser = Browser::default();
+    let page = body(&browser.get(&booted, &location).await);
+    let hidden = r#"name="next" value="&#x2f;account?tab=a%20b&amp;x=1""#;
+    assert!(page.contains(hidden), "{page}");
+
+    // A wrong password keeps where it was going.
+    let form = "login=ada@example.test&password=wrong&next=%2Faccount%3Fx%3D1";
+    let failed = browser.post(&booted, "/login", form).await;
+    assert_eq!(failed.headers[header::LOCATION], "/login?next=%2Faccount%3Fx%3D1");
+
+    let form = format!(
+        "login=ada@example.test&password={}&next=%2Faccount%3Fx%3D1",
+        PASSWORD.replace(' ', "+")
+    );
+    let entered = browser.post(&booted, "/login", &form).await;
+    assert_eq!(entered.headers[header::LOCATION], "/account?x=1");
+}
+
+#[tokio::test]
+async fn logging_in_never_leads_to_another_site() {
+    let booted = boot().await;
+    for next in [
+        "https%3A%2F%2Fevil.test",
+        "%2F%2Fevil.test",
+        "%2F%5Cevil.test",
+        "%2F%09%2Fevil.test",
+    ] {
+        let mut browser = Browser::default();
+        let page = body(&browser.get(&booted, &format!("/login?next={next}")).await);
+        assert!(!page.contains("name=\"next\""), "{next}: {page}");
+        let form = format!(
+            "login=ada@example.test&password={}&next={next}",
+            PASSWORD.replace(' ', "+")
+        );
+        let entered = browser.post(&booted, "/login", &form).await;
+        assert_eq!(entered.headers[header::LOCATION], "/account", "{next}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_browser_asking_for_a_page_is_redirected() {
+    let booted = boot().await;
+    let script = Request::new(Method::GET, "/account").unwrap();
+    assert_eq!(booted.http.handle(script).await.status, StatusCode::UNAUTHORIZED);
+    // Nothing to come back to after a POST.
+    let posted = visit(&booted, Method::POST, "/open/closed").await;
+    assert_eq!(posted.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        visit(&booted, Method::GET, "/nowhere").await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn accounts_are_listed_and_an_email_has_to_be_one() {
+    let booted = boot().await;
+    let accounts = accounts(&booted);
+    for bad in [
+        "ada",
+        "a b@example.test",
+        "ada@",
+        "@example.test",
+        "a@b@c.test",
+        "ada@-x.test",
+    ] {
+        let refused = accounts.create(bad, "", PASSWORD).await;
+        assert!(matches!(refused, Err(lynx::Error::Invalid(_))), "{bad}");
+    }
+    let (one, two) = tokio::join!(
+        accounts.create("bob@example.test", "Bob", PASSWORD),
+        accounts.create("BOB@example.test", "Bob", PASSWORD),
+    );
+    let taken = [one, two].into_iter().filter_map(|r| r.err()).collect::<Vec<_>>();
+    assert!(matches!(taken[..], [lynx::Error::Duplicate(_)]), "{taken:?}");
+
+    accounts.grant("ada@example.test", "admin").await.unwrap();
+    accounts.set_active("bob@example.test", false).await.unwrap();
+    let listed: Vec<_> = accounts.list().await.unwrap();
+    let seen: Vec<_> = listed
+        .iter()
+        .map(|a| (a.email.as_str(), a.active, a.roles.join(",")))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("ada@example.test", true, "admin".to_owned()),
+            ("bob@example.test", false, String::new())
+        ]
+    );
 }
 
 #[tokio::test]

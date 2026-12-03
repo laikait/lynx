@@ -16,8 +16,8 @@ pub use lynx_database::{
     delete, find, group_by, index_by, load, reseal, store,
 };
 pub use lynx_http::{
-    Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp, REQUEST_FAILED, REQUEST_RECEIVED,
-    RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestInfo, Response, SameSite, ServerOptions, serve,
+    Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp, PageRequest, REQUEST_FAILED,
+    REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestInfo, Response, SameSite, ServerOptions, serve,
 };
 pub use lynx_migration::{Migration, Migrator, Seeder, seed};
 pub use lynx_module::{Booted, Embedded, Engine, ModuleContext};

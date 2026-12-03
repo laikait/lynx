@@ -11,8 +11,10 @@ path = "src/lib.rs"
 
 [dependencies]
 lynx.workspace = true
+form_urlencoded.workspace = true
 getrandom.workspace = true
 rpassword = "7"
+serde.workspace = true
 serde_json.workspace = true
 
 [build-dependencies]

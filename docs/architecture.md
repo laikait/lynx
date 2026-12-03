@@ -316,7 +316,7 @@ Differences from LPHP:
 
 `lynx-auth` follows LPHP: the engine does not know what a user is, a module implements `UserProvider`, the session holds only the account id and its revision, and the account is read again on every request that asks. A suspended account, or a changed revision, ends access at once. A login gives the session a new id and the CSRF token changes with it; a logout ends the whole session. Every failed login gets the same answer, and a missing account still costs a password hash. A route requires a login with `.auth()`, answered with 401 and `WWW-Authenticate: Bearer`; `route:list` shows which do. Session keys beginning with `_` are reserved, so application code cannot write who is logged in.
 
-`modules/Accounts` is an optional account store with an `accounts` table, `/login`, `/logout`, `/account`, and the commands `accounts:create`, `accounts:password`, `accounts:suspend` and `accounts:restore`.
+`modules/Accounts` is an optional account store with an `accounts` table, `/login`, `/logout`, `/account`, and the commands `accounts:list`, `accounts:create`, `accounts:password`, `accounts:suspend` and `accounts:restore`.
 
 Differences from LPHP:
 
@@ -324,7 +324,7 @@ Differences from LPHP:
 - A fresh hash for an old one goes to `UserProvider::rehash`, not to an `auth.rehash` hook: a hook listener cannot reach services yet.
 - A second module declaring a user provider stops the boot.
 - The password is a plain string; there is no `Secret` type.
-- Login logs the visitor in and goes to `/account`; it does not return to the page first asked for. A browser refused with 401 sees a plain error, not the login page.
+- A browser asking for a page it must be logged in for (a GET accepting `text/html`, refused with 401) is sent to `/login?next=..`, and after logging in to that page; without one, to `/account`. `Accounts` does this with an `error.response` filter, reading the `PageRequest` the HTTP layer leaves in the context of a failed page request. `next` comes from outside, so only a path of this site is followed, and it is checked both when the form is shown and when it is sent. Everything else still gets the 401.
 - Accounts passwords need 8 characters. There is no `auth:hash` command, since `accounts:create` stores the account itself.
 
 Not yet: API tokens, password reset, email verification, two-factor and social login.

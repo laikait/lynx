@@ -2,10 +2,11 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use futures_util::FutureExt;
-use http::StatusCode;
-use http::header::{ALLOW, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE};
+use http::header::{ACCEPT, ALLOW, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE};
+use http::{Method, StatusCode};
 use lynx_core::{Bound, BoxFuture, Error, Filters, HookKey, Hooks, Invalid, RequestContext, Result};
 use lynx_routing::{Match, Route, Router};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::{Cookies, Request, Response, SecurityHeaders, TrustedProxies};
 
@@ -23,6 +24,34 @@ pub type Pending = BoxFuture<'static, Result<()>>;
 pub struct RequestInfo {
     pub method: Arc<str>,
     pub path: Arc<str>,
+}
+
+/// Left in the context when a browser's request for a page (a GET accepting
+/// HTML) fails, so that an `error.response` filter can act on where it was going.
+pub struct PageRequest {
+    /// The path, encoded, with its query string.
+    pub target: String,
+}
+
+// All but what a path may hold as it is.
+const PATH: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'/')
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+fn page_request(request: &Request) -> Option<PageRequest> {
+    let accept = request.headers.get(ACCEPT)?.to_str().ok()?;
+    if request.method != Method::GET || !accept.contains("text/html") {
+        return None;
+    }
+    let mut target = utf8_percent_encode(&request.path, PATH).to_string();
+    if let Some(query) = &request.query {
+        target.push('?');
+        target.push_str(query);
+    }
+    Some(PageRequest { target })
 }
 
 pub const REQUEST_RECEIVED: HookKey<RequestInfo> = HookKey::new("request.received");
@@ -92,9 +121,20 @@ impl HttpApp {
             ctx.insert(Cookies::parse(&request.headers));
         }
         let json = request.wants_json();
-        let head = request.method == http::Method::HEAD;
+        let head = request.method == Method::HEAD;
+        // Only worth keeping if something will look at a failure.
+        let page = self
+            .filters
+            .has(ERROR_RESPONSE)
+            .then(|| page_request(&request))
+            .flatten();
 
         let outcome = AssertUnwindSafe(self.run(request)).catch_unwind().await;
+        if let Some(page) = page
+            && !matches!(outcome, Ok(Ok(_)))
+        {
+            ctx.insert(page);
+        }
         let response = match outcome {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => self.failed(&ctx, error, json).await,
