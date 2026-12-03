@@ -198,7 +198,7 @@ impl Sessions {
 
         // A new session, or one that has just been thrown away.
         if let Some(id) = &state.id {
-            delete(&mut database.clone(), id).await?;
+            self.destroy(id).await?;
         }
         let mut payload = Payload::default();
         apply(&mut payload, &state);
@@ -212,6 +212,20 @@ impl Sessions {
         let id = new_id()?;
         insert(&mut database.clone(), &id, encode(&payload)?, now()).await?;
         Ok(Browser::Send(id))
+    }
+
+    // Deletes a session and whatever it was renamed to: a request that
+    // regenerated meanwhile must not leave it alive under the new id.
+    async fn destroy(&self, id: &str) -> Result<()> {
+        let mut transaction = self.database()?.begin().await?;
+        let mut next = Some(id.to_owned());
+        while let Some(id) = next.take() {
+            if lock(&mut transaction, &id).await? {
+                next = find(&mut transaction, &id).await?.and_then(|r| r.successor);
+                delete(&mut transaction, &id).await?;
+            }
+        }
+        transaction.commit().await
     }
 
     // Reads and writes one record under a lock, applying only what changed.
@@ -259,8 +273,11 @@ impl Sessions {
             }
             Some(followable) => {
                 let new = new_id()?;
-                insert(&mut transaction, &new, payload, record.created_at).await?;
-                if followable && self.grace > 0 {
+                // A change of privilege, such as a login, starts a new lifetime.
+                let created_at = if followable { record.created_at } else { now() };
+                insert(&mut transaction, &new, payload, created_at).await?;
+                // The pointer is left even with no grace period, for `destroy`.
+                if followable {
                     let pointer = vec![
                         ("payload", "".into()),
                         ("successor", new.clone().into()),
@@ -302,8 +319,9 @@ mod tests {
     use super::*;
 
     // A file, so that several connections really do contend.
-    async fn sessions(file: &std::path::Path) -> Arc<Sessions> {
+    async fn sessions(file: &std::path::Path, grace: u64) -> Arc<Sessions> {
         let mut config = Config::default();
+        config.set("session.grace", grace);
         let url = format!("sqlite://{}", file.display().to_string().replace('\\', "/"));
         config.set("database.connections.default.url", url);
         let connections = Arc::new(Connections::from_config(&config));
@@ -332,11 +350,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn logging_out_ends_a_session_another_request_has_renamed() {
+        for grace in [30, 0] {
+            let file = std::env::temp_dir().join(format!("lynx-logout-{grace}-{}.db", std::process::id()));
+            let _ = std::fs::remove_file(&file);
+            let sessions = sessions(&file, grace).await;
+            let id = start(&sessions).await;
+
+            // Both requests opened the session before either saved, and it is
+            // renamed twice before the logout is saved.
+            let logging_out = sessions.read(Some(&id)).await.unwrap();
+            let mut latest = id.clone();
+            for _ in 0..2 {
+                let renaming = sessions.read(Some(&latest)).await.unwrap();
+                renaming.regenerate();
+                let Browser::Send(renamed) = sessions.write(&renaming).await.unwrap() else {
+                    panic!("regenerating sends the new id");
+                };
+                latest = renamed;
+            }
+            logging_out.invalidate();
+            sessions.write(&logging_out).await.unwrap();
+
+            assert!(stored(&sessions, &latest).await.is_empty(), "grace {grace}");
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn parallel_connections_lose_no_write_and_a_login_always_gets_a_new_id() {
         let file = std::env::temp_dir().join(format!("lynx-sessions-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&file);
-        let sessions = sessions(&file).await;
+        let sessions = sessions(&file, 30).await;
         let id = start(&sessions).await;
 
         let writers: Vec<_> = (0..20)

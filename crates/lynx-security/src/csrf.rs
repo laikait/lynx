@@ -193,7 +193,7 @@ impl Csrf {
     /// Hands the browser the token when it needs one: with a page, after a
     /// change of session id, or when something asked for the token. The engine
     /// calls this.
-    pub fn commit(&self, ctx: &RequestContext, response: Response) -> Result<Response> {
+    pub fn commit(&self, ctx: &RequestContext, mut response: Response) -> Result<Response> {
         let page = response
             .headers
             .get(header::CONTENT_TYPE)
@@ -204,7 +204,16 @@ impl Csrf {
         let Some(token) = self.token(ctx)? else {
             return Ok(response);
         };
-        if self.presented(ctx).as_deref() == Some(token.as_str()) {
+        let sends = self.presented(ctx).as_deref() != Some(token.as_str());
+        // A token, or the cookie that holds it, is for one browser: no cache may
+        // hand it to another. A header already there is kept.
+        if sends || response.body.windows(token.len()).any(|part| part == token.as_bytes()) {
+            response
+                .headers
+                .entry(header::CACHE_CONTROL)
+                .or_insert(header::HeaderValue::from_static("no-store"));
+        }
+        if !sends {
             return Ok(response);
         }
         let mut cookie = self.cookie.clone();

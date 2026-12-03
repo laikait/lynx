@@ -18,8 +18,8 @@ use lynx_session::Sessions;
 const ENGINE: &str = "Engine";
 
 /// Loads `config/`, boots the modules `install` adds, and runs one command.
-/// `LYNX_DATABASE_URL` overrides the default connection, `APP_KEY` overrides
-/// `security.key`, and `APP_PREVIOUS_KEYS` (comma separated)
+/// `LYNX_DATABASE_URL` overrides the default connection, `APP_ENV` overrides
+/// `app.env`, `APP_KEY` overrides `security.key`, and `APP_PREVIOUS_KEYS` (comma separated)
 /// `security.previous_keys`.
 pub fn run(base: impl AsRef<Path>, install: impl FnOnce(Engine) -> Engine) -> ExitCode {
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
@@ -51,6 +51,9 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Command
         let name = config.str("database.default").unwrap_or("default").to_owned();
         config.set(&format!("database.connections.{name}.url"), url);
     }
+    if let Ok(env) = std::env::var("APP_ENV") {
+        config.set("app.env", env);
+    }
     if let Ok(key) = std::env::var("APP_KEY") {
         config.set("security.key", key);
     }
@@ -71,9 +74,28 @@ fn database(input: &Input, connections: &Connections) -> Result<Database> {
 
 // Destructive commands need --force unless `app.env` says this is not production.
 fn guard(input: &Input, config: &Config) -> Result<()> {
-    if config.str("app.env").unwrap_or("production") == "production" && !input.flag("force") {
+    if production(config) && !input.flag("force") {
         return Err(Error::internal("this is production: add --force"));
     }
+    Ok(())
+}
+
+// Unless it is said to be something else.
+fn production(config: &Config) -> bool {
+    config.str("app.env").unwrap_or("production") == "production"
+}
+
+// Unsigned CSRF tokens are for development.
+fn require_signing(config: &Config, csrf: &Csrf) -> Result<()> {
+    if !csrf.enabled() || csrf.is_signed() {
+        return Ok(());
+    }
+    if production(config) {
+        return Err(Error::internal(
+            "no application key: set APP_KEY to the output of security:key, or APP_ENV=development",
+        ));
+    }
+    tracing::warn!("no application key: CSRF tokens are not signed (see security:key)");
     Ok(())
 }
 
@@ -94,10 +116,11 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
             "serve",
             ENGINE,
             move |input: Input, config: Arc<Config>, csrf: Arc<Csrf>| {
-                if csrf.enabled() && !csrf.is_signed() {
-                    tracing::warn!("no application key: CSRF tokens are not signed (see security:key)");
+                let app = app.clone();
+                async move {
+                    require_signing(&config, &csrf)?;
+                    listen(app, input, config).await
                 }
-                listen(app.clone(), input, config)
             },
         )?
         .describe("Serve HTTP until interrupted.")
@@ -272,6 +295,7 @@ async fn listen(app: Arc<HttpApp>, input: Input, config: Arc<Config>) -> Result<
     let defaults = ServerOptions::default();
     let options = ServerOptions {
         max_body_bytes: config.u64("http.max_body_bytes", defaults.max_body_bytes as u64) as usize,
+        max_buffered_bytes: config.u64("http.max_buffered_bytes", defaults.max_buffered_bytes as u64) as usize,
         max_connections: config
             .u64("http.max_connections", defaults.max_connections as u64)
             .max(1) as usize,
@@ -295,4 +319,28 @@ async fn listen(app: Arc<HttpApp>, input: Input, config: Arc<Config>) -> Result<
     lynx_http::serve(app, listener, options, interrupted)
         .await
         .map_err(Error::internal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_development_serves_without_a_key() {
+        let check = |env: Option<&str>, key: Option<String>| {
+            let mut config = Config::default();
+            if let Some(env) = env {
+                config.set("app.env", env);
+            }
+            if let Some(key) = key {
+                config.set("security.key", key);
+            }
+            require_signing(&config, &Csrf::from_config(&config).unwrap()).is_ok()
+        };
+
+        assert!(!check(None, None));
+        assert!(!check(Some("production"), None));
+        assert!(check(Some("development"), None));
+        assert!(check(None, Some(generate_key().unwrap())));
+    }
 }

@@ -287,6 +287,9 @@ Steps 1 to 3 of section 8: the baseline, the core and the thin slice. Step 4, re
 Differences from LPHP:
 
 - Only the database store exists.
+- The cookie is `__Host-session` when it is `Secure`, has path `/` and no domain, unless `session.cookie.host_prefix` is false.
+- `session.absolute` is seven days by default; LPHP sets no maximum. `regenerate_for_privilege_change()` starts it again.
+- Logging out also ends whatever the session was renamed to by a request that regenerated it meanwhile. A change of privilege running at the same time as a logout can still leave its new session.
 - The cookie is `Secure` unless `session.cookie.secure` is false. LPHP follows the request's scheme, which LYNX learns only from a trusted proxy, and uses only for HSTS. Chrome and Edge accept it on `http://localhost` and `http://127.0.0.1` (checked); other browsers have not been checked.
 - A response with a 5xx status saves nothing.
 - A response that used the session gets `Cache-Control: no-store` unless it set its own.
@@ -306,7 +309,8 @@ Differences from LPHP:
 - `_token` is read from URL-encoded bodies only. JSON and multipart requests use the header.
 - Whether the cookie is `Secure` is a setting, not read from the request, for the same reason as the session cookie.
 - On an exempt route the request context holds `CsrfExempt`, and `Auth` then takes no identity from the session. A handler there that reads the session itself must not trust it.
-- There is no `security:check` command; `serve` warns when there is no key.
+- There is no `security:check` command. Without a key, `serve` refuses in production and warns elsewhere.
+- A response that holds the token or sets its cookie gets `Cache-Control: no-store` unless it set its own.
 
 ### Authentication
 
@@ -399,6 +403,8 @@ Differences from LPHP:
 
 Password guessing is limited inside `Auth::verify`, with LPHP's three limits and defaults: `auth.throttle.per_login_ip` (`5/15m`), `per_ip` (`30/15m`) and `per_login` (`100/1h`). Only failures count, a success clears the first, and past a limit the answer is a 429 with `Retry-After` before the password is looked at. `auth.throttle.enabled = false` turns it off, an unreadable limit stops the boot, and `auth.throttled` fires on a refusal. A route takes `.rate_limit("60/1m")`, counted per route and client address before the CSRF check, and a refusal adds the `RateLimit-*` headers. Code of its own can use the `RateLimiter` service.
 
+A limiter holds at most 100,000 counters. When full it forgets the expired ones, then a tenth of the rest: those that have used least of their limit first, then those closest to expiring. The login throttle has a limiter of its own, so route limits and module code cannot push its counters out, and the `RateLimiter` service cannot reach them. This raises the price of a flood rather than ending it: roughly 13,000 client networks making failed logins can still fill the login limiter with used-up counters.
+
 The client address is `ctx.client_ip()`. `X-Forwarded-For` is believed only from `http.trusted_proxies` (addresses or CIDR blocks), read from the right as LPHP reads it.
 
 Differences from LPHP:
@@ -418,6 +424,12 @@ Differences from LPHP:
 - The default policy is always sent. LPHP withholds it in debug mode for its debug page, which LYNX does not have.
 - A setting of the wrong type or an unusable header stops the boot. LPHP ignores it.
 - The headers are added by the HTTP layer after the `response.instance` filters, not by a filter. A module changes one by setting it on its response, or through configuration.
+
+### Request limits and route replacement
+
+The server reads a request body before it routes the request, so bodies are bounded there: `http.max_body_bytes` (1 MiB) each, past it a 413, and `http.max_buffered_bytes` (128 MiB) for all requests in progress, past it a 503. Slow clients can use up the second for as long as `http.request_timeout` allows; it bounds memory, not who gets it.
+
+As in LPHP, the last declaration of a method and path wins. Unlike it, one that drops the login requirement, a capability, the CSRF check or the rate limit of the route it replaces stops the boot.
 
 ### Not built
 

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use lynx::{
-    AUTH_THROTTLED, Account, Auth, Booted, Config, Connections, Engine, Error, Method, Migrator, ModuleContext,
-    Request, RequestContext, Response, Result, StatusCode, header,
+    AUTH_THROTTLED, Account, Auth, Booted, Config, Connections, Engine, Error, Limit, Method, Migrator, ModuleContext,
+    RateLimiter, Request, RequestContext, Response, Result, StatusCode, header,
 };
 use module_accounts::Accounts;
 
@@ -168,6 +168,23 @@ async fn guesses_sent_all_at_once_are_limited_too() {
     }
 
     assert_eq!(checked, 5);
+}
+
+#[tokio::test]
+async fn a_flood_of_other_keys_does_not_reset_a_login() {
+    let booted = boot().await;
+    for _ in 0..5 {
+        assert!(fails(&booted, HERE, "ada@example.test").await);
+    }
+
+    // More keys than a limiter holds, each used up and outliving the login's.
+    let limiter = booted.services.get::<RateLimiter>().unwrap();
+    let limit = Limit::parse("1/1d").unwrap();
+    for n in 0..110_000 {
+        limiter.attempt(&format!("flood:{n}"), limit).unwrap();
+    }
+
+    assert!(refused(&booted, HERE, "ada@example.test").await);
 }
 
 #[tokio::test]

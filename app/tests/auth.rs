@@ -148,7 +148,7 @@ async fn logging_in_replaces_the_session_id_and_the_csrf_token() {
 
     browser.log_in(&booted, "ada@example.test", PASSWORD).await;
 
-    assert_ne!(browser.0["session"], before.0["session"]);
+    assert_ne!(browser.0["__Host-session"], before.0["__Host-session"]);
     assert_ne!(browser.0["__Host-XSRF-TOKEN"], before.0["__Host-XSRF-TOKEN"]);
     assert!(browser.signed_in(&booted).await);
     assert!(!before.clone().signed_in(&booted).await);

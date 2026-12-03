@@ -5,6 +5,9 @@
 //!
 //! Counts are kept in this process: they start again when it restarts, and each
 //! instance of an application counts on its own.
+//!
+//! The number of counters is fixed, so a flood of new keys makes some be
+//! forgotten: the least used first (see `make_room`).
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -23,7 +26,17 @@ type Key = [u8; 32];
 
 struct Counter {
     count: u32,
+    /// The limit last counted against.
+    limit: u32,
     until: Instant,
+}
+
+impl Counter {
+    // How much of the limit is used, in millionths.
+    fn used(&self) -> u64 {
+        let limit = u64::from(self.limit.max(1));
+        u64::from(self.count).min(limit) * 1_000_000 / limit
+    }
 }
 
 /// Which of the limits given to `take` was already used up.
@@ -138,6 +151,7 @@ impl RateLimiter {
             }
             let counter = counters.entry(key).or_insert(Counter {
                 count: 0,
+                limit: limit.attempts,
                 until: now + limit.window,
             });
             if counter.until <= now {
@@ -145,24 +159,27 @@ impl RateLimiter {
                 counter.until = now + limit.window;
             }
             counter.count += 1;
+            counter.limit = limit.attempts;
             remaining = remaining.min(limit.attempts.saturating_sub(counter.count));
         }
         Ok(remaining)
     }
 }
 
-// Drops what has expired and, if that is not enough, the tenth closest to
-// expiring, so that a flood of new keys cannot grow the map without end.
+// Drops what has expired and, if that is not enough, a tenth of the rest, so that
+// a flood of new keys cannot grow the map without end. Those that have used least
+// of their limit go first, then those closest to expiring: otherwise a flood
+// would wipe out the counters that are holding somebody back.
 fn make_room(counters: &mut HashMap<Key, Counter>, now: Instant, capacity: usize) {
     counters.retain(|_, counter| counter.until > now);
     let keep = capacity - (capacity / 10).max(1);
     if counters.len() <= keep {
         return;
     }
-    let mut ends: Vec<(Instant, Key)> = counters.iter().map(|(k, c)| (c.until, *k)).collect();
-    let excess = ends.len() - keep;
-    ends.select_nth_unstable(excess - 1);
-    for (_, key) in &ends[..excess] {
+    let mut ranked: Vec<(u64, Instant, Key)> = counters.iter().map(|(k, c)| (c.used(), c.until, *k)).collect();
+    let excess = ranked.len() - keep;
+    ranked.select_nth_unstable(excess - 1);
+    for (_, _, key) in &ranked[..excess] {
         counters.remove(key);
     }
 }
@@ -225,6 +242,31 @@ mod tests {
 
         assert!(limiter.lock().len() <= 20);
         assert!(limiter.attempt("99", limit(1)).is_err(), "the newest is kept");
+    }
+
+    #[test]
+    fn a_flood_forgets_the_least_used_counters_first() {
+        let limiter = RateLimiter::with_capacity(20);
+        let start = Instant::now();
+        let take = |key: &str, attempts, window| {
+            let limit = Limit {
+                attempts,
+                window: Duration::from_secs(window),
+            };
+            limiter.take_at(start, &[(key, limit)])
+        };
+        // Both expire long before anything in the flood does.
+        take("blocking", 1, 10).unwrap();
+        for _ in 0..3 {
+            take("close", 4, 10).unwrap();
+        }
+        for n in 0..500 {
+            take(&format!("flood{n}"), 2, 3600).unwrap();
+        }
+
+        assert!(take("blocking", 1, 10).is_err());
+        assert_eq!(take("close", 4, 10), Ok(0), "three attempts are still counted");
+        assert!(limiter.lock().len() <= 20);
     }
 
     #[test]

@@ -146,6 +146,9 @@ impl Engine {
         builder.instance(Passwords::default());
         let limiter = Arc::new(RateLimiter::default());
         builder.shared(limiter.clone());
+        // Logins are counted apart, so that no flood of other keys can push their
+        // counters out.
+        let login_limiter = Arc::new(RateLimiter::default());
         let proxies = TrustedProxies::parse(&config.strings("http.trusted_proxies"))?;
         let throttle = Throttle::from_config(&config)?;
         let headers = SecurityHeaders::from_config(&config)?;
@@ -160,10 +163,7 @@ impl Engine {
                 b.get::<Sessions>()?,
                 b.get::<Passwords>()?,
                 b.get::<Hooks>()?,
-                match throttle {
-                    Some(throttle) => Some((throttle, b.get::<RateLimiter>()?)),
-                    None => None,
-                },
+                throttle.map(|throttle| (throttle, login_limiter.clone())),
             ))
         });
         let access = access(&mut contexts)?;

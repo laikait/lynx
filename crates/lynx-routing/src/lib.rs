@@ -192,18 +192,18 @@ impl<H> Router<H> {
                     routes[other].module, route.module
                 )));
             }
-            router.insert(index, route)?;
+            router.insert(index, route, &routes)?;
         }
         router.routes = routes;
         Ok(router)
     }
 
     // A later declaration of the same method and path replaces an earlier one.
-    fn insert(&mut self, index: usize, route: &Route<H>) -> Result<()> {
+    fn insert(&mut self, index: usize, route: &Route<H>, routes: &[Route<H>]) -> Result<()> {
         let path = normalize(&route.path);
         if !path.contains('{') {
-            self.fixed.entry(route.method).or_default().insert(path, index);
-            return Ok(());
+            let replaced = self.fixed.entry(route.method).or_default().insert(path, index);
+            return replaced.map_or(Ok(()), |old| keeps_protections(route, &routes[old]));
         }
         let segments = segments(&path);
         let mut node = self.trees.entry(route.method).or_default();
@@ -220,7 +220,9 @@ impl<H> Router<H> {
                 if position + 1 != segments.len() {
                     return Err(Error::boot(format!("only the last parameter may be optional: {path}")));
                 }
-                node.optional = Some(index);
+                if let Some(old) = node.optional.replace(index) {
+                    keeps_protections(route, &routes[old])?;
+                }
             }
             let pattern = route.constraints.get(name).cloned();
             let at = match node.params.iter().position(|p| p.name == name && p.pattern == pattern) {
@@ -242,7 +244,9 @@ impl<H> Router<H> {
             };
             node = &mut node.params[at].node;
         }
-        node.route = Some(index);
+        if let Some(old) = node.route.replace(index) {
+            keeps_protections(route, &routes[old])?;
+        }
         Ok(())
     }
 
@@ -321,6 +325,26 @@ impl<H> Router<H> {
     }
 }
 
+// A module may take over another's path, but one that forgot a requirement
+// would open to everybody what was closed.
+fn keeps_protections<H>(new: &Route<H>, old: &Route<H>) -> Result<()> {
+    let dropped = if old.auth && !new.auth {
+        "the login requirement"
+    } else if old.can.iter().any(|c| !new.can.contains(c)) {
+        "a required capability"
+    } else if old.csrf && !new.csrf {
+        "the CSRF check"
+    } else if old.rate_limit.is_some() && new.rate_limit.is_none() {
+        "the rate limit"
+    } else {
+        return Ok(());
+    };
+    Err(Error::boot(format!(
+        "route {} {} (module {}) replaces the one from module {} without {dropped}",
+        new.method, new.path, new.module, old.module
+    )))
+}
+
 fn walk(node: &Node, segments: &[&str], params: &mut Vec<(String, String)>) -> Option<usize> {
     let Some((segment, rest)) = segments.split_first() else {
         return node.route.or(node.optional);
@@ -387,6 +411,40 @@ mod tests {
 
         assert_eq!(found(&router, "GET", "/"), Some(2));
         assert_eq!(found(&router, "HEAD", "/"), Some(2));
+    }
+
+    #[test]
+    fn a_replacement_may_add_protection_and_never_drop_it() {
+        let compile = |path: &str, first: fn(&mut Route<u8>), second: fn(&mut Route<u8>)| {
+            let mut routes = [Route::new("POST", path, "A", 1u8), Route::new("POST", path, "B", 2u8)];
+            first(&mut routes[0]);
+            second(&mut routes[1]);
+            Router::compile(routes.into())
+        };
+        let drops: [fn(&mut Route<u8>); 4] = [
+            |r| {
+                r.auth();
+            },
+            |r| {
+                r.can("x.y");
+            },
+            |_| {},
+            |r| {
+                r.rate_limit("1/1m");
+            },
+        ];
+        for path in ["/a", "/a/{id}", "/a/{id?}"] {
+            for protected in [drops[0], drops[1], drops[3]] {
+                assert!(compile(path, protected, |_| {}).is_err(), "{path}");
+                assert!(compile(path, |_| {}, protected).is_ok(), "{path}");
+                assert!(compile(path, protected, protected).is_ok(), "{path}");
+            }
+            let exempt = |r: &mut Route<u8>| {
+                r.without_csrf();
+            };
+            assert!(compile(path, drops[2], exempt).is_err(), "{path}");
+            assert!(compile(path, exempt, drops[2]).is_ok(), "{path}");
+        }
     }
 
     #[test]

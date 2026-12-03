@@ -123,10 +123,10 @@ async fn the_notes_form_carries_the_token_its_cookie_holds_and_submits() {
     };
     let stored = stored.to(&booted, Method::POST, "/notes").await;
     assert_eq!(stored.status, 303);
-    let session = set(&stored, "session").unwrap();
+    let session = set(&stored, "__Host-session").unwrap();
 
     let back = Send {
-        cookie: Some(format!("{NAME}={token}; session={session}")),
+        cookie: Some(format!("{NAME}={token}; __Host-session={session}")),
         ..Send::default()
     };
     let back = back.to(&booted, Method::GET, "/notes").await;
@@ -137,13 +137,13 @@ async fn the_notes_form_carries_the_token_its_cookie_holds_and_submits() {
 
     // A blank title is a message too, naming the field.
     let blank = Send {
-        cookie: Some(format!("{NAME}={token}; session={session}")),
+        cookie: Some(format!("{NAME}={token}; __Host-session={session}")),
         form: Some(format!("_token={token}&title=++")),
         ..Send::default()
     };
     assert_eq!(blank.to(&booted, Method::POST, "/notes").await.status, 303);
     let shown = Send {
-        cookie: Some(format!("{NAME}={token}; session={session}")),
+        cookie: Some(format!("{NAME}={token}; __Host-session={session}")),
         ..Send::default()
     };
     let shown = shown.to(&booted, Method::GET, "/notes").await;
@@ -151,7 +151,7 @@ async fn the_notes_form_carries_the_token_its_cookie_holds_and_submits() {
 
     // The same title again is a message, not a failure.
     let again = Send {
-        cookie: Some(format!("{NAME}={token}; session={session}")),
+        cookie: Some(format!("{NAME}={token}; __Host-session={session}")),
         form: Some(format!("_token={token}&title=From+a+%3Cform%3E")),
         ..Send::default()
     };

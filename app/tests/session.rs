@@ -66,7 +66,7 @@ async fn boot(settings: &[(&str, serde_json::Value)]) -> Booted {
 async fn send(booted: &Booted, path: &str, id: Option<&str>) -> Response {
     let mut request = Request::new(Method::GET, path).unwrap();
     if let Some(id) = id {
-        let cookie = format!("other=1; session={id}");
+        let cookie = format!("other=1; __Host-session={id}");
         request.headers.insert(header::COOKIE, cookie.parse().unwrap());
     }
     booted.http.handle(request).await
@@ -78,13 +78,13 @@ fn set_cookie(response: &Response) -> Option<&str> {
     cookies
         .iter()
         .map(|v| v.to_str().unwrap())
-        .find(|c| c.starts_with("session="))
+        .find(|c| c.starts_with("__Host-session="))
 }
 
 fn issued(response: &Response) -> String {
     let cookie = set_cookie(response).expect("a cookie");
     cookie
-        .strip_prefix("session=")
+        .strip_prefix("__Host-session=")
         .unwrap()
         .split(';')
         .next()

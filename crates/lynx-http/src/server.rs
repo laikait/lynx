@@ -4,21 +4,27 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http_body_util::{BodyExt, Full, Limited};
+use bytes::BytesMut;
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::pipeline::document;
 use crate::{HttpApp, Request, Response};
+use http::StatusCode;
 
 #[derive(Clone, Copy)]
 pub struct ServerOptions {
+    /// The largest request body; past it, a 413.
     pub max_body_bytes: usize,
+    /// The memory the bodies of all requests in progress may take together; past
+    /// it, a 503. Never less than one body.
+    pub max_buffered_bytes: usize,
     pub max_connections: usize,
     pub header_timeout: Duration,
     /// Covers reading the body and running the handler. A handler that exceeds
@@ -30,7 +36,8 @@ pub struct ServerOptions {
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
-            max_body_bytes: 8 * 1024 * 1024,
+            max_body_bytes: 1024 * 1024,
+            max_buffered_bytes: 128 * 1024 * 1024,
             max_connections: 10_000,
             header_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
@@ -48,6 +55,8 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let connections = Arc::new(Semaphore::new(options.max_connections));
     let graceful = GracefulShutdown::new();
+    let budget = options.max_buffered_bytes.max(options.max_body_bytes);
+    let budget = Arc::new(Semaphore::new(budget.min(Semaphore::MAX_PERMITS)));
     let mut shutdown = std::pin::pin!(shutdown);
 
     loop {
@@ -72,7 +81,8 @@ pub async fn serve(
         }
 
         let app = app.clone();
-        let service = service_fn(move |request| respond(app.clone(), options, peer.ip(), request));
+        let budget = budget.clone();
+        let service = service_fn(move |request| respond(app.clone(), options, budget.clone(), peer.ip(), request));
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(options.header_timeout)
@@ -99,6 +109,7 @@ pub async fn serve(
 async fn respond(
     app: Arc<HttpApp>,
     options: ServerOptions,
+    budget: Arc<Semaphore>,
     peer: IpAddr,
     request: hyper::Request<Incoming>,
 ) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
@@ -110,13 +121,15 @@ async fn respond(
         };
         request.peer = Some(peer);
         request.headers = parts.headers;
-        request.body = match Limited::new(body, options.max_body_bytes).collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(error) if error.is::<http_body_util::LengthLimitError>() => {
-                return app.protected(document(413, "Payload Too Large", request.wants_json()));
+        // `_held` counts the body against the budget until the request is over.
+        let (bytes, _held) = match buffer(body, options.max_body_bytes, &budget).await {
+            Ok(buffered) => buffered,
+            Err(status) => {
+                let reason = StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason());
+                return app.protected(document(status, reason.unwrap_or("Error"), request.wants_json()));
             }
-            Err(_) => return app.protected(document(400, "Bad Request", request.wants_json())),
         };
+        request.body = bytes;
         app.handle(request).await
     };
     let response = tokio::time::timeout(options.request_timeout, work)
@@ -125,9 +138,97 @@ async fn respond(
     Ok(into_hyper(response))
 }
 
+// The whole body, or the status that refuses it. Bytes are counted as they
+// arrive, so a body only claimed takes nothing.
+async fn buffer(body: Incoming, limit: usize, budget: &Semaphore) -> Result<(Bytes, Option<SemaphorePermit<'_>>), u16> {
+    let mut body = Limited::new(body, limit);
+    // Nothing is taken from the shared budget until there is a body.
+    let mut held: Option<SemaphorePermit<'_>> = None;
+    let mut pieces = Pieces::default();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| if e.is::<LengthLimitError>() { 413u16 } else { 400 })?;
+        if let Ok(data) = frame.into_data() {
+            let size = u32::try_from(data.len()).map_err(|_| 413u16)?;
+            // Waiting could leave every request holding part and none finishing.
+            let more = budget.try_acquire_many(size).map_err(|_| 503u16)?;
+            match &mut held {
+                Some(held) => held.merge(more),
+                None => held = Some(more),
+            }
+            pieces.push(data);
+        }
+    }
+    Ok((pieces.join(), held))
+}
+
+// Below this, a piece is copied rather than kept: thousands of tiny ones would
+// hold far more memory than the budget counts.
+const SMALL_PIECE: usize = 4096;
+
+// A body as it arrives. It is joined once, at the end: growing one buffer instead
+// copies a large body over and over.
+#[derive(Default)]
+struct Pieces {
+    whole: Vec<Bytes>,
+    small: BytesMut,
+}
+
+impl Pieces {
+    fn push(&mut self, data: Bytes) {
+        if data.len() < SMALL_PIECE {
+            self.small.extend_from_slice(&data);
+            if self.small.len() >= SMALL_PIECE {
+                self.flush();
+            }
+        } else {
+            self.flush();
+            self.whole.push(data);
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.small.is_empty() {
+            self.whole.push(Bytes::copy_from_slice(&self.small));
+            self.small.clear();
+        }
+    }
+
+    fn join(mut self) -> Bytes {
+        self.flush();
+        if self.whole.len() <= 1 {
+            return self.whole.pop().unwrap_or_default();
+        }
+        let mut bytes = BytesMut::with_capacity(self.whole.iter().map(Bytes::len).sum());
+        for piece in &self.whole {
+            bytes.extend_from_slice(piece);
+        }
+        bytes.freeze()
+    }
+}
+
 fn into_hyper(response: Response) -> hyper::Response<Full<Bytes>> {
     let mut out = hyper::Response::new(Full::new(response.body));
     *out.status_mut() = response.status;
     *out.headers_mut() = response.headers;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pieces_join_in_order_and_tiny_ones_are_merged() {
+        let sizes = [1, 1, SMALL_PIECE, 3, SMALL_PIECE * 2, 0, 7].into_iter();
+        let sizes = sizes.chain(std::iter::repeat_n(1, SMALL_PIECE * 3));
+        let (mut pieces, mut sent) = (Pieces::default(), Vec::new());
+        for (n, size) in sizes.enumerate() {
+            let data = vec![n as u8; size];
+            sent.extend_from_slice(&data);
+            pieces.push(data.into());
+        }
+        assert!(pieces.whole.len() < 10, "{} pieces", pieces.whole.len());
+        assert_eq!(pieces.join(), sent);
+        assert!(Pieces::default().join().is_empty());
+    }
 }

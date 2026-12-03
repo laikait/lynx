@@ -57,8 +57,7 @@ impl Sessions {
             .filter(|d| !d.is_empty())
             .map(str::to_owned);
         cookie.max_age = Some(config.u64("session.cookie.lifetime", 0)).filter(|n| *n > 0);
-        // LYNX cannot yet tell that a proxy received the request over HTTPS, so
-        // this does not follow the request: it is on unless switched off.
+        // Does not follow the request: it is on unless switched off.
         cookie.secure = config.bool("session.cookie.secure", true);
         let same_site = text("session.cookie.same_site", "Lax");
         cookie.same_site = match same_site.as_str() {
@@ -68,6 +67,12 @@ impl Sessions {
             "None" => return Err(Error::boot("session.cookie.same_site \"None\" needs a secure cookie")),
             _ => return Err(Error::boot("session.cookie.same_site must be Strict, Lax or None")),
         };
+        // A browser accepts a `__Host-` cookie only from this exact host over
+        // HTTPS, so a sibling subdomain cannot plant one holding its own session.
+        let host_only = cookie.secure && cookie.path == "/" && cookie.domain.is_none();
+        if host_only && config.bool("session.cookie.host_prefix", true) && !cookie.name.starts_with("__") {
+            cookie.name = format!("__Host-{}", cookie.name);
+        }
         // Fails now, not on the first login, if a setting cannot go in a header.
         Response::text("")
             .with_cookie(&cookie)
@@ -80,10 +85,14 @@ impl Sessions {
                 .filter(|c| !c.is_empty())
                 .map(str::to_owned),
             idle: seconds("session.idle", 7200),
-            absolute: seconds("session.absolute", 0),
+            absolute: seconds("session.absolute", 7 * 86400),
             grace: seconds("session.grace", 30),
             cookie,
         })
+    }
+
+    pub fn cookie_name(&self) -> &str {
+        &self.cookie.name
     }
 
     fn database(&self) -> Result<Database> {

@@ -2,7 +2,7 @@
 
 The Laika Rust framework: LPHP's module-first architecture in Rust.
 
-**Early development, not ready for production.** It serves plain HTTP only and has had no security review. Design and current gaps: [docs/architecture.md](docs/architecture.md).
+**Early development, not ready for production.** It serves plain HTTP only and has had no independent security review. Design and current gaps: [docs/architecture.md](docs/architecture.md).
 
 ## Setup
 
@@ -23,11 +23,12 @@ cargo run -p app -- migrate
 cargo run -p app -- db:seed --force
 cargo run -p app -- notes:add "Hello"
 cargo run -p app -- accounts:create you@example.com   # asks for a password
+$env:APP_ENV = "development"              # Bash: export APP_ENV=development
 cargo run -p app -- serve                 # http://127.0.0.1:8080/notes
 cargo run -p app                          # list every command
 ```
 
-`--force` is needed because `app.env` counts as production unless configured otherwise.
+`app.env` counts as production unless configured otherwise, or `APP_ENV` says so. In production, `db:seed` needs `--force`, and `serve` needs `APP_KEY`: set it to the output of `security:key` and keep it the same between restarts.
 
 ## Check it
 
@@ -62,7 +63,7 @@ async fn show(request: Request, notes: Arc<Notes>) -> Result<Response>
 
 The application refuses to start if one is not registered. To put a block on every page that uses the layout, use `m.slot_with("layout.sidebar", "@Notes/sidebar", 20, sidebar)`, where `sidebar` returns the partial's data. Templates print a slot with `{{ slot("layout.sidebar") }}`; they cannot filter or test what it returns.
 
-For sessions, take `sessions: Arc<Sessions>` and call `let session = sessions.open(&request.ctx).await?`, then `get`, `set`, `flash` or `invalidate`. Run `migrate` first. Run `session:gc` periodically to delete expired sessions.
+For sessions, take `sessions: Arc<Sessions>` and call `let session = sessions.open(&request.ctx).await?`, then `get`, `set`, `flash` or `invalidate`. Run `migrate` first. Run `session:gc` periodically to delete expired sessions. A session ends after two hours without a request, and seven days after it began or was last logged in to; change these with `idle` and `absolute` (in seconds, 0 for no maximum age) in `config/session.toml`.
 
 To check what arrives, declare a schema and read the body into a type of your own:
 
@@ -121,7 +122,7 @@ To replace the key, set the new one as `APP_KEY` and the old one in `APP_PREVIOU
 
 CSRF protection is on for every `POST`, `PUT`, `PATCH` and `DELETE`. Put `{{ csrf_field() }}` inside each form, and read fields with `request.input("title")`. Scripts send the value of the `__Host-XSRF-TOKEN` cookie in an `X-CSRF-TOKEN` header. A route called with a bearer token or a signed webhook opts out with `.without_csrf()`. Set the `APP_KEY` environment variable to the output of `security:key` so that tokens are signed.
 
-The session and CSRF cookies are HTTPS-only. Chrome and Edge also accept them on `http://localhost`; for other plain-HTTP setups, set `cookie.secure = false` in `config/session.toml`.
+The session and CSRF cookies are HTTPS-only and named `__Host-...`, so that a neighbouring subdomain cannot set them. Chrome and Edge also accept them on `http://localhost`; for other plain-HTTP setups, set `cookie.secure = false` in `config/session.toml`.
 To require a login, add `.auth()` to a route; anybody else gets a 401. A handler takes `auth: Arc<Auth>` and calls `auth.identity(&request.ctx)`. Log in with `auth.attempt(&request.ctx, login, password)` and out with `auth.logout(&request.ctx)`. `modules/Accounts` keeps accounts in the database and has the pages at `/login` and `/account`. To keep users somewhere else, implement `UserProvider` on a service, name it with `m.user_provider::<Service>()` and disable `Accounts`.
 
 To require more than a login, a module declares capabilities and roles, and a route asks for one:
@@ -140,5 +141,9 @@ Password guessing is limited without any setup: 5 failures for one account from 
 Behind a reverse proxy, list it in `config/http.toml`, for example `trusted_proxies = ["10.0.0.0/8"]`. Without that every visitor appears to be the proxy and shares its limits.
 
 Every response gets LPHP's security headers, and HTML pages a Content-Security-Policy under which only scripts from your own origin run: inline `<script>` and `onclick` do not. Change it with `csp` in `config/security.toml` under `[headers]`, add or remove headers under `[headers.extra]` (an empty value removes one), and set `hsts_days` once the site is on HTTPS behind a trusted proxy.
+
+A request body may be 1 MiB, and all the bodies in progress 128 MiB together; past these the answer is a 413 or a 503. Change them with `max_body_bytes` and `max_buffered_bytes` in `config/http.toml`.
+
+A module may declare a route another module has, to replace it, but not with fewer protections: dropping its login, capability, CSRF check or rate limit stops the boot.
 
 A migration is a file in `Database/Migrations/` named `YYYY_MM_DD_HHMMSS_what_it_does.rs` with a `migration()` function. A seeder in `Database/Seeders/` has a `run` function. Neither needs registering.
