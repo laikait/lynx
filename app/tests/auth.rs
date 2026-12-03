@@ -373,3 +373,26 @@ fn two_user_providers_stop_the_boot() {
 
     assert!(error.to_string().contains("user provider"), "{error}");
 }
+
+#[tokio::test]
+async fn notes_are_read_by_anyone_and_added_only_after_logging_in() {
+    let booted = boot().await;
+    let mut browser = Browser::default();
+
+    let page = browser.get(&booted, "/notes").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(!body(&page).contains("<form"), "{}", body(&page));
+    assert!(body(&page).contains("href=\"/login?next=/notes\""));
+    // With a good CSRF token, so that it is the login that is missing.
+    browser.get(&booted, "/login").await;
+    let refused = browser.post(&booted, "/notes", "title=Uninvited").await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+
+    browser.log_in(&booted, "ada@example.test", PASSWORD).await;
+    let page = browser.get(&booted, "/notes").await;
+    assert!(body(&page).contains("action=\"/notes\""), "{}", body(&page));
+    assert!(!body(&page).contains("Uninvited"));
+    let added = browser.post(&booted, "/notes", "title=Invited").await;
+    assert_eq!(added.status, StatusCode::SEE_OTHER);
+    assert!(body(&browser.get(&booted, "/notes").await).contains("Invited"));
+}

@@ -24,7 +24,7 @@ cargo run -p app -- db:seed --force
 cargo run -p app -- notes:add "Hello"
 cargo run -p app -- accounts:create you@example.com   # asks for a password
 $env:APP_ENV = "development"              # Bash: export APP_ENV=development
-cargo run -p app -- serve                 # http://127.0.0.1:8080/notes
+cargo run -p app -- serve                 # http://127.0.0.1:8080/notes (log in at /login to add one)
 cargo run -p app                          # list every command
 ```
 

@@ -61,7 +61,7 @@ async fn links_are_written_by_route_name() -> Result<()> {
     }
     let (status, page) = send(&booted, Method::GET, "/notes?page=2").await;
     assert_eq!(status, StatusCode::OK);
-    for link in ["action=\"/notes\"", "href=\"/notes/1\"", "href=\"/notes?page=1\""] {
+    for link in ["href=\"/notes/1\"", "href=\"/notes?page=1\""] {
         assert!(page.contains(link), "{link} in {page}");
     }
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use lynx::{
     Booted, Config, Connections, Engine, Method, Migrator, ModuleContext, Request, Response, Result, Sessions, header,
 };
+use module_accounts::Accounts;
 
 const KEY: &str = "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 const NAME: &str = "__Host-XSRF-TOKEN";
@@ -18,7 +19,7 @@ fn probe(m: &mut ModuleContext) {
         r.put("/act", |_: Request| async { Ok(Response::text("done")) });
         r.patch("/act", |_: Request| async { Ok(Response::text("done")) });
         r.delete("/act", |_: Request| async { Ok(Response::text("done")) });
-        r.post("/login", login);
+        r.post("/sign-in", login);
         r.post("/hook", |_: Request| async { Ok(Response::text("done")) })
             .without_csrf();
     });
@@ -106,8 +107,28 @@ async fn post(booted: &Booted, cookie: &str, field: &str) -> Response {
 #[tokio::test]
 async fn the_notes_form_carries_the_token_its_cookie_holds_and_submits() {
     let booted = boot(&[]).await;
+    // Only somebody logged in is shown the form. Logging in replaces the token.
+    let accounts = booted.services.get::<Accounts>().unwrap();
+    accounts
+        .create("ada@example.test", "Ada", "correct horse battery")
+        .await
+        .unwrap();
+    let before = token(&booted).await;
+    let login = Send {
+        cookie: Some(format!("{NAME}={before}")),
+        form: Some(format!(
+            "_token={before}&login=ada@example.test&password=correct+horse+battery"
+        )),
+        ..Send::default()
+    };
+    let login = login.to(&booted, Method::POST, "/login").await;
+    let session = set(&login, "__Host-session").unwrap();
 
-    let page = Send::default().to(&booted, Method::GET, "/notes").await;
+    let visit = Send {
+        cookie: Some(format!("__Host-session={session}")),
+        ..Send::default()
+    };
+    let page = visit.to(&booted, Method::GET, "/notes").await;
     let token = set(&page, NAME).unwrap();
     assert!(body(&page).contains(&format!("name=\"_token\" value=\"{token}\"")));
     let attributes = page.headers[header::SET_COOKIE].to_str().unwrap();
@@ -117,13 +138,12 @@ async fn the_notes_form_carries_the_token_its_cookie_holds_and_submits() {
     );
 
     let stored = Send {
-        cookie: Some(format!("{NAME}={token}")),
+        cookie: Some(format!("{NAME}={token}; __Host-session={session}")),
         form: Some(format!("_token={token}&title=From+a+%3Cform%3E")),
         ..Send::default()
     };
     let stored = stored.to(&booted, Method::POST, "/notes").await;
     assert_eq!(stored.status, 303);
-    let session = set(&stored, "__Host-session").unwrap();
 
     let back = Send {
         cookie: Some(format!("{NAME}={token}; __Host-session={session}")),
@@ -252,7 +272,7 @@ async fn signing_in_replaces_the_token() {
         ..Send::default()
     };
     // A redirect is not a page, and still has to carry the new token.
-    let signed_in = send.to(&booted, Method::POST, "/login").await;
+    let signed_in = send.to(&booted, Method::POST, "/sign-in").await;
 
     assert_eq!(signed_in.status, 303);
     let after = set(&signed_in, NAME).expect("a new token");

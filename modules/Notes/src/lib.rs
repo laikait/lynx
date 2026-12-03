@@ -4,8 +4,8 @@
 use std::sync::{Arc, LazyLock};
 
 use lynx::{
-    Config, Connections, Database, Error, Field, HookKey, Hooks, Input, Model, ModuleContext, Page, Query, Request,
-    RequestContext, Response, Result, Schema, Sessions, Tracked, Urls, Views,
+    Auth, Config, Connections, Database, Error, Field, HookKey, Hooks, Input, Model, ModuleContext, Page, Query,
+    Request, RequestContext, Response, Result, Schema, Sessions, Tracked, Urls, Views,
 };
 use serde::{Deserialize, Serialize};
 
@@ -101,7 +101,8 @@ pub fn module(m: &mut ModuleContext) {
 
     m.routes(|r| {
         r.get("/notes", index).name("notes.index");
-        r.post("/notes", store).name("notes.store");
+        // Anyone may read; adding takes a login.
+        r.post("/notes", store).name("notes.store").auth();
         r.get("/notes/{id}", show).name("notes.show").constrain("id", r"\d+");
     });
 
@@ -115,14 +116,24 @@ pub fn module(m: &mut ModuleContext) {
     m.slot_with("layout.sidebar", "@Notes/sidebar", 20, sidebar);
 }
 
-async fn index(request: Request, notes: Arc<Notes>, views: Arc<Views>, sessions: Arc<Sessions>) -> Result<Response> {
+async fn index(
+    request: Request,
+    notes: Arc<Notes>,
+    views: Arc<Views>,
+    sessions: Arc<Sessions>,
+    auth: Arc<Auth>,
+) -> Result<Response> {
     let status = sessions.open(&request.ctx).await?.get::<String>("status");
-    let data = serde_json::json!({ "notes": notes.page(request.page_number()).await?, "status": status });
+    let data = serde_json::json!({
+        "notes": notes.page(request.page_number()).await?,
+        "status": status,
+        "signed_in": auth.check(&request.ctx).await?,
+    });
     let page = views.render(&request.ctx, "@Notes/index", data).await?;
     Ok(Response::html(page))
 }
 
-// The CSRF token was checked before this runs.
+// The login and the CSRF token were checked before this runs.
 async fn store(request: Request, notes: Arc<Notes>, sessions: Arc<Sessions>, urls: Arc<Urls>) -> Result<Response> {
     let added = match request.read::<NewNote>(&NEW_NOTE) {
         Ok(NewNote { title }) => notes.add(&request.ctx, &title).await,
