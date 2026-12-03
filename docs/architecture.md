@@ -390,12 +390,12 @@ Differences from LPHP:
 
 `Encrypter` is LPHP's: XChaCha20-Poly1305 with a random nonce, the purpose authenticated with the value, and a key derived from `APP_KEY` by HKDF so that it is not the one that signs. `APP_PREVIOUS_KEYS` only decrypt. Without a key, `encrypt` fails and `decrypt` returns `None`.
 
-A model's `ENCRYPTED` columns are encrypted by `store` and decrypted by `find` and `load`, for the purpose `<table>.<column>`. The key reaches them with the database connection, which the engine sets up; a `Database` opened by hand needs `with_cipher`. Nothing is stored as plain text when something is wrong: no key, a name matching no field, or a field that is not text all fail. A column that does not decrypt is an error, never a quiet `NULL`. `reseal` writes the encrypted columns again under the current key.
+A model's `ENCRYPTED` columns are encrypted by `store` and decrypted by `find` and `load`, for the purpose `<table>.<column>:<id>`. The key reaches them with the database connection, which the engine sets up; a `Database` opened by hand needs `with_cipher`. Nothing is stored as plain text when something is wrong: no key, a name matching no field, or a field that is not text all fail. A column that does not decrypt is an error, never a quiet `NULL`. `reseal` writes the encrypted columns again under the current key.
 
 Differences from LPHP:
 
 - Tokens are LYNX's own and not readable by LPHP, nor the reverse.
-- The purpose names the table and column, not the class and property: renaming either column or table leaves old values unreadable.
+- The purpose names the table, column and row id, not the class and property: renaming the column or table, or changing the id, leaves old values unreadable. LPHP does not bind the row, so there a token copied to another row still decrypts. When the database chooses the id, `store` writes the row and then encrypts again for that id, in one transaction. Putting back an earlier token of the same row and column is not detected.
 - `Query` writes and reads what is stored. LPHP's `insertMany()` and `updateWhere()` encrypt.
 - No encrypted cookies yet, and no `security:check` to warn about a previous key left in place.
 

@@ -29,6 +29,10 @@ pub trait Executor: Send {
     fn fetch<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>>;
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>>;
 
+    /// A new transaction, for work that takes several statements and must not be
+    /// left half done. `None` if statements here are in one already.
+    fn begin_own(&self) -> Option<BoxFuture<'_, Result<Transaction>>>;
+
     /// What encrypts the encrypted fields of models stored through this.
     fn cipher(&self) -> Option<&dyn Cipher> {
         None
@@ -95,6 +99,10 @@ impl Executor for Database {
         self.driver.execute(sql, bindings)
     }
 
+    fn begin_own(&self) -> Option<BoxFuture<'_, Result<Transaction>>> {
+        Some(Box::pin(self.begin()))
+    }
+
     fn cipher(&self) -> Option<&dyn Cipher> {
         self.cipher.as_deref()
     }
@@ -127,6 +135,10 @@ impl Executor for Transaction {
 
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
         self.inner.execute(sql, bindings)
+    }
+
+    fn begin_own(&self) -> Option<BoxFuture<'_, Result<Transaction>>> {
+        None
     }
 
     fn cipher(&self) -> Option<&dyn Cipher> {

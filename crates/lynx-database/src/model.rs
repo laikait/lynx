@@ -6,8 +6,9 @@
 //! of its own, matching them up with [`index_by`] or [`group_by`].
 //!
 //! Fields named in [`Model::ENCRYPTED`] are plain text in the model and tokens
-//! in the database, encrypted for `<table>.<column>`. Only these functions do
-//! that: a [`Query`] reads and writes what is stored.
+//! in the database, encrypted for `<table>.<column>:<id>`, so that a token
+//! copied to another row does not decrypt. Only these functions do that: a
+//! [`Query`] reads and writes what is stored.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -178,21 +179,20 @@ pub async fn store<M: Model>(on: &mut dyn Executor, tracked: &mut Tracked<M>) ->
     let now = columns(&tracked.model)?;
     check_encrypted::<M>(&now)?;
     let (mut changed, mut now) = tracked.difference(now)?;
-    seal::<M>(on, &mut changed)?;
     if changed.is_empty() {
         if tracked.is_new() {
             return Err(Error::internal("a model with no columns cannot be stored"));
         }
         return Ok(false);
     }
-    let row: Vec<(&str, Value)> = changed.iter().map(|(c, v)| (c.as_str(), v.clone())).collect();
-    let table = Query::table(M::TABLE);
     if let Some(id) = tracked.stored_id() {
-        if table.filter(ID, "=", id).update(on, row).await? == 0 {
+        seal::<M>(on, &mut changed, Some(id))?;
+        let row = Query::table(M::TABLE).filter(ID, "=", id);
+        if row.update(on, borrowed(&changed)).await? == 0 {
             return Err(Error::not_found());
         }
     } else {
-        let id = table.insert_id(on, row).await?;
+        let id = insert::<M>(on, changed).await?;
         *tracked.model.id_mut() = Some(id);
         now.retain(|(c, _)| c != ID);
         now.push((ID.to_owned(), Value::Int(id)));
@@ -219,6 +219,51 @@ pub async fn delete<M: Model>(on: &mut dyn Executor, tracked: Tracked<M>) -> Res
     Ok(Query::table(M::TABLE).filter(ID, "=", id).delete(on).await? > 0)
 }
 
+// A token names its row, and the database may choose the id only on insert.
+// Such a row is written first with tokens for no id, which never decrypt, and
+// then again for its id, both in one transaction.
+async fn insert<M: Model>(on: &mut dyn Executor, mut row: Vec<(String, Value)>) -> Result<i64> {
+    let chosen = row.iter().find_map(|(c, v)| match v {
+        Value::Int(id) if c == ID => Some(*id),
+        _ => None,
+    });
+    let again: Vec<_> = row
+        .iter()
+        .filter(|(c, v)| chosen.is_none() && M::ENCRYPTED.contains(&c.as_str()) && *v != Value::Null)
+        .cloned()
+        .collect();
+    seal::<M>(on, &mut row, chosen)?;
+    if again.is_empty() {
+        return Query::table(M::TABLE).insert_id(on, borrowed(&row)).await;
+    }
+    let own = match on.begin_own() {
+        Some(begin) => Some(begin.await?),
+        None => None,
+    };
+    let Some(mut transaction) = own else {
+        return insert_then_seal::<M>(on, row, again).await;
+    };
+    let id = insert_then_seal::<M>(&mut transaction, row, again).await?;
+    transaction.commit().await?;
+    Ok(id)
+}
+
+async fn insert_then_seal<M: Model>(
+    on: &mut dyn Executor,
+    row: Vec<(String, Value)>,
+    mut again: Vec<(String, Value)>,
+) -> Result<i64> {
+    let id = Query::table(M::TABLE).insert_id(on, borrowed(&row)).await?;
+    seal::<M>(on, &mut again, Some(id))?;
+    let inserted = Query::table(M::TABLE).filter(ID, "=", id);
+    inserted.update(on, borrowed(&again)).await?;
+    Ok(id)
+}
+
+fn borrowed(row: &[(String, Value)]) -> Vec<(&str, Value)> {
+    row.iter().map(|(c, v)| (c.as_str(), v.clone())).collect()
+}
+
 // A name that matches no field would leave the field meant stored as it is.
 fn check_encrypted<M: Model>(columns: &[(String, Value)]) -> Result<()> {
     for name in M::ENCRYPTED {
@@ -230,7 +275,7 @@ fn check_encrypted<M: Model>(columns: &[(String, Value)]) -> Result<()> {
     Ok(())
 }
 
-fn seal<M: Model>(on: &dyn Executor, changed: &mut [(String, Value)]) -> Result<()> {
+fn seal<M: Model>(on: &dyn Executor, changed: &mut [(String, Value)], id: Option<i64>) -> Result<()> {
     for (column, value) in changed {
         if let Value::Text(text) = value
             && M::ENCRYPTED.contains(&column.as_str())
@@ -238,7 +283,7 @@ fn seal<M: Model>(on: &dyn Executor, changed: &mut [(String, Value)]) -> Result<
             let cipher = on
                 .cipher()
                 .ok_or_else(|| unfit::<M>(column, "has no cipher to encrypt it"))?;
-            *text = cipher.seal(text, &purpose::<M>(column))?;
+            *text = cipher.seal(text, &purpose::<M>(column, id))?;
         }
     }
     Ok(())
@@ -247,6 +292,10 @@ fn seal<M: Model>(on: &dyn Executor, changed: &mut [(String, Value)]) -> Result<
 // Anything that does not decrypt is an error, never a quiet `None`: another
 // key, a changed token, or plain text from before the field was encrypted.
 fn open<M: Model>(on: &dyn Executor, row: &mut Row) -> Result<()> {
+    if M::ENCRYPTED.is_empty() {
+        return Ok(());
+    }
+    let id = row.int(ID)?;
     for name in M::ENCRYPTED {
         let at = row.columns.iter().position(|c| c == name);
         let at = at.ok_or_else(|| unfit::<M>(name, "was not read"))?;
@@ -256,7 +305,7 @@ fn open<M: Model>(on: &dyn Executor, row: &mut Row) -> Result<()> {
                 let cipher = on
                     .cipher()
                     .ok_or_else(|| unfit::<M>(name, "has no cipher to decrypt it"))?;
-                let value = cipher.open(token, &purpose::<M>(name));
+                let value = cipher.open(token, &purpose::<M>(name, Some(id)));
                 row.values[at] = Value::Text(value.ok_or_else(|| unfit::<M>(name, "does not decrypt"))?);
             }
             _ => return Err(unfit::<M>(name, "does not decrypt")),
@@ -265,9 +314,10 @@ fn open<M: Model>(on: &dyn Executor, row: &mut Row) -> Result<()> {
     Ok(())
 }
 
-// A token is good in the one column it was made for.
-fn purpose<M: Model>(column: &str) -> String {
-    format!("{}.{column}", M::TABLE)
+// A token is good in the one column of the one row it was made for.
+fn purpose<M: Model>(column: &str, id: Option<i64>) -> String {
+    let id = id.map_or_else(String::new, |id| id.to_string());
+    format!("{}.{column}:{id}", M::TABLE)
 }
 
 // Names the column and never the value.

@@ -5,7 +5,7 @@ use lynx_core::{BoxFuture, Error, Result};
 use sqlx::sqlite::{SqliteArguments, SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{AssertSqlSafe, Column as _, Row as _, TypeInfo as _, ValueRef as _};
 
-use crate::{Dialect, Driver, DriverTransaction, Executor, Row, Value};
+use crate::{Dialect, Driver, DriverTransaction, Executor, Row, Transaction, Value};
 
 pub(crate) struct Sqlite {
     pool: sqlx::SqlitePool,
@@ -151,6 +151,10 @@ impl Executor for SqliteTransaction {
                 .map_err(|e| failure(sql, bound, e))?;
             Ok(done.rows_affected())
         })
+    }
+
+    fn begin_own(&self) -> Option<BoxFuture<'_, Result<Transaction>>> {
+        None
     }
 }
 

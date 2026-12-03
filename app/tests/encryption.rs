@@ -66,10 +66,10 @@ async fn a_field_is_a_token_in_the_database_and_text_in_the_model() {
     assert!(token.starts_with("v1."));
     assert_eq!(stored.text("name").unwrap(), "Ada");
     assert_eq!(
-        encrypter.decrypt(&token, "customers.tax_number").as_deref(),
+        encrypter.decrypt(&token, "customers.tax_number:1").as_deref(),
         Some("GB123")
     );
-    assert_eq!(encrypter.decrypt(&token, "customers.note"), None);
+    assert_eq!(encrypter.decrypt(&token, "customers.note:1"), None);
 
     let mut found = find::<Customer>(&mut db, 1).await.unwrap().unwrap();
     assert_eq!((found.tax_number.as_str(), found.note.as_deref()), ("GB123", None));
@@ -174,7 +174,7 @@ async fn the_application_gives_its_connections_the_key() {
 
     let service = booted.services.get::<Encrypter>().unwrap();
     let token = row(&mut db).await.text("tax_number").unwrap().to_owned();
-    assert!(service.decrypt(&token, "customers.tax_number").is_some());
+    assert!(service.decrypt(&token, "customers.tax_number:1").is_some());
 }
 
 #[tokio::test]
@@ -196,4 +196,59 @@ async fn debug_output_shows_neither_the_model_nor_the_stored_row() {
         format!("{:?}", row(&mut db).await),
         r#"Row { columns: ["id", "name", "tax_number", "note"], .. }"#
     );
+}
+
+async fn refused(db: &mut Database, id: i64) -> bool {
+    let found = find::<Customer>(db, id).await;
+    found.is_err_and(|e| e.to_string().ends_with("does not decrypt"))
+}
+
+#[tokio::test]
+async fn a_token_opens_only_in_the_row_it_was_written_for() {
+    let mut db = database().await.with_cipher(encrypter(&generate_key().unwrap(), &[]));
+    store(&mut db, &mut ada()).await.unwrap();
+    store(&mut db, &mut ada()).await.unwrap();
+
+    let copy = "UPDATE customers SET tax_number = (SELECT tax_number FROM customers WHERE id = 1) WHERE id = 2";
+    db.execute(copy, Vec::new()).await.unwrap();
+    assert!(refused(&mut db, 2).await);
+    // Nor under another id.
+    let renumber = "UPDATE customers SET id = 7 WHERE id = 1";
+    db.execute(renumber, Vec::new()).await.unwrap();
+    assert!(refused(&mut db, 7).await);
+}
+
+#[tokio::test]
+async fn an_insert_that_cannot_be_finished_leaves_no_row() {
+    let mut db = database().await.with_cipher(encrypter(&generate_key().unwrap(), &[]));
+    let stop = "CREATE TRIGGER stop BEFORE UPDATE ON customers BEGIN SELECT RAISE(ABORT, 'stop'); END";
+    db.execute(stop, Vec::new()).await.unwrap();
+
+    let mut customer = ada();
+    assert!(store(&mut db, &mut customer).await.is_err());
+    assert!(customer.is_new() && customer.id.is_none());
+    assert_eq!(Query::table("customers").count(&mut db).await.unwrap(), 0);
+
+    // With an id of its own there is nothing to write twice.
+    customer.id = Some(40);
+    assert!(store(&mut db, &mut customer).await.unwrap());
+    let found = find::<Customer>(&mut db, 40).await.unwrap().unwrap();
+    assert_eq!(found.tax_number, "GB123");
+}
+
+#[tokio::test]
+async fn an_insert_inside_a_transaction_stays_part_of_it() {
+    let mut db = database().await.with_cipher(encrypter(&generate_key().unwrap(), &[]));
+
+    let mut transaction = db.begin().await.unwrap();
+    store(&mut transaction, &mut ada()).await.unwrap();
+    transaction.rollback().await.unwrap();
+    assert_eq!(Query::table("customers").count(&mut db).await.unwrap(), 0);
+
+    let mut transaction = db.begin().await.unwrap();
+    let mut customer = ada();
+    store(&mut transaction, &mut customer).await.unwrap();
+    transaction.commit().await.unwrap();
+    let found = find::<Customer>(&mut db, customer.id.unwrap()).await.unwrap().unwrap();
+    assert_eq!(found.tax_number, "GB123");
 }
