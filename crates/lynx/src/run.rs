@@ -334,19 +334,51 @@ async fn listen(app: Arc<HttpApp>, input: Input, config: Arc<Config>) -> Result<
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|e| Error::internal(format!("cannot listen on {address}: {e}")))?;
+    // Before saying so: a stop sent as soon as the line appears must be seen.
+    let stop = stop_requested();
     println!(
         "listening on http://{}",
         listener.local_addr().map_err(Error::internal)?
     );
-    let interrupted = async {
-        // If the signal cannot be installed, serve until killed.
-        if tokio::signal::ctrl_c().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    };
-    lynx_http::serve(app, listener, options, interrupted)
+    lynx_http::serve(app, listener, options, stop)
         .await
         .map_err(Error::internal)
+}
+
+// Resolves on SIGINT (Ctrl-C) or SIGTERM, which service managers and containers send.
+// The handlers are installed by the call, not by the first poll. A signal that cannot
+// be handled is left alone and kills.
+#[cfg(unix)]
+fn stop_requested() -> impl Future<Output = ()> + Send {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let wait = |kind: SignalKind| {
+        let installed = signal(kind);
+        async move {
+            match installed {
+                Ok(mut signals) => {
+                    signals.recv().await;
+                }
+                Err(_) => std::future::pending().await,
+            }
+        }
+    };
+    let interrupt = wait(SignalKind::interrupt());
+    let terminate = wait(SignalKind::terminate());
+    async move {
+        tokio::select! {
+            () = interrupt => {}
+            () = terminate => {}
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn stop_requested() {
+    // If Ctrl-C cannot be handled, serve until killed.
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 #[cfg(test)]
@@ -370,5 +402,22 @@ mod tests {
         assert!(!check(Some("production"), None));
         assert!(check(Some("development"), None));
         assert!(check(None, Some(generate_key().unwrap())));
+    }
+
+    // Signals the test process itself: without the handler it would die here.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_signal_ends_serving() {
+        for name in ["TERM", "INT"] {
+            let stop = stop_requested();
+            let sent = std::process::Command::new("kill")
+                .args(["-s", name, &std::process::id().to_string()])
+                .status()
+                .unwrap();
+            assert!(sent.success());
+            tokio::time::timeout(Duration::from_secs(10), stop)
+                .await
+                .unwrap_or_else(|_| panic!("SIG{name} was not seen"));
+        }
     }
 }

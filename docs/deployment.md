@@ -100,8 +100,6 @@ User=lynx
 WorkingDirectory=/opt/lynx
 EnvironmentFile=/etc/lynx/env
 ExecStart=/opt/lynx/app serve --address 127.0.0.1:8080
-# LYNX finishes open requests on SIGINT only. SIGTERM, the default, cuts them off.
-KillSignal=SIGINT
 Restart=on-failure
 
 NoNewPrivileges=true
@@ -119,6 +117,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now lynx
 curl http://127.0.0.1:8080/health
 ```
+
+On `systemctl stop` or `restart`, open requests get up to 10 seconds to finish.
 
 Logs go to the journal (`journalctl -u lynx`). LYNX writes no access log; keep that at the proxy.
 
