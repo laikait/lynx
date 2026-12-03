@@ -176,3 +176,24 @@ async fn the_application_gives_its_connections_the_key() {
     let token = row(&mut db).await.text("tax_number").unwrap().to_owned();
     assert!(service.decrypt(&token, "customers.tax_number").is_some());
 }
+
+#[tokio::test]
+async fn debug_output_shows_neither_the_model_nor_the_stored_row() {
+    let mut db = database().await.with_cipher(encrypter(&generate_key().unwrap(), &[]));
+    let mut customer = ada();
+    assert_eq!(
+        format!("{customer:?}"),
+        r#"Tracked { table: "customers", id: None, .. }"#
+    );
+    store(&mut db, &mut customer).await.unwrap();
+
+    let found = find::<Customer>(&mut db, 1).await.unwrap().unwrap();
+    assert_eq!(
+        format!("{found:?}"),
+        r#"Tracked { table: "customers", id: Some(1), .. }"#
+    );
+    assert_eq!(
+        format!("{:?}", row(&mut db).await),
+        r#"Row { columns: ["id", "name", "tax_number", "note"], .. }"#
+    );
+}

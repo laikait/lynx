@@ -1,5 +1,7 @@
 //! Reading the `Cookie` header and writing `Set-Cookie`.
 
+use std::fmt;
+
 use http::header::{COOKIE, HeaderMap};
 use lynx_core::{Error, Result};
 
@@ -34,7 +36,7 @@ pub enum SameSite {
 }
 
 /// A cookie to send. `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/` unless changed.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Cookie {
     pub name: String,
     pub value: String,
@@ -45,6 +47,21 @@ pub struct Cookie {
     pub secure: bool,
     pub http_only: bool,
     pub same_site: SameSite,
+}
+
+// Without the value, which for the session cookie is the way into the session.
+impl fmt::Debug for Cookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cookie")
+            .field("name", &self.name)
+            .field("path", &self.path)
+            .field("domain", &self.domain)
+            .field("max_age", &self.max_age)
+            .field("secure", &self.secure)
+            .field("http_only", &self.http_only)
+            .field("same_site", &self.same_site)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Cookie {
@@ -103,6 +120,12 @@ impl Cookie {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_leaves_the_value_out() {
+        let shown = format!("{:?}", Cookie::new("session", "hunter2"));
+        assert!(shown.contains("session") && !shown.contains("hunter2"), "{shown}");
+    }
 
     #[test]
     fn safe_by_default_and_closed_to_injection() {

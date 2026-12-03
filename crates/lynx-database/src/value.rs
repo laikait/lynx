@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::Arc;
 
 use lynx_core::{Error, Result};
@@ -30,10 +31,19 @@ impl<T: Into<Value>> From<Option<T>> for Value {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Row {
     pub(crate) columns: Arc<[String]>,
     pub(crate) values: Vec<Value>,
+}
+
+// The columns alone: a row may hold a password hash or a token.
+impl fmt::Debug for Row {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Row")
+            .field("columns", &self.columns)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Row {

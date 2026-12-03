@@ -10,6 +10,7 @@
 //! that: a [`Query`] reads and writes what is stored.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
 
@@ -41,7 +42,9 @@ pub trait Model: Serialize + DeserializeOwned + Send {
 ///
 /// There is one per load, not one per row: two copies of a row do not see each
 /// other's changes, and the last to write a column wins.
-#[derive(Debug)]
+///
+/// Its debug output is the table and id: the fields of a loaded model are
+/// decrypted. Format `&*model` to see them.
 pub struct Tracked<M> {
     model: M,
     // `None` for a model that has not been stored.
@@ -126,6 +129,15 @@ impl<M: Model> Tracked<M> {
             Value::Int(id) if c == ID => Some(*id),
             _ => None,
         })
+    }
+}
+
+impl<M: Model> fmt::Debug for Tracked<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tracked")
+            .field("table", &M::TABLE)
+            .field("id", &self.stored_id())
+            .finish_non_exhaustive()
     }
 }
 

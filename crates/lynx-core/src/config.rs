@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::Path;
 
 use serde_json::{Map, Value};
@@ -5,9 +6,27 @@ use serde_json::{Map, Value};
 use crate::{Error, Result};
 
 /// Settings as a tree, read with dotted keys. `config/<name>.toml` becomes `<name>.*`.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct Config {
     root: Map<String, Value>,
+}
+
+// The keys alone: any value may be a secret, and which is not knowable here.
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn keys(table: &Map<String, Value>, prefix: &str, found: &mut Vec<String>) {
+            for (name, value) in table {
+                let key = format!("{prefix}{name}");
+                match value {
+                    Value::Object(inner) => keys(inner, &format!("{key}."), found),
+                    _ => found.push(key),
+                }
+            }
+        }
+        let mut found = Vec::new();
+        keys(&self.root, "", &mut found);
+        f.debug_struct("Config").field("keys", &found).finish_non_exhaustive()
+    }
 }
 
 impl Config {
@@ -93,6 +112,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_names_the_keys_and_none_of_the_values() {
+        let mut config = Config::default();
+        config.set("security.key", "hunter2");
+        config.set("security.previous_keys", serde_json::json!(["hunter3"]));
+        let shown = format!("{config:?}");
+        assert!(
+            shown.contains("security.key") && shown.contains("security.previous_keys"),
+            "{shown}"
+        );
+        assert!(!shown.contains("hunter"), "{shown}");
+    }
 
     #[test]
     fn configured_values_win_over_module_defaults() {

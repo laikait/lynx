@@ -415,6 +415,10 @@ Differences from LPHP:
 - An unreadable `trusted_proxies` entry, or a /0 block, stops the boot. LPHP ignores it and reports it in `security:check`.
 - The limit is a method on the route, not route metadata.
 
+### Debug output
+
+What may hold a secret leaves its values out of `{:?}`: `Config` lists its keys, a `Row` its columns, a `Tracked` model its table and id, and a `Cookie` everything but its value. Formatting the model itself (`&*model`), a single `Value`, or a type of your own still prints what it holds.
+
 ### Security headers
 
 Every response, error documents included, gets LPHP's five: `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cross-Origin-Opener-Policy` and `Permissions-Policy`. HTML responses also get LPHP's default Content-Security-Policy. A header a response already has is kept. Settings are `security.headers.csp` (replaces the policy on every response; `""` sends none), `extra` (adds or replaces; an empty value removes), `hsts_days` and `hsts_subdomains`. HSTS is off by default and sent only when a trusted proxy says `X-Forwarded-Proto: https`.
