@@ -18,8 +18,12 @@ fn routes(m: &mut ModuleContext) {
             Ok(Response::html(csrf.token(&request.ctx)?.unwrap_or_default()))
         });
         r.get("/page", |_: Request| async { Ok(Response::html("nothing private")) });
+        r.get("/large", |_: Request| async { Ok(Response::text(vec![b'x'; LARGE])) });
     });
 }
+
+// More than the system buffers for one connection.
+const LARGE: usize = 64 * 1024 * 1024;
 
 fn engine(config: Config) -> Engine {
     Engine::new(config, "templates").module("Probe", routes)
@@ -113,6 +117,63 @@ async fn bodies_are_bounded_one_by_one_and_all_together() {
         slow.write_all(b"x").unwrap();
         assert_eq!(status(slow), "200");
         assert_eq!(status(post(address, 100, 100)), "200");
+    })
+    .await
+    .unwrap();
+}
+
+// A GET of `path` on a connection of its own, nothing read yet.
+fn get(address: SocketAddr, path: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1
+Host: x
+
+"
+    )
+    .unwrap();
+    stream
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_does_not_read_or_ask_gives_its_connection_back() {
+    let booted = engine(Config::default()).boot().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // One connection at a time, so the next waits until this one is given up.
+    let options = ServerOptions {
+        max_connections: 1,
+        header_timeout: Duration::from_secs(1),
+        write_timeout: Duration::from_secs(1),
+        min_write_rate: u64::MAX,
+        ..ServerOptions::default()
+    };
+    tokio::spawn(serve(booted.http.clone(), listener, options, std::future::pending()));
+
+    tokio::task::spawn_blocking(move || {
+        let mut unread = get(address, "/large");
+        // Answered only once the first connection has been closed.
+        let mut next = get(address, "/page");
+        let mut first = [0; 12];
+        next.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"HTTP/1.1 200");
+
+        let mut received = Vec::new();
+        let _ = unread.read_to_end(&mut received);
+        assert!(received.len() < LARGE, "{} bytes", received.len());
+
+        // `next` now asks for nothing more, and is closed in its turn.
+        let mut rest = Vec::new();
+        next.read_to_end(&mut rest).unwrap();
+        assert!(String::from_utf8_lossy(&rest).ends_with("nothing private"));
+
+        // One that reads gets all of it.
+        let mut read = get(address, "/large");
+        let mut received = Vec::new();
+        read.read_to_end(&mut received).unwrap();
+        assert!(received.len() > LARGE, "{} bytes", received.len());
     })
     .await
     .unwrap();

@@ -154,6 +154,8 @@ Every response gets LPHP's security headers, and HTML pages a Content-Security-P
 
 A request body may be 1 MiB, and all the bodies in progress 128 MiB together; past these the answer is a 413 or a 503. Change them with `max_body_bytes` and `max_buffered_bytes` in `config/http.toml`.
 
+A client slow to read a response is disconnected. It has `write_timeout` seconds (30) from when the server first has to wait, plus the time the response takes at `min_write_rate` bytes a second (8192).
+
 A module may declare a route another module has, to replace it, but not with fewer protections: dropping its login, capability, CSRF check or rate limit stops the boot.
 
 A migration is a file in `Database/Migrations/` named `YYYY_MM_DD_HHMMSS_what_it_does.rs` with a `migration()` function. A seeder in `Database/Seeders/` has a `pub async fn run(db: &mut Transaction) -> Result<()>`. Neither needs registering.

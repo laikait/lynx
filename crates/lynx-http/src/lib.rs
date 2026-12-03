@@ -6,6 +6,7 @@ mod message;
 mod pipeline;
 mod proxy;
 mod server;
+mod timed;
 
 pub use cookie::{Cookie, Cookies, SameSite};
 pub use headers::SecurityHeaders;

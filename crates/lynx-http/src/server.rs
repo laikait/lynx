@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::pipeline::document;
+use crate::timed::Timed;
 use crate::{HttpApp, Request, Response};
 use http::StatusCode;
 
@@ -30,6 +31,11 @@ pub struct ServerOptions {
     /// Covers reading the body and running the handler. A handler that exceeds
     /// it is dropped, which rolls back its open transaction.
     pub request_timeout: Duration,
+    /// For a response the client is slow to read: how long it has once the
+    /// server has had to wait for it, besides what `min_write_rate` gives.
+    pub write_timeout: Duration,
+    /// Bytes a second. A response is given the time its size takes at this rate.
+    pub min_write_rate: u64,
     pub shutdown_timeout: Duration,
 }
 
@@ -41,6 +47,8 @@ impl Default for ServerOptions {
             max_connections: 10_000,
             header_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(30),
+            min_write_rate: 8 * 1024,
             shutdown_timeout: Duration::from_secs(10),
         }
     }
@@ -83,6 +91,7 @@ pub async fn serve(
         let app = app.clone();
         let budget = budget.clone();
         let service = service_fn(move |request| respond(app.clone(), options, budget.clone(), peer.ip(), request));
+        let stream = Timed::new(stream, options.write_timeout, options.min_write_rate);
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(options.header_timeout)

@@ -429,6 +429,8 @@ Differences from LPHP:
 
 The server reads a request body before it routes the request, so bodies are bounded there: `http.max_body_bytes` (1 MiB) each, past it a 413, and `http.max_buffered_bytes` (128 MiB) for all requests in progress, past it a 503. Slow clients can use up the second for as long as `http.request_timeout` allows; it bounds memory, not who gets it.
 
+A client slow to read its response is given up on. Once a write has had to wait, what is being sent must be gone within `http.write_timeout` (30 s) plus its size at `http.min_write_rate` (8 KiB a second), so taking a few bytes now and then earns no time, and a large response to a slow but steady reader is not cut off. The size counts what the system has buffered but the client may not have read, which makes the bound loose where it buffers much: with 4 MiB buffered, a client reading nothing keeps its connection for about nine minutes. The server offers the system at most 64 KiB at a time, because Windows otherwise accepts a whole response of any size at once and there is never a wait. A response small enough to be buffered whole never waits, and the connection is closed by the header timeout (10 s) if no further request comes. The response stays in memory until then; nothing bounds the memory of all responses together.
+
 As in LPHP, the last declaration of a method and path wins. Unlike it, one that drops the login requirement, a capability, the CSRF check or the rate limit of the route it replaces stops the boot.
 
 ### Not built
