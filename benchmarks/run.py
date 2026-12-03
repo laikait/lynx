@@ -27,6 +27,7 @@ EXE = ".exe" if os.name == "nt" else ""
 SERVERS = ["hyper", "axum", "lynx"]
 PATHS = ["/plaintext", "/json", "/users/42"]
 CONNECTIONS = 64
+LIGHT = [1, 8]  # connections for the low-load latency table
 SECONDS = 10
 ROUNDS = 3
 FIXED_RATE = 5000
@@ -46,8 +47,8 @@ def free_port():
         return s.getsockname()[1]
 
 
-def load(url, seconds, rate=None):
-    command = [OHA, "--no-tui", "--output-format", "json", "-c", str(CONNECTIONS), "-z", f"{seconds}s"]
+def load(url, seconds, rate=None, connections=CONNECTIONS):
+    command = [OHA, "--no-tui", "--output-format", "json", "-c", str(connections), "-z", f"{seconds}s"]
     if rate:
         command += ["-q", str(rate), "--latency-correction"]
     result = json.loads(subprocess.run(command + [url], capture_output=True, check=True, text=True).stdout)
@@ -80,10 +81,11 @@ def measure(server, path):
         load(url, 3)  # warm up
         rounds = [load(url, SECONDS) for _ in range(ROUNDS)]
         fixed = load(url, SECONDS, FIXED_RATE)
+        light = {c: [load(url, SECONDS, connections=c) for _ in range(ROUNDS)] for c in LIGHT}
     finally:
         process.kill()
         process.wait()
-    return rounds, fixed
+    return rounds, fixed, light
 
 
 def machine():
@@ -124,6 +126,10 @@ def main():
         "",
         "## Maximum throughput",
         "",
+        f"Latency here is mostly waiting in line. With {CONNECTIONS} requests always in flight, each takes about "
+        f"{CONNECTIONS} divided by the requests completed a second, on average. For how quickly a server answers "
+        "when it is not saturated, see the low-load table.",
+        "",
         "Median of the rounds; the range is the lowest and highest round. Latency is in milliseconds, from the median round.",
         "",
         "| Endpoint | Server | req/s | range | of Hyper | p50 | p95 | p99 | max | errors |",
@@ -143,6 +149,9 @@ def main():
         "",
         f"## Latency at a fixed {FIXED_RATE:,} req/s",
         "",
+        f"Over {CONNECTIONS} connections. Latency is counted from when a request was due to be sent, "
+        "so it includes any lateness of the load generator.",
+        "",
         "| Endpoint | Server | achieved req/s | p50 | p95 | p99 | max | errors |",
         "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
@@ -153,6 +162,26 @@ def main():
                 f"| `{path}` | {server} | {r['rps']:,.0f} | {r['p50']:.2f} | {r['p95']:.2f} | {r['p99']:.2f} "
                 f"| {r['max']:.1f} | {r['errors']} |"
             )
+
+    lines += [
+        "",
+        "## Latency under low load",
+        "",
+        "Each connection sends its next request as soon as the last is answered. Medians of the rounds, "
+        "latency in milliseconds.",
+        "",
+        "| Endpoint | Connections | Server | req/s | p50 | p99 | errors |",
+        "|---|---:|---|---:|---:|---:|---:|",
+    ]
+    for path in PATHS:
+        for connections in LIGHT:
+            for server in SERVERS:
+                rounds = results[server, path][2][connections]
+                rps, p50, p99 = (statistics.median(r[key] for r in rounds) for key in ("rps", "p50", "p99"))
+                lines.append(
+                    f"| `{path}` | {connections} | {server} | {rps:,.0f} | {p50:.3f} | {p99:.3f} "
+                    f"| {sum(r['errors'] for r in rounds)} |"
+                )
 
     report = ROOT / "benchmarks" / "reports" / f"{datetime.date.today()}-raw-http.md"
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
