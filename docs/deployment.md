@@ -1,0 +1,195 @@
+# Deploying a LYNX application
+
+LYNX serves plain HTTP only. In production it listens on loopback, and a reverse proxy in front of it handles HTTPS.
+
+This guide assumes one Linux server with systemd. The configuration examples have not been run on a real server: treat them as a starting point.
+
+## 1. Build
+
+On a Linux machine with Rust and a C compiler (SQLite is built from source):
+
+```bash
+cargo build --release --locked -p app
+```
+
+## 2. Lay out the server
+
+```text
+/opt/lynx/
+  app          target/release/app
+  config/      your settings
+  templates/   the application's templates
+  system/      the database; the only folder the application writes to
+```
+
+Module templates and migrations are compiled into the binary. `config/` and `templates/` are read from disk.
+
+```bash
+sudo useradd --system --home /opt/lynx --shell /usr/sbin/nologin lynx
+sudo install -d /opt/lynx /etc/lynx
+sudo install -m 755 target/release/app /opt/lynx/app
+sudo cp -r config templates /opt/lynx/
+sudo install -d -o lynx -g lynx -m 700 /opt/lynx/system
+```
+
+The default database URL, `sqlite://system/app.db`, is relative to the **working directory**, so always run `app` from `/opt/lynx`.
+
+## 3. The application key
+
+The key signs CSRF tokens and encrypts values. `serve` refuses to start in production without it.
+
+```bash
+cd /opt/lynx
+sudo install -m 600 /dev/null /etc/lynx/env
+echo "APP_KEY=$(/opt/lynx/app security:key)" | sudo tee /etc/lynx/env > /dev/null
+```
+
+Do this once. Keep a copy of the key somewhere other than this server: without it, encrypted values cannot be read. To replace a key, put the old one in `APP_PREVIOUS_KEYS` (see the README).
+
+Do not set `APP_ENV=development` on a server.
+
+## 4. Settings
+
+Each file in `config/` fills the section of its name.
+
+`config/http.toml`:
+
+```toml
+# The proxy, as LYNX sees it. Without this every visitor appears to be the proxy,
+# so all of them share one login limit.
+trusted_proxies = ["127.0.0.1"]
+```
+
+List only your proxies. Anyone listed can claim to be any client address.
+
+`config/security.toml`, once HTTPS works:
+
+```toml
+[headers]
+# Tells browsers to use HTTPS only. They remember it, so start small.
+hsts_days = 1
+```
+
+`config/modules.toml`, to leave out the sample module:
+
+```toml
+disabled = ["Notes"]
+```
+
+Leave `session.cookie.secure` at its default. It requires HTTPS, which the proxy provides.
+
+## 5. The database and first account
+
+```bash
+cd /opt/lynx
+sudo -u lynx ./app migrate
+sudo -u lynx ./app accounts:create you@yourdomain.example
+```
+
+## 6. Run it
+
+`/etc/systemd/system/lynx.service`:
+
+```ini
+[Unit]
+Description=LYNX application
+After=network.target
+
+[Service]
+User=lynx
+WorkingDirectory=/opt/lynx
+EnvironmentFile=/etc/lynx/env
+ExecStart=/opt/lynx/app serve --address 127.0.0.1:8080
+# LYNX finishes open requests on SIGINT only. SIGTERM, the default, cuts them off.
+KillSignal=SIGINT
+Restart=on-failure
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/lynx/system
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now lynx
+curl http://127.0.0.1:8080/health
+```
+
+Logs go to the journal (`journalctl -u lynx`). LYNX writes no access log; keep that at the proxy.
+
+## 7. The proxy
+
+Whichever you use, it must:
+
+- **pass the original `Host`**, or every form submission is refused with a 403;
+- **add the client's address to `X-Forwarded-For`**, for the login and route limits;
+- **set `X-Forwarded-Proto`**, without which the HSTS header is not sent.
+
+Caddy does all three by default and obtains a certificate itself:
+
+```caddyfile
+yourdomain.example {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+nginx needs to be told:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name yourdomain.example;
+    ssl_certificate     /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+server {
+    listen 80;
+    server_name yourdomain.example;
+    return 301 https://$host$request_uri;
+}
+```
+
+Limit connections per client at the proxy: LYNX only limits their total. LYNX also serves no static files, so let the proxy serve any you have.
+
+Do not open port 8080 to the network.
+
+## 8. Upkeep
+
+**Expired sessions** are removed only on request. In `sudo crontab -u lynx -e`:
+
+```cron
+17 3 * * * cd /opt/lynx && ./app session:gc
+```
+
+**Backups.** Copy the database with SQLite's own backup, which is safe while the application runs, and store it elsewhere:
+
+```bash
+sudo -u lynx sqlite3 /opt/lynx/system/app.db ".backup /opt/lynx/system/backup.db"
+```
+
+**Upgrades:**
+
+```bash
+sudo systemctl stop lynx
+# back up the database, then replace app, templates/ and any changed settings
+cd /opt/lynx && sudo -u lynx ./app migrate
+sudo systemctl start lynx
+```
+
+## Limits to plan around
+
+- Run **one instance**. Login and route limits are counted in memory, so they are per process and reset on restart, and the database is a local SQLite file.
+- LYNX cannot send email, so there is no password reset by the user. Use `accounts:password`.

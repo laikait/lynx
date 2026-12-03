@@ -30,6 +30,8 @@ cargo run -p app                          # list every command
 
 `app.env` counts as production unless configured otherwise, or `APP_ENV` says so. In production, `db:seed` needs `--force`, and `serve` needs `APP_KEY`: set it to the output of `security:key` and keep it the same between restarts.
 
+To put an application on a server, see [docs/deployment.md](docs/deployment.md).
+
 ## Check it
 
 ```powershell
