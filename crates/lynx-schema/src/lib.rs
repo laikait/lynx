@@ -24,6 +24,7 @@ use std::sync::Arc;
 pub use lynx_core::Invalid;
 use lynx_core::{Error, Result};
 use regex::Regex;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Number, Value};
 
@@ -341,6 +342,11 @@ impl Schema {
     pub fn deserialize<T: DeserializeOwned>(&self, data: &Value) -> Result<T> {
         let shaped = self.validate(data).map_err(Error::Invalid)?;
         serde_json::from_value(shaped).map_err(Error::internal)
+    }
+
+    /// A value you already hold, checked and cleaned as data from outside is.
+    pub fn check<T: Serialize + DeserializeOwned>(&self, value: &T) -> Result<T> {
+        self.deserialize(&serde_json::to_value(value).map_err(Error::internal)?)
     }
 
     /// The fields of a submitted form as data for this schema. A list takes

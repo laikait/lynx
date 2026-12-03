@@ -1,5 +1,6 @@
 //! What an application and its modules depend on.
 
+mod make;
 mod run;
 
 pub use lynx_auth::{
@@ -20,6 +21,7 @@ pub use lynx_http::{
 };
 pub use lynx_migration::{Migration, Migrator, Seeder, seed};
 pub use lynx_module::{Booted, Embedded, Engine, ModuleContext};
+pub use lynx_routing::Urls;
 pub use lynx_schema::{Boolean, Field, Float, Integer, List, Object, Schema, Text};
 pub use lynx_security::{CSRF_FIELD, Csrf, CsrfExempt, Encrypter, Limit, RateLimiter, generate_key};
 pub use lynx_session::{Session, Sessions};

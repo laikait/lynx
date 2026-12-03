@@ -24,7 +24,14 @@ pub fn module() {
     let mut seeders = String::new();
     for (index, (name, path)) in files(&root.join("Database/Seeders"), "rs").iter().enumerate() {
         writeln!(modules, "#[path = {:?}]\nmod seeder_{index};", slashed(path)).unwrap();
-        writeln!(seeders, "        ({name:?}, seeder_{index}::run),").unwrap();
+        // A seeder is written as an `async fn`; this gives it the type of one.
+        writeln!(
+            modules,
+            "fn seed_{index}(db: &mut ::lynx::Transaction) -> ::lynx::BoxFuture<'_, ::lynx::Result<()>> {{\n    \
+             Box::pin(seeder_{index}::run(db))\n}}"
+        )
+        .unwrap();
+        writeln!(seeders, "        ({name:?}, seed_{index}),").unwrap();
     }
 
     let mut templates = String::new();

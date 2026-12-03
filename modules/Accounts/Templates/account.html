@@ -3,7 +3,7 @@
 {% block content %}
 <h1>Your account</h1>
 <p>Signed in as {{ name }}.</p>
-<form method="post" action="/logout">
+<form method="post" action="{{ url("logout") }}">
 {{ csrf_field() }}
 <button>Log out</button>
 </form>

@@ -446,6 +446,16 @@ As in LPHP, the last declaration of a method and path wins. Unlike it, one that 
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |
 
+### Links and duplicates
+
+As in LPHP, `url()` builds a path from a route name and sends what the path does not declare to the query string. The same builder is the `Urls` service. It refuses a value that the route's constraint would, so a template cannot print a link the router rejects; such a page fails to render.
+
+A unique or primary key violation is `Error::Duplicate`, which becomes a 409 with a fixed message and is logged. Relying on the constraint, rather than looking first, is what stays right when two requests arrive together.
+
+### Making a module
+
+`module:make <Name>` writes a crate with one named route and its template, and adds the dependency and the `.module(..)` line to `app`. It edits those two files as text: the dependency goes at the end of `[dependencies]`, the registration after the last line beginning `.module(`. If either place cannot be found, nothing is written. It refuses a name another module has, in any case of letters, and one whose path or route name is taken, since the later module's route would replace the earlier. It writes no model, migration or command.
+
 ### Benchmarks
 
 See `benchmarks/reports/`. On the development laptop LYNX ran at 90% to 110% of raw Hyper's throughput. Hyper's own rounds varied from 38,600 to 52,200 req/s on one endpoint, and the load generator shared the CPU, so this **does not settle the 85% gate** in section 6. It needs a Linux server and a separate load generator.

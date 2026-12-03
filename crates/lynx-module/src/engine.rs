@@ -8,7 +8,7 @@ use lynx_core::{Config, Error, Filters, Hooks, RequestContext, Result, ServiceBu
 use lynx_database::Connections;
 use lynx_http::{HttpApp, RESPONSE_INSTANCE, Response, SecurityHeaders, TrustedProxies};
 use lynx_migration::{Migration, Owned, Seeder};
-use lynx_routing::Router;
+use lynx_routing::{Router, Urls};
 use lynx_security::{Csrf, CsrfExempt, Encrypter, RateLimiter, client_key};
 use lynx_session::Sessions;
 use lynx_template::{Slots, Views};
@@ -197,6 +197,9 @@ impl Engine {
             embedded_templates,
             slots,
         )?;
+        let urls = Arc::new(Urls::new(&routes));
+        builder.shared(urls.clone());
+        views.link_with(Arc::new(move |name, values| urls.to(name, values)));
         let tokens = csrf.clone();
         views.provide("csrf_token", Box::new(move |ctx| tokens.token(ctx)));
         let views = Arc::new(views);

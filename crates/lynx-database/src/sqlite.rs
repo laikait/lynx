@@ -50,7 +50,12 @@ fn statement(sql: &str, bindings: Vec<Value>) -> Statement {
 
 // The database's message is kept; bound values are only counted.
 fn failure(sql: &str, bound: usize, error: sqlx::Error) -> Error {
-    Error::internal(format!("query failed: {error} [sql: {sql}] [bound values: {bound}]"))
+    let duplicate = error.as_database_error().is_some_and(|e| e.is_unique_violation());
+    let message = format!("query failed: {error} [sql: {sql}] [bound values: {bound}]");
+    match duplicate {
+        true => Error::Duplicate(message),
+        false => Error::internal(message),
+    }
 }
 
 fn decode(rows: Vec<SqliteRow>) -> Result<Vec<Row>> {

@@ -169,6 +169,96 @@ pub struct Router<H> {
     fixed: HashMap<&'static str, HashMap<String, usize>>,
     trees: HashMap<&'static str, Node>,
     named: HashMap<String, usize>,
+    urls: Urls,
+}
+
+/// The paths of the named routes, so that links are written by name and survive
+/// a path being changed.
+#[derive(Default)]
+pub struct Urls(HashMap<String, Vec<Part>>);
+
+enum Part {
+    Literal(String),
+    Parameter {
+        name: String,
+        optional: bool,
+        constraint: Option<Regex>,
+    },
+}
+
+impl Urls {
+    /// [`Router::compile`] is what refuses a duplicate name or a bad constraint.
+    pub fn new<H>(routes: &[Route<H>]) -> Self {
+        let part = |route: &Route<H>, segment: &str| {
+            let Some(inner) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+                return Part::Literal(segment.to_owned());
+            };
+            let (name, optional) = match inner.strip_suffix('?') {
+                Some(name) => (name, true),
+                None => (inner, false),
+            };
+            let constraint = route.constraints.get(name);
+            Part::Parameter {
+                name: name.to_owned(),
+                optional,
+                constraint: constraint.and_then(|p| Regex::new(&format!("^(?:{p})$")).ok()),
+            }
+        };
+        Self(
+            routes
+                .iter()
+                .filter_map(|route| {
+                    let path = normalize(&route.path);
+                    let parts = segments(&path).into_iter().map(|s| part(route, s)).collect();
+                    Some((route.name.clone()?, parts))
+                })
+                .collect(),
+        )
+    }
+
+    /// The path of the route called `name`. Values its path does not declare
+    /// become the query string.
+    pub fn to(&self, name: &str, values: &[(&str, &str)]) -> Result<String> {
+        let route = self
+            .0
+            .get(name)
+            .ok_or_else(|| Error::internal(format!("no route is named \"{name}\"")))?;
+        let encode = |text| utf8_percent_encode(text, SEGMENT).to_string();
+        let mut path = Vec::new();
+        let mut used = Vec::new();
+        for part in route {
+            match part {
+                Part::Literal(literal) => path.push(literal.clone()),
+                Part::Parameter {
+                    name: parameter,
+                    optional,
+                    constraint,
+                } => match values.iter().find(|(k, _)| k == parameter) {
+                    Some((_, value)) => {
+                        if constraint.as_ref().is_some_and(|regex| !regex.is_match(value)) {
+                            return Err(Error::internal(format!(
+                                "\"{parameter}\" is rejected by route \"{name}\""
+                            )));
+                        }
+                        used.push(parameter.as_str());
+                        path.push(encode(value));
+                    }
+                    None if *optional => {}
+                    None => return Err(Error::internal(format!("route \"{name}\" needs \"{parameter}\""))),
+                },
+            }
+        }
+        let query: Vec<String> = values
+            .iter()
+            .filter(|(k, _)| !used.contains(k))
+            .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+            .collect();
+        let path = format!("/{}", path.join("/"));
+        Ok(match query.is_empty() {
+            true => path,
+            false => format!("{path}?{}", query.join("&")),
+        })
+    }
 }
 
 impl<H> Router<H> {
@@ -179,6 +269,7 @@ impl<H> Router<H> {
             fixed: HashMap::new(),
             trees: HashMap::new(),
             named: HashMap::new(),
+            urls: Urls::new(&routes),
         };
         for (index, route) in routes.iter().enumerate() {
             if !METHODS.contains(&route.method) {
@@ -286,38 +377,7 @@ impl<H> Router<H> {
     }
 
     pub fn url(&self, name: &str, values: &[(&str, &str)]) -> Result<String> {
-        let index = self
-            .named
-            .get(name)
-            .ok_or_else(|| Error::internal(format!("no route is named \"{name}\"")))?;
-        let route = &self.routes[*index];
-        let mut parts = Vec::new();
-        for segment in segments(&normalize(&route.path)) {
-            let Some(inner) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-                parts.push(segment.to_owned());
-                continue;
-            };
-            let (parameter, optional) = match inner.strip_suffix('?') {
-                Some(p) => (p, true),
-                None => (inner, false),
-            };
-            match values.iter().find(|(k, _)| *k == parameter) {
-                Some((_, value)) => {
-                    if let Some(pattern) = route.constraints.get(parameter) {
-                        let regex = Regex::new(&format!("^(?:{pattern})$")).map_err(Error::internal)?;
-                        if !regex.is_match(value) {
-                            return Err(Error::internal(format!(
-                                "\"{parameter}\" is rejected by route \"{name}\""
-                            )));
-                        }
-                    }
-                    parts.push(utf8_percent_encode(value, SEGMENT).to_string());
-                }
-                None if optional => {}
-                None => return Err(Error::internal(format!("route \"{name}\" needs \"{parameter}\""))),
-            }
-        }
-        Ok(format!("/{}", parts.join("/")))
+        self.urls.to(name, values)
     }
 
     pub fn routes(&self) -> &[Route<H>] {
@@ -467,6 +527,13 @@ mod tests {
         assert_eq!(found(&router, "GET", "/n/abc"), None);
         assert_eq!(router.url("n.show", &[("id", "12")]).unwrap(), "/n/12");
         assert!(router.url("n.show", &[("id", "x")]).is_err());
+        assert!(router.url("n.show", &[]).is_err());
+        assert_eq!(
+            router
+                .url("n.show", &[("page", "2"), ("id", "12"), ("q", "a&b c")])
+                .unwrap(),
+            "/n/12?page=2&q=a%26b%20c"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The application entry point: built-in commands plus the modules' own.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +14,8 @@ use lynx_migration::{Migrator, seed};
 use lynx_module::{Booted, Engine};
 use lynx_security::{Csrf, generate_key};
 use lynx_session::Sessions;
+
+use crate::make;
 
 const ENGINE: &str = "Engine";
 
@@ -63,7 +65,7 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Command
     }
     let booted = install(Engine::new(config, base.join("templates"))).boot()?;
     let services = booted.services.clone();
-    let commands = with_builtins(booted)?;
+    let commands = with_builtins(booted, base)?;
     commands.check(&services)?;
     Ok((commands, services))
 }
@@ -99,7 +101,7 @@ fn require_signing(config: &Config, csrf: &Csrf) -> Result<()> {
     Ok(())
 }
 
-fn with_builtins(booted: Booted) -> Result<Commands> {
+fn with_builtins(booted: Booted, base: &Path) -> Result<Commands> {
     let Booted {
         http,
         mut commands,
@@ -223,9 +225,10 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
         })?
         .describe("Print a new application key.");
 
+    let listed = http.clone();
     commands
         .add("route:list", ENGINE, move |_: Input| {
-            let http = http.clone();
+            let http = listed.clone();
             async move {
                 for route in http.router().routes() {
                     let name = route.name.as_deref().unwrap_or("-");
@@ -270,6 +273,29 @@ fn with_builtins(booted: Booted) -> Result<Commands> {
             }
         })?
         .describe("List capabilities and roles.");
+
+    let taken = Arc::new(make::Taken {
+        modules: modules.iter().map(|m| m.id.to_string()).collect(),
+        routes: http
+            .router()
+            .routes()
+            .iter()
+            .map(|r| (r.path.clone(), r.name.clone()))
+            .collect(),
+    });
+    let base: PathBuf = base.to_owned();
+    commands
+        .add("module:make", ENGINE, move |input: Input| {
+            let (base, taken) = (base.clone(), taken.clone());
+            async move {
+                for line in make::module(&base, input.required("name")?, &taken)? {
+                    println!("{line}");
+                }
+                Ok(())
+            }
+        })?
+        .describe("Create a module and add it to the app.")
+        .argument("name", true);
 
     commands
         .add("module:list", ENGINE, move |_: Input| {

@@ -68,6 +68,13 @@ impl Request {
             .map(|(_, value)| value.into_owned())
     }
 
+    /// The page asked for with `?page=`. Anything that is not a page number is
+    /// the first page.
+    pub fn page_number(&self) -> u64 {
+        let asked = self.query_value("page").and_then(|p| p.parse().ok());
+        asked.filter(|page| *page > 0).unwrap_or(1)
+    }
+
     // The media type of the body, without parameters, in lower case.
     fn media_type(&self) -> Option<String> {
         let kind = self.headers.get(CONTENT_TYPE)?.to_str().ok()?;

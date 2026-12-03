@@ -1,11 +1,11 @@
-//! The first end-to-end slice: migration, seeder, repository, routes, command,
-//! templates, a layout slot and a typed hook.
+//! The first end-to-end slice: migration, seeder, model, repository, routes,
+//! command, templates, a layout slot and a typed hook.
 
 use std::sync::{Arc, LazyLock};
 
 use lynx::{
-    Config, Connections, Error, Field, HookKey, Hooks, Input, ModuleContext, Page, Query, Request, RequestContext,
-    Response, Result, Schema, Sessions, Views,
+    Config, Connections, Database, Error, Field, HookKey, Hooks, Input, Model, ModuleContext, Page, Query, Request,
+    RequestContext, Response, Result, Schema, Sessions, Tracked, Urls, Views,
 };
 use serde::{Deserialize, Serialize};
 
@@ -16,13 +16,21 @@ pub const NOTE_ADDED: HookKey<String> = HookKey::new("note.added");
 
 #[derive(Serialize, Deserialize)]
 pub struct Note {
-    id: i64,
+    id: Option<i64>,
     title: String,
+}
+
+impl Model for Note {
+    const TABLE: &'static str = "notes";
+
+    fn id_mut(&mut self) -> &mut Option<i64> {
+        &mut self.id
+    }
 }
 
 /// What a note is made from, whether it comes from a form, JSON or the
 /// command line.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct NewNote {
     title: String,
 }
@@ -37,38 +45,41 @@ pub struct Notes {
 }
 
 fn newest_first() -> Query {
-    Query::table("notes").select(&["id", "title"]).order_by_desc("id")
+    Query::table(Note::TABLE).select(&["id", "title"]).order_by_desc("id")
 }
 
 // A repository: a service whose methods are named after what the module does.
 impl Notes {
+    fn db(&self) -> Result<Database> {
+        self.connections.get(None)
+    }
+
     pub async fn latest(&self) -> Result<Vec<Note>> {
-        let mut db = self.connections.get(None)?;
-        newest_first().limit(self.page_size).get_as(&mut db).await
+        newest_first().limit(self.page_size).get_as(&mut self.db()?).await
     }
 
     pub async fn page(&self, page: u64) -> Result<Page<Note>> {
-        let mut db = self.connections.get(None)?;
-        newest_first().page(&mut db, page, self.page_size).await?.read()
+        let rows = newest_first().page(&mut self.db()?, page, self.page_size).await?;
+        rows.read()
     }
 
     pub async fn find(&self, id: i64) -> Result<Option<Note>> {
-        let mut db = self.connections.get(None)?;
-        Query::table("notes").filter("id", "=", id).first_as(&mut db).await
+        let note = lynx::find::<Note>(&mut self.db()?, id).await?;
+        Ok(note.map(Tracked::into_inner))
     }
 
-    pub async fn titled(&self, title: &str) -> Result<bool> {
-        let mut db = self.connections.get(None)?;
-        Query::table("notes").filter("title", "=", title).exists(&mut db).await
-    }
-
+    /// `Error::Duplicate` if there is already a note with that title: the
+    /// database decides, so two requests at once cannot both pass.
     pub async fn add(&self, ctx: &RequestContext, title: &str) -> Result<()> {
-        let NewNote { title } = NEW_NOTE.deserialize(&serde_json::json!({ "title": title }))?;
-        let mut db = self.connections.get(None)?;
-        Query::table("notes")
-            .insert(&mut db, vec![("title", title.as_str().into())])
-            .await?;
-        self.hooks.fire(NOTE_ADDED, ctx, &title).await
+        let new = NEW_NOTE.check(&NewNote {
+            title: title.to_owned(),
+        })?;
+        let mut note = Tracked::new(Note {
+            id: None,
+            title: new.title,
+        });
+        lynx::store(&mut self.db()?, &mut note).await?;
+        self.hooks.fire(NOTE_ADDED, ctx, &note.title).await
     }
 }
 
@@ -106,27 +117,26 @@ pub fn module(m: &mut ModuleContext) {
 
 async fn index(request: Request, notes: Arc<Notes>, views: Arc<Views>, sessions: Arc<Sessions>) -> Result<Response> {
     let status = sessions.open(&request.ctx).await?.get::<String>("status");
-    // Anything that is not a page number is the first page.
-    let page = request.query_value("page").and_then(|p| p.parse().ok()).unwrap_or(1);
-    let data = serde_json::json!({ "notes": notes.page(page).await?, "status": status });
+    let data = serde_json::json!({ "notes": notes.page(request.page_number()).await?, "status": status });
     let page = views.render(&request.ctx, "@Notes/index", data).await?;
     Ok(Response::html(page))
 }
 
 // The CSRF token was checked before this runs.
-async fn store(request: Request, notes: Arc<Notes>, sessions: Arc<Sessions>) -> Result<Response> {
-    let status = match request.read::<NewNote>(&NEW_NOTE) {
-        Ok(NewNote { title }) if notes.titled(&title).await? => "There is already a note with that title.".to_owned(),
-        Ok(NewNote { title }) => {
-            notes.add(&request.ctx, &title).await?;
-            "Note added.".to_owned()
-        }
-        // The page says what was wrong.
+async fn store(request: Request, notes: Arc<Notes>, sessions: Arc<Sessions>, urls: Arc<Urls>) -> Result<Response> {
+    let added = match request.read::<NewNote>(&NEW_NOTE) {
+        Ok(NewNote { title }) => notes.add(&request.ctx, &title).await,
+        Err(error) => Err(error),
+    };
+    // The page says what was wrong.
+    let status = match added {
+        Ok(()) => "Note added.".to_owned(),
+        Err(Error::Duplicate(_)) => "There is already a note with that title.".to_owned(),
         Err(Error::Invalid(problems)) => problems.to_string(),
         Err(error) => return Err(error),
     };
     sessions.open(&request.ctx).await?.flash("status", status)?;
-    Response::redirect("/notes")
+    Response::redirect(&urls.to("notes.index", &[])?)
 }
 
 async fn show(request: Request, notes: Arc<Notes>) -> Result<Response> {

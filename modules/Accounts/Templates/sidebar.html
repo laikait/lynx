@@ -1,1 +1,1 @@
-{% if signed_in %}<p><a href="/account">Your account</a></p>{% else %}<p><a href="/login">Log in</a></p>{% endif %}
+{% if signed_in %}<p><a href="{{ url("account") }}">Your account</a></p>{% else %}<p><a href="{{ url("login") }}">Log in</a></p>{% endif %}

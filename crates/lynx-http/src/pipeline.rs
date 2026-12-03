@@ -170,6 +170,10 @@ impl HttpApp {
             Error::Http { status, message } => (*status, message.clone()),
             Error::Throttled { .. } => (429, "Too many requests. Try again later.".to_owned()),
             Error::Invalid(_) => (400, "The request could not be processed.".to_owned()),
+            Error::Duplicate(_) => {
+                tracing::warn!(request = ctx.id(), %error, "request refused");
+                (409, "That already exists.".to_owned())
+            }
             _ => {
                 tracing::error!(request = ctx.id(), %error, "request failed");
                 (500, "Internal Server Error".to_owned())

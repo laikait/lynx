@@ -51,9 +51,13 @@ cargo fmt --all --check
 
 ## Add a module
 
-1. Copy the shape of `modules/Notes`: `Cargo.toml`, `build.rs`, `src/lib.rs` with a `module` function.
-2. Add it as a dependency in `app/Cargo.toml`.
-3. Add one `.module("Name", module_name::module)` line in `app/src/lib.rs`.
+```powershell
+cargo run -p app -- module:make BlogPosts
+```
+
+That writes `modules/BlogPosts` (`Cargo.toml`, `build.rs`, `src/lib.rs`, `Templates/index.html`) with a page at `/blog-posts`, adds the dependency to `app/Cargo.toml` and the `.module(..)` line to `app/src/lib.rs`. Run `cargo fmt` (a long name needs re-wrapping), build again and restart to see it. It refuses a name whose page or route name another module already has. `modules/Notes` shows what to add next: a model, a repository, migrations and a command.
+
+To remove a module, delete its folder and those two lines.
 
 A route handler, command or slot data function names the services it needs as parameters, after the request, input or request context:
 
@@ -61,7 +65,13 @@ A route handler, command or slot data function names the services it needs as pa
 async fn show(request: Request, notes: Arc<Notes>) -> Result<Response>
 ```
 
-The application refuses to start if one is not registered. To put a block on every page that uses the layout, use `m.slot_with("layout.sidebar", "@Notes/sidebar", 20, sidebar)`, where `sidebar` returns the partial's data. Templates print a slot with `{{ slot("layout.sidebar") }}`; they cannot filter or test what it returns.
+The application refuses to start if one is not registered.
+
+Link to a page by its route's name, so that changing a path breaks nothing. Templates write `{{ url("notes.show", id=note.id) }}`; a handler takes `urls: Arc<Urls>` and calls `urls.to("notes.index", &[])?`. Values the path does not declare become the query string, and `request.page_number()` reads `?page=`.
+
+A row that breaks a unique column is `Error::Duplicate`: match it to say so in your own words, or leave it to be a 409. To check a value you already hold against a schema, call `SCHEMA.check(&value)?`.
+
+To put a block on every page that uses the layout, use `m.slot_with("layout.sidebar", "@Notes/sidebar", 20, sidebar)`, where `sidebar` returns the partial's data. Templates print a slot with `{{ slot("layout.sidebar") }}`; they cannot filter or test what it returns.
 
 For sessions, take `sessions: Arc<Sessions>` and call `let session = sessions.open(&request.ctx).await?`, then `get`, `set`, `flash` or `invalidate`. Run `migrate` first. Run `session:gc` periodically to delete expired sessions. A session ends after two hours without a request, and seven days after it began or was last logged in to; change these with `idle` and `absolute` (in seconds, 0 for no maximum age) in `config/session.toml`.
 
@@ -146,4 +156,4 @@ A request body may be 1 MiB, and all the bodies in progress 128 MiB together; pa
 
 A module may declare a route another module has, to replace it, but not with fewer protections: dropping its login, capability, CSRF check or rate limit stops the boot.
 
-A migration is a file in `Database/Migrations/` named `YYYY_MM_DD_HHMMSS_what_it_does.rs` with a `migration()` function. A seeder in `Database/Seeders/` has a `run` function. Neither needs registering.
+A migration is a file in `Database/Migrations/` named `YYYY_MM_DD_HHMMSS_what_it_does.rs` with a `migration()` function. A seeder in `Database/Seeders/` has a `pub async fn run(db: &mut Transaction) -> Result<()>`. Neither needs registering.

@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use lynx_core::{Binder, Bound, Error, RequestContext, Result, Services};
+use minijinja::value::Kwargs;
 use minijinja::{AutoEscape, Environment, ErrorKind, Value, context};
 use serde::Serialize;
 
@@ -68,6 +69,9 @@ pub type Provided = Box<dyn Fn(&RequestContext) -> Result<Option<String>> + Send
 // The provided value that `csrf_field()` reads.
 const CSRF_TOKEN: &str = "csrf_token";
 
+/// Builds the path of a named route from `(parameter, value)` pairs.
+pub type Linker = dyn Fn(&str, &[(&str, &str)]) -> Result<String> + Send + Sync;
+
 /// One compiled environment per theme, so a theme's layout is never cached for another.
 pub struct Views {
     default: Environment<'static>,
@@ -97,6 +101,13 @@ impl Views {
             slots,
             provided: Vec::new(),
         })
+    }
+
+    /// Gives templates `url("notes.show", id=7)`.
+    pub fn link_with(&mut self, linker: Arc<Linker>) {
+        for environment in std::iter::once(&mut self.default).chain(self.themes.values_mut()) {
+            add_url(environment, linker.clone());
+        }
     }
 
     /// Makes `name` a variable in every template, over anything else of that name.
@@ -296,6 +307,28 @@ fn environment(
         })
     });
     environment
+}
+
+fn add_url(environment: &mut Environment<'static>, linker: Arc<Linker>) {
+    environment.add_function(
+        "url",
+        move |name: String, passed: Kwargs| -> std::result::Result<Value, minijinja::Error> {
+            let mut values = Vec::new();
+            for key in passed.args() {
+                let value: Value = passed.get(key)?;
+                // Nothing to say: a missing parameter is then reported as one.
+                if !value.is_undefined() && !value.is_none() {
+                    values.push((key, value.to_string()));
+                }
+            }
+            let values: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let url = linker(&name, &values)
+                .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
+            // Escaped here, so that the slashes stay readable.
+            let url = url.replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#x27;");
+            Ok(Value::from_safe_string(url.replace('<', "&lt;").replace('>', "&gt;")))
+        },
+    );
 }
 
 fn is_plain(name: &str) -> bool {

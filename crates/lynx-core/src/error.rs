@@ -14,6 +14,9 @@ pub enum Error {
     /// Data from outside that does not have the shape asked for. A 400, and the
     /// client is told what is wrong with it.
     Invalid(Invalid),
+    /// A row that had to be unique was there already. A 409; the message is
+    /// logged, never sent to a client.
+    Duplicate(String),
     /// Anything else. The message is logged, never sent to a client.
     Internal(String),
 }
@@ -48,7 +51,7 @@ impl fmt::Display for Error {
             Self::Http { status, message } => write!(f, "{status} {message}"),
             Self::Throttled { retry_after, .. } => write!(f, "429 retry after {retry_after}s"),
             Self::Invalid(problems) => problems.fmt(f),
-            Self::Internal(message) => f.write_str(message),
+            Self::Duplicate(message) | Self::Internal(message) => f.write_str(message),
         }
     }
 }

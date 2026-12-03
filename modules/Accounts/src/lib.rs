@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lynx::{
     Account, Auth, Authorizer, BoxFuture, Connections, Error, Identity, Input, ModuleContext, Passwords, Query,
-    Request, RequestContext, Response, Result, Row, Sessions, UserProvider, Value, Views,
+    Request, RequestContext, Response, Result, Row, Sessions, Urls, UserProvider, Value, Views,
 };
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
@@ -251,21 +251,21 @@ async fn form(request: Request, views: Arc<Views>, sessions: Arc<Sessions>) -> R
     Ok(Response::html(page))
 }
 
-async fn log_in(request: Request, auth: Arc<Auth>, sessions: Arc<Sessions>) -> Result<Response> {
+async fn log_in(request: Request, auth: Arc<Auth>, sessions: Arc<Sessions>, urls: Arc<Urls>) -> Result<Response> {
     let login = request.input("login").unwrap_or_default();
     let password = request.input("password").unwrap_or_default();
     if auth.attempt(&request.ctx, &login, &password).await?.is_some() {
-        return Response::redirect("/account");
+        return Response::redirect(&urls.to("account", &[])?);
     }
     // One answer for every kind of failure.
     let session = sessions.open(&request.ctx).await?;
     session.flash("status", "Those details are not right.")?;
-    Response::redirect("/login")
+    Response::redirect(&urls.to("login", &[])?)
 }
 
-async fn log_out(request: Request, auth: Arc<Auth>) -> Result<Response> {
+async fn log_out(request: Request, auth: Arc<Auth>, urls: Arc<Urls>) -> Result<Response> {
     auth.logout(&request.ctx).await?;
-    Response::redirect("/login")
+    Response::redirect(&urls.to("login", &[])?)
 }
 
 async fn home(request: Request, auth: Arc<Auth>, views: Arc<Views>) -> Result<Response> {
