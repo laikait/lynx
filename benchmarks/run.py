@@ -65,27 +65,49 @@ def load(url, seconds, rate=None, connections=CONNECTIONS):
     }
 
 
-def measure(server, path):
+def start(server, path):
     port = free_port()
     process = subprocess.Popen([str(binary(server)), f"127.0.0.1:{port}"])
     url = f"http://127.0.0.1:{port}{path}"
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(url, timeout=1).read()
+            return process, url
+        except OSError:
+            time.sleep(0.1)
+    process.kill()
+    raise SystemExit(f"{server} did not start")
+
+
+def measure(path):
+    """The servers take turns, one run each, and the order moves on every round,
+    so that a slow spell on the machine falls on all of them alike."""
+    running = {}
+
+    def turns(**options):
+        runs = {server: [] for server in SERVERS}
+        for n in range(ROUNDS):
+            for i in range(len(SERVERS)):
+                server = SERVERS[(n + i) % len(SERVERS)]
+                runs[server].append(load(running[server][1], SECONDS, **options))
+        return runs
+
     try:
-        for _ in range(100):
-            try:
-                urllib.request.urlopen(url, timeout=1).read()
-                break
-            except OSError:
-                time.sleep(0.1)
-        else:
-            raise SystemExit(f"{server} did not start")
-        load(url, 3)  # warm up
-        rounds = [load(url, SECONDS) for _ in range(ROUNDS)]
-        fixed = load(url, SECONDS, FIXED_RATE)
-        light = {c: [load(url, SECONDS, connections=c) for _ in range(ROUNDS)] for c in LIGHT}
+        for server in SERVERS:
+            running[server] = start(server, path)
+            load(running[server][1], 3)  # warm up
+        rounds = turns()
+        fixed = turns(rate=FIXED_RATE)
+        light = {c: turns(connections=c) for c in LIGHT}
     finally:
-        process.kill()
-        process.wait()
-    return rounds, fixed, light
+        for process, _ in running.values():
+            process.kill()
+            process.wait()
+    return {s: (rounds[s], fixed[s], {c: light[c][s] for c in LIGHT}) for s in SERVERS}
+
+
+def median(runs, *keys):
+    return [statistics.median(r[key] for r in runs) for key in keys]
 
 
 def machine():
@@ -111,9 +133,9 @@ def machine():
 def main():
     results = {}
     for path in PATHS:
-        for server in SERVERS:
-            print(f"{server} {path}", flush=True)
-            results[server, path] = measure(server, path)
+        print(path, flush=True)
+        for server, result in measure(path).items():
+            results[server, path] = result
 
     lines = [
         f"# Raw HTTP baseline, {datetime.date.today()}",
@@ -121,7 +143,8 @@ def main():
         "**Indicative only.** The load generator ran on the same machine as the server, over loopback.",
         "",
         *machine(),
-        f"- Load: oha, {CONNECTIONS} connections, keep-alive, {ROUNDS} rounds of {SECONDS}s after 3s warm-up",
+        f"- Load: oha, keep-alive, {ROUNDS} rounds of {SECONDS}s after 3s warm-up; "
+        "the servers take turns within each round",
         "- CPU and memory use were not recorded",
         "",
         "## Maximum throughput",
@@ -150,17 +173,18 @@ def main():
         f"## Latency at a fixed {FIXED_RATE:,} req/s",
         "",
         f"Over {CONNECTIONS} connections. Latency is counted from when a request was due to be sent, "
-        "so it includes any lateness of the load generator.",
+        "so it includes any lateness of the load generator. Medians of the rounds.",
         "",
         "| Endpoint | Server | achieved req/s | p50 | p95 | p99 | max | errors |",
         "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for path in PATHS:
         for server in SERVERS:
-            r = results[server, path][1]
+            runs = results[server, path][1]
+            rps, p50, p95, p99, slowest = median(runs, "rps", "p50", "p95", "p99", "max")
             lines.append(
-                f"| `{path}` | {server} | {r['rps']:,.0f} | {r['p50']:.2f} | {r['p95']:.2f} | {r['p99']:.2f} "
-                f"| {r['max']:.1f} | {r['errors']} |"
+                f"| `{path}` | {server} | {rps:,.0f} | {p50:.2f} | {p95:.2f} | {p99:.2f} "
+                f"| {slowest:.1f} | {sum(r['errors'] for r in runs)} |"
             )
 
     lines += [
@@ -177,7 +201,7 @@ def main():
         for connections in LIGHT:
             for server in SERVERS:
                 rounds = results[server, path][2][connections]
-                rps, p50, p99 = (statistics.median(r[key] for r in rounds) for key in ("rps", "p50", "p99"))
+                rps, p50, p99 = median(rounds, "rps", "p50", "p99")
                 lines.append(
                     f"| `{path}` | {connections} | {server} | {rps:,.0f} | {p50:.3f} | {p99:.3f} "
                     f"| {sum(r['errors'] for r in rounds)} |"
