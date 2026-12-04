@@ -1,6 +1,7 @@
 //! SQL access: named connections, raw SQL, a query builder, transactions and schema.
 //! Knows nothing about modules or migrations. Only `grammar` and `schema` write SQL.
 
+mod conditions;
 mod grammar;
 mod join;
 mod model;
@@ -19,6 +20,7 @@ use std::sync::{Arc, OnceLock};
 
 use lynx_core::{BoxFuture, Cipher, Config, Error, Result};
 
+pub use conditions::Conditions;
 pub use grammar::Dialect;
 pub use join::{Aggregate, JoinClause};
 pub use model::{Model, Tracked, delete, find, group_by, index_by, load, reseal, store};

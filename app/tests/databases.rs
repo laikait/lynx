@@ -650,6 +650,64 @@ async fn queries_go_on_after_another_connection_changes_the_table() {
     let _ = std::fs::remove_file(&file);
 }
 
+#[tokio::test]
+async fn ranges_and_either_or_stay_inside_their_brackets() {
+    for url in databases("either").await {
+        let mut db = with_items(&url).await;
+        let items = || Query::table("items");
+        for (name, score, active) in [
+            ("a", Some(1), true),
+            ("b", Some(5), true),
+            ("c", Some(9), false),
+            ("d", None, true),
+        ] {
+            let row = vec![
+                ("name", name.into()),
+                ("score", score.into()),
+                ("active", active.into()),
+            ];
+            items().insert(&mut db, row).await.unwrap();
+        }
+        let names = async |query: Query, db: &mut Database| -> Vec<Value> {
+            query.order_by("name").column(db, "name").await.unwrap()
+        };
+        let are = |names: &[&str]| names.iter().map(|n| Value::from(*n)).collect::<Vec<_>>();
+
+        // Both ends are included, and a NULL is neither in nor out.
+        let within = items().filter_between("score", 1, 5);
+        assert_eq!(names(within, &mut db).await, are(&["a", "b"]), "{url}");
+        let without = items().filter_not_between("score", 1, 5);
+        assert_eq!(names(without, &mut db).await, are(&["c"]), "{url}");
+        let by_name = items().filter_between("name", "b", "c");
+        assert_eq!(names(by_name, &mut db).await, are(&["b", "c"]), "{url}");
+
+        // The OR cannot reach past the filter beside it: c is not active.
+        let either = || {
+            items().filter("active", "=", true).filter_any(|any| {
+                any.filter("score", ">", 3)
+                    .filter_all(|all| all.filter_null("score").filter("name", "like", "d%"))
+            })
+        };
+        assert_eq!(names(either(), &mut db).await, are(&["b", "d"]), "{url}");
+        assert_eq!(either().count(&mut db).await.unwrap(), 2);
+        assert_eq!(names(items().filter_any(|any| any), &mut db).await, are(&[]));
+
+        // Nor past where a cursor is.
+        let walk = either().order_by("name");
+        let first = walk.cursor(&mut db, 1, None).await.unwrap();
+        let second = walk.cursor(&mut db, 1, first.next.as_deref()).await.unwrap();
+        assert_eq!(second.items[0].text("name").unwrap(), "d", "{url}");
+        assert!(second.next.is_none());
+
+        let ends = || items().filter_any(|any| any.filter("name", "=", "a").filter("name", "=", "d"));
+        let noted = ends().filter("active", "=", true);
+        assert_eq!(noted.update(&mut db, vec![("note", "end".into())]).await.unwrap(), 2);
+        assert_eq!(items().filter_not_null("note").count(&mut db).await.unwrap(), 2);
+        assert_eq!(ends().delete(&mut db).await.unwrap(), 2);
+        assert_eq!(names(items(), &mut db).await, are(&["b", "c"]), "{url}");
+    }
+}
+
 #[derive(Debug, PartialEq, serde::Deserialize)]
 struct Region {
     region: String,

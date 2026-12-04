@@ -116,7 +116,7 @@ Query::table("notes").order_by_desc("id").page(&mut db, page, 25).await?.read::<
 Query::table("notes").order_by_desc("id").cursor(&mut db, 25, cursor).await?.read::<Note>()
 ```
 
-`request.query_value("page")` reads the query string. There are also `count`, `exists`, `column`, `value`, `filter_in`, `filter_null`, `insert_id` and `insert_many`.
+`request.query_value("page")` reads the query string. There are also `count`, `exists`, `column`, `value`, `filter_in`, `filter_null`, `filter_between`, `insert_id` and `insert_many`. `OR` is a bracketed group, `filter_any`; see [Ranges and `OR`](docs/architecture.md#ranges-and-or).
 
 Reads can join and add up, with `join`, `left_join`, `group_by`, `having` and `Aggregate`; see [Joins, grouping and aggregates](docs/architecture.md#joins-grouping-and-aggregates).
 

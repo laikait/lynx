@@ -13,9 +13,9 @@ pub use lynx_core::{
     BoxFuture, Cipher, Config, Error, HookKey, Hooks, Inject, Invalid, RequestContext, Result, ServiceBuilder, Services,
 };
 pub use lynx_database::{
-    Aggregate, Connections, CursorPage, Database, Dialect, Executor, ForeignAction, ForeignKey, JoinClause, Model,
-    Page, Query, Row, Table, Tables, Tracked, Transaction, Value, delete, find, group_by, index_by, load, reseal,
-    store,
+    Aggregate, Conditions, Connections, CursorPage, Database, Dialect, Executor, ForeignAction, ForeignKey, JoinClause,
+    Model, Page, Query, Row, Table, Tables, Tracked, Transaction, Value, delete, find, group_by, index_by, load,
+    reseal, store,
 };
 pub use lynx_http::{
     Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp, PageRequest, REQUEST_FAILED,

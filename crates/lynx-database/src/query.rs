@@ -1,24 +1,14 @@
 use lynx_core::{Error, Result};
 use serde::de::DeserializeOwned;
 
+use crate::conditions::Condition;
 use crate::grammar::operator;
 use crate::join::Join;
 use crate::page::{self, CursorPage, Page};
-use crate::{Aggregate, Dialect, Executor, JoinClause, Row, Value};
+use crate::{Aggregate, Conditions, Dialect, Executor, JoinClause, Row, Value};
 
 // The most values one statement of a bulk insert binds.
 const PLACEHOLDERS: usize = 999;
-
-#[derive(Clone)]
-enum Condition {
-    Compare(String, &'static str, Value),
-    In(String, bool, Vec<Value>),
-    Null(String, bool),
-    // One column compared with another.
-    Columns(String, &'static str, String),
-    // The rows after a boundary in an order: (column, descending) and its value.
-    After(Vec<(String, bool)>, Vec<Value>),
-}
 
 /// An immutable query builder: every method returns a new query. Values are
 /// always bound; names and operators are checked.
@@ -30,7 +20,7 @@ pub struct Query {
     // Selected after the columns, each under its name.
     aggregates: Vec<(Aggregate, String)>,
     joins: Vec<Join>,
-    conditions: Vec<Condition>,
+    conditions: Conditions,
     groups: Vec<String>,
     havings: Vec<(Aggregate, &'static str, Value)>,
     // The unique column that breaks ties when walking by cursor.
@@ -49,7 +39,7 @@ impl Query {
             columns: Vec::new(),
             aggregates: Vec::new(),
             joins: Vec::new(),
-            conditions: Vec::new(),
+            conditions: Conditions::default(),
             groups: Vec::new(),
             havings: Vec::new(),
             key: "id".to_owned(),
@@ -67,53 +57,68 @@ impl Query {
         self
     }
 
-    pub fn filter(mut self, column: &str, op: &str, value: impl Into<Value>) -> Self {
-        let value = value.into();
-        match operator(op) {
-            Ok(_) if value == Value::Null => self.invalid = Some(format!("{column} compared with NULL")),
-            Ok(op) => self.conditions.push(Condition::Compare(column.to_owned(), op, value)),
-            Err(error) => self.invalid = Some(error.to_string()),
-        }
-        self
+    /// A column compared with a value: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`,
+    /// `like` or `not like`. Every filter on a query has to hold.
+    pub fn filter(self, column: &str, op: &str, value: impl Into<Value>) -> Self {
+        self.narrowed(|all| all.filter(column, op, value))
     }
 
     /// Any of these. An empty list matches no row.
     pub fn filter_in<V: Into<Value>>(self, column: &str, values: impl IntoIterator<Item = V>) -> Self {
-        self.filter_list(column, false, values.into_iter().map(Into::into).collect())
+        self.narrowed(|all| all.filter_in(column, values))
     }
 
     /// None of these. An empty list excludes no row.
     pub fn filter_not_in<V: Into<Value>>(self, column: &str, values: impl IntoIterator<Item = V>) -> Self {
-        self.filter_list(column, true, values.into_iter().map(Into::into).collect())
+        self.narrowed(|all| all.filter_not_in(column, values))
     }
 
-    fn filter_list(mut self, column: &str, negated: bool, values: Vec<Value>) -> Self {
-        if values.contains(&Value::Null) {
-            self.invalid = Some(format!("{column} compared with NULL"));
-        }
-        self.conditions.push(Condition::In(column.to_owned(), negated, values));
-        self
+    pub fn filter_null(self, column: &str) -> Self {
+        self.narrowed(|all| all.filter_null(column))
     }
 
-    pub fn filter_null(mut self, column: &str) -> Self {
-        self.conditions.push(Condition::Null(column.to_owned(), false));
-        self
+    pub fn filter_not_null(self, column: &str) -> Self {
+        self.narrowed(|all| all.filter_not_null(column))
     }
 
-    pub fn filter_not_null(mut self, column: &str) -> Self {
-        self.conditions.push(Condition::Null(column.to_owned(), true));
-        self
+    /// From `low` to `high`, both included.
+    pub fn filter_between(self, column: &str, low: impl Into<Value>, high: impl Into<Value>) -> Self {
+        self.narrowed(|all| all.filter_between(column, low, high))
+    }
+
+    /// Below `low` or above `high`. A `NULL` column is neither.
+    pub fn filter_not_between(self, column: &str, low: impl Into<Value>, high: impl Into<Value>) -> Self {
+        self.narrowed(|all| all.filter_not_between(column, low, high))
     }
 
     /// One column compared with another: `filter_column("updated_at", ">",
     /// "created_at")`.
-    pub fn filter_column(mut self, first: &str, op: &str, second: &str) -> Self {
-        match operator(op) {
-            Ok(op) => self
-                .conditions
-                .push(Condition::Columns(first.to_owned(), op, second.to_owned())),
-            Err(error) => self.invalid = Some(error.to_string()),
-        }
+    pub fn filter_column(self, first: &str, op: &str, second: &str) -> Self {
+        self.narrowed(|all| all.filter_column(first, op, second))
+    }
+
+    /// At least one of a group, which is how `OR` is written:
+    ///
+    /// ```ignore
+    /// .filter("owner_id", "=", me)
+    /// .filter_any(|any| any.filter("title", "like", &term).filter("body", "like", &term))
+    /// ```
+    ///
+    /// The group is bracketed, so it cannot widen what is outside it. A group
+    /// with nothing in it matches no row.
+    pub fn filter_any(self, group: impl FnOnce(Conditions) -> Conditions) -> Self {
+        self.narrowed(|all| all.filter_any(group))
+    }
+
+    /// Every one of a group. On a query this says no more than the filters one
+    /// by one; inside a group, [`Conditions::filter_all`] is how `a OR (b AND c)`
+    /// is written.
+    pub fn filter_all(self, group: impl FnOnce(Conditions) -> Conditions) -> Self {
+        self.narrowed(|all| all.filter_all(group))
+    }
+
+    fn narrowed(mut self, add: impl FnOnce(Conditions) -> Conditions) -> Self {
+        self.conditions = add(self.conditions);
         self
     }
 
@@ -247,7 +252,7 @@ impl Query {
         for join in &self.joins {
             join.write(dialect, sql, bindings)?;
         }
-        self.write_conditions(dialect, sql, bindings)?;
+        self.conditions.write_where(dialect, sql, bindings)?;
         if !self.groups.is_empty() {
             let groups = self
                 .groups
@@ -443,6 +448,7 @@ impl Query {
         walk.order = order.iter().map(|(c, desc)| (c.clone(), *desc != backward)).collect();
         if let Some(position) = position {
             walk.conditions
+                .list
                 .push(Condition::After(walk.order.clone(), position.values));
         }
         if !walk.columns.is_empty() {
@@ -461,7 +467,7 @@ impl Query {
             // not suit the columns: PostgreSQL by type, MySQL by character set.
             // If the list reads without it, it was that.
             Err(error) if started && on.dialect() != Dialect::Sqlite => {
-                walk.conditions.pop();
+                walk.conditions.list.pop();
                 return match walk.get(on).await {
                     Ok(_) => Err(page::refused()),
                     Err(_) => Err(error),
@@ -544,7 +550,12 @@ impl Query {
     fn compile_insert(&self, dialect: Dialect, rows: Vec<Vec<(&str, Value)>>) -> Result<(String, Vec<Value>)> {
         self.check()?;
         let reads = !self.joins.is_empty() || self.is_grouped();
-        if reads || !self.conditions.is_empty() || !self.order.is_empty() || self.limit.is_some() || self.offset != 0 {
+        if reads
+            || !self.conditions.list.is_empty()
+            || !self.order.is_empty()
+            || self.limit.is_some()
+            || self.offset != 0
+        {
             return Err(Error::internal(
                 "an insert takes no joins, groups, conditions, order or limit",
             ));
@@ -573,7 +584,7 @@ impl Query {
             .collect::<Result<Vec<_>>>()?;
         let mut sql = format!("UPDATE {} SET {}", dialect.name(&self.table)?, sets.join(", "));
         let mut bindings: Vec<Value> = changes.into_iter().map(|(_, v)| v).collect();
-        self.write_conditions(dialect, &mut sql, &mut bindings)?;
+        self.conditions.write_where(dialect, &mut sql, &mut bindings)?;
         on.execute(&sql, bindings).await
     }
 
@@ -583,12 +594,12 @@ impl Query {
         let dialect = on.dialect();
         let mut sql = format!("DELETE FROM {}", dialect.name(&self.table)?);
         let mut bindings = Vec::new();
-        self.write_conditions(dialect, &mut sql, &mut bindings)?;
+        self.conditions.write_where(dialect, &mut sql, &mut bindings)?;
         on.execute(&sql, bindings).await
     }
 
     fn check(&self) -> Result<()> {
-        match &self.invalid {
+        match self.invalid.as_ref().or(self.conditions.invalid.as_ref()) {
             Some(problem) => Err(Error::internal(problem)),
             None => Ok(()),
         }
@@ -596,12 +607,8 @@ impl Query {
 
     fn check_write(&self) -> Result<()> {
         self.check()?;
-        // "Not in nothing" is every row, so it does not count as a condition.
-        if self
-            .conditions
-            .iter()
-            .all(|c| matches!(c, Condition::In(_, true, values) if values.is_empty()))
-        {
+        // A condition every row meets, such as "not in nothing", does not count.
+        if self.conditions.list.iter().all(Condition::matches_every_row) {
             return Err(Error::internal("an update or delete needs a condition"));
         }
         if !self.order.is_empty() || self.limit.is_some() || self.offset != 0 || !self.columns.is_empty() {
@@ -612,66 +619,6 @@ impl Query {
         }
         Ok(())
     }
-
-    fn write_conditions(&self, dialect: Dialect, sql: &mut String, bindings: &mut Vec<Value>) -> Result<()> {
-        for (index, condition) in self.conditions.iter().enumerate() {
-            sql.push_str(if index == 0 { " WHERE " } else { " AND " });
-            match condition {
-                Condition::Compare(column, op, value) => {
-                    sql.push_str(&format!("{} {op} ?", dialect.name(column)?));
-                    bindings.push(value.clone());
-                }
-                Condition::In(column, negated, values) => {
-                    let column = dialect.name(column)?;
-                    if values.is_empty() {
-                        sql.push_str(if *negated { "1 = 1" } else { "1 = 0" });
-                    } else {
-                        let not = if *negated { "NOT " } else { "" };
-                        let marks = vec!["?"; values.len()].join(", ");
-                        sql.push_str(&format!("{column} {not}IN ({marks})"));
-                        bindings.extend(values.iter().cloned());
-                    }
-                }
-                Condition::Null(column, negated) => {
-                    let not = if *negated { "NOT " } else { "" };
-                    sql.push_str(&format!("{} IS {not}NULL", dialect.name(column)?));
-                }
-                Condition::Columns(first, op, second) => {
-                    sql.push_str(&format!("{} {op} {}", dialect.name(first)?, dialect.name(second)?));
-                }
-                Condition::After(order, values) => write_after(dialect, order, values, sql, bindings)?,
-            }
-        }
-        Ok(())
-    }
-}
-
-// (a > ?) OR (a = ? AND b > ?), each column in its own direction. A planner does
-// not seek into an index through an OR, so, as LPHP does, the first column also
-// gets a plain bound of its own.
-fn write_after(
-    dialect: Dialect,
-    order: &[(String, bool)],
-    values: &[Value],
-    sql: &mut String,
-    bindings: &mut Vec<Value>,
-) -> Result<()> {
-    let (first, descending) = &order[0];
-    let bound = if *descending { "<=" } else { ">=" };
-    sql.push_str(&format!("{} {bound} ? AND (", dialect.name(first)?));
-    bindings.push(values[0].clone());
-    for (index, (column, descending)) in order.iter().enumerate() {
-        sql.push_str(if index == 0 { "(" } else { " OR (" });
-        for (previous, (equal, _)) in order[..index].iter().enumerate() {
-            sql.push_str(&format!("{} = ? AND ", dialect.name(equal)?));
-            bindings.push(values[previous].clone());
-        }
-        let past = if *descending { "<" } else { ">" };
-        sql.push_str(&format!("{} {past} ?)", dialect.name(column)?));
-        bindings.push(values[index].clone());
-    }
-    sql.push(')');
-    Ok(())
 }
 
 #[cfg(test)]
@@ -702,7 +649,7 @@ mod tests {
             .filter_in("a", [1, 2])
             .filter_not_in("b", Vec::<i64>::new())
             .filter_null("c");
-        query.conditions.push(Condition::After(
+        query.conditions.list.push(Condition::After(
             vec![("d".into(), true), ("id".into(), false)],
             vec![Value::Int(5), Value::Int(9)],
         ));
@@ -716,6 +663,54 @@ mod tests {
         assert_eq!(bindings, [1, 2, 5, 5, 5, 9].map(Value::Int));
         let everything = Query::table("t").filter_not_in("a", Vec::<i64>::new());
         assert!(everything.check_write().is_err());
+    }
+
+    #[test]
+    fn groups_are_bracketed_so_that_or_stays_inside_them() {
+        let query = Query::table("t")
+            .filter("a", "=", 1)
+            .filter_any(|any| {
+                any.filter("b", "=", 2)
+                    .filter_all(|all| all.filter_between("c", 3, 4).filter_null("d"))
+            })
+            .filter_not_between("e", 5, 6);
+
+        let (sql, bindings) = query.compile(Dialect::Sqlite).unwrap();
+
+        assert_eq!(
+            sql,
+            "SELECT * FROM `t` WHERE `a` = ? AND (`b` = ? OR (`c` BETWEEN ? AND ? AND `d` IS NULL)) \
+             AND `e` NOT BETWEEN ? AND ?"
+        );
+        assert_eq!(bindings, [1, 2, 3, 4, 5, 6].map(Value::Int));
+
+        let none = Query::table("t").filter_any(|any| any).filter_all(|all| all);
+        assert_eq!(
+            none.compile(Dialect::Sqlite).unwrap().0,
+            "SELECT * FROM `t` WHERE 1 = 0 AND 1 = 1"
+        );
+    }
+
+    #[test]
+    fn a_write_needs_a_condition_that_leaves_some_row_out() {
+        let nothing: [i64; 0] = [];
+        for every_row in [
+            Query::table("t"),
+            Query::table("t").filter_all(|all| all),
+            Query::table("t").filter_all(|all| all.filter_not_in("a", nothing)),
+            Query::table("t").filter_any(|any| any.filter("a", "=", 1).filter_not_in("b", nothing)),
+            Query::table("t").filter_any(|any| any.filter_all(|all| all)),
+        ] {
+            assert!(every_row.check_write().is_err());
+        }
+        for some_rows in [
+            // Any of nothing is no row at all, which is safe to write to.
+            Query::table("t").filter_any(|any| any),
+            Query::table("t").filter_any(|any| any.filter("a", "=", 1).filter("a", "=", 2)),
+            Query::table("t").filter_not_in("a", nothing).filter_between("b", 1, 2),
+        ] {
+            assert!(some_rows.check_write().is_ok());
+        }
     }
 
     #[test]
@@ -757,6 +752,11 @@ mod tests {
             Query::table("notes").aggregate(Aggregate::sum("*"), "total"),
             Query::table("notes").aggregate(Aggregate::count(), "a b"),
             Query::table("notes").filter_column("id", "||", "title"),
+            Query::table("notes").filter_between("id", None::<i64>, 2),
+            Query::table("notes").filter_not_between("id", 1, None::<i64>),
+            Query::table("notes; --").filter_between("id", 1, 2),
+            Query::table("notes").filter_any(|any| any.filter("id) OR (1", "=", 1)),
+            Query::table("notes").filter_any(|any| any.filter_all(|all| all.filter("id", "=", None::<i64>))),
         ] {
             assert!(query.compile(Dialect::Sqlite).is_err());
         }

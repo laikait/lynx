@@ -450,7 +450,27 @@ let total = Query::table("orders").filter("status", "=", "paid").sum(&mut db, "t
 Differences from LPHP:
 
 - No `right_join`: swap the tables of a left join.
-- No `OR`, `between`, raw expression, upsert or row lock yet. Use a raw statement.
+- No raw expression, upsert or row lock yet. Use a raw statement.
+
+### Ranges and `OR`
+
+```rust
+let found = Query::table("notes")
+    .filter("owner_id", "=", me)
+    .filter_between("created", from, to)
+    .filter_any(|any| {
+        any.filter("title", "like", term.as_str())
+            .filter_all(|all| all.filter_null("title").filter("body", "like", term.as_str()))
+    });
+```
+
+- Filters on a query all have to hold. `OR` is written only as a group, `filter_any`, and a group is always bracketed. `filter_all` inside one gives `a OR (b AND c)`.
+- LPHP also has a flat `orWhere`. LYNX does not: `owner AND a OR b` reads as `(owner AND a) OR b`, which returns other people's rows.
+- A group with nothing in it says what it means: `filter_any` of nothing matches no row, where LPHP leaves an empty group out. Add the group only when there is something to look for.
+- `filter_between` includes both ends. Neither it nor `filter_not_between` matches `NULL`.
+- `update` and `delete` refuse a query whose conditions every row meets, however they are nested.
+- `like` is SQL's own: `%` and `_` in what a user typed are wildcards, and whether case matters depends on the database.
+- `having` conditions are joined with `AND` only, and `join_with` has no `OR`.
 
 ### Repositories and pagination
 
@@ -560,7 +580,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Area | Missing |
 |---|---|
 | Security | Database-managed roles, guest roles, API tokens, password reset, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
-| Database | SQL Server; savepoints, isolation levels, retries; `OR` and `between` conditions, raw expressions, right joins, upsert, row locks; changing column types and renaming tables in the schema builder; capability table |
+| Database | SQL Server; savepoints, isolation levels, retries; `OR` in `having` and join conditions, raw expressions, right joins, upsert, row locks; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, base path, file uploads, multipart, streaming and byte ranges, maintenance mode, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
