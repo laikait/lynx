@@ -1,10 +1,11 @@
-//! Security services: CSRF, rate limits, known devices and encryption.
+//! Security services: CSRF, rate limits, known devices, encryption and uploads.
 
 mod csrf;
 mod device;
 mod encrypt;
 mod key;
 mod limit;
+mod upload;
 
 pub use csrf::{CSRF_FIELD, Csrf, CsrfExempt};
 pub use device::KnownDevices;
@@ -12,3 +13,4 @@ pub use encrypt::Encrypter;
 pub use key::generate_key;
 pub use limit::{RateLimiter, Refused, client_key};
 pub use lynx_routing::Limit;
+pub use upload::UploadPolicy;

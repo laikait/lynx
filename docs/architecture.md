@@ -306,7 +306,7 @@ Settings: `security.key`, `security.csrf.enabled`, `check_origin`, `lifetime` (7
 Differences from LPHP:
 
 - The cookie is sent with HTML responses, after a change of session id, and when code asks for the token. LPHP sends it with every response that lacks one, which would put a cookie on every API response.
-- `_token` is read from URL-encoded bodies only. JSON and multipart requests use the header.
+- `_token` is read from URL-encoded and multipart bodies. JSON requests use the header.
 - Whether the cookie is `Secure` is a setting, not read from the request, for the same reason as the session cookie.
 - On an exempt route the request context holds `CsrfExempt`, and `Auth` then takes no identity from the session. A handler there that reads the session itself must not trust it.
 - There is no `security:check` command. Without a key, `serve` refuses in production and warns elsewhere.
@@ -558,6 +558,41 @@ A client slow to read its response is given up on. Once a write has had to wait,
 
 As in LPHP, the last declaration of a method and path wins. Unlike it, one that drops the login requirement, a capability, the CSRF check or the rate limit of the route it replaces stops the boot.
 
+### File uploads
+
+LPHP's `UploadedFile` and `UploadPolicy`:
+
+```rust
+async fn avatar(request: Request) -> Result<Response> {
+    let Some(file) = request.file("avatar")? else {
+        return Ok(Response::text("Choose a file."));
+    };
+    let name = UploadPolicy::images().max_bytes(512 * 1024).store(&file, "storage/avatars").await?;
+    // Keep `name`, and file.display_name(120) if wanted, in a column.
+    Response::redirect("/profile")
+}
+```
+
+The form needs `enctype="multipart/form-data"`; `csrf_field()` works in it, and `input`, `read` and `data` see its other fields. `request.files(name)` gives every file of a `multiple` input.
+
+**A whole request must fit `http.max_body_bytes`, 1 MiB unless changed.** That is less than a policy's own 4 MiB, so raise it in `config/http.toml` to take larger files. The limit is for every route, and past it the answer is a 413 before any handler runs. The body is held in memory, counted in `http.max_buffered_bytes`, and must arrive within `http.request_timeout` (30 s).
+
+What a policy checks:
+
+- The extension is on its list, and no part of the name after a dot is that of a program (`avatar.php.jpg`).
+- The size, and for an image the pixels, read from its header.
+- For `jpg`, `jpeg`, `png`, `gif`, `webp`, `pdf`, `txt` and `csv`, that the contents begin as that kind of file does. This is not proof the whole file is sound or harmless: it is not decoded or scanned. Other extensions are taken at their word.
+
+`store` checks again, writes under a random name, and is not part of any database transaction: remove the file if saving its row fails. A disk or permission failure is a 500.
+
+**Keep uploads outside `public/` and `templates/`**, whose assets are served to anyone. Serve them through a route that decides who may have which, setting the `content-type` from the extension you allowed.
+
+Differences from LPHP:
+
+- The contents are checked by their first bytes, without libmagic, and for every kind listed above whether or not the policy was made by `images` or `documents`.
+- The stored name is always generated. There are no storage disks yet, so `store` takes a directory.
+- A file is memory, not a temporary file: there is no `move_to`.
+
 ### Static files
 
 `lynx-asset` publishes four namespaces under `/assets/`, as LPHP does: `core` (`public/assets/`), `template` (`templates/assets/`), `template/<theme>` for each theme in `templates.themes`, and `module/<Module>`. `Shared` publishes nothing, and neither does a disabled module. A name is served only if every part of it starts with a letter, digit or `_` and holds only those, `.` and `-`; its extension is in LPHP's list of types; and, on disk, its canonical path is inside the folder. Every refusal is the same 404.
@@ -582,7 +617,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Security | Database-managed roles, guest roles, API tokens, password reset, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; savepoints, isolation levels, retries; `OR` in `having` and join conditions, raw expressions, right joins, upsert, row locks; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
-| HTTP | TLS, `X-Forwarded-Host`, base path, file uploads, multipart, streaming and byte ranges, maintenance mode, request id headers |
+| HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, storage disks such as S3, byte ranges, maintenance mode, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |

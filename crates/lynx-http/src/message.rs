@@ -9,7 +9,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{Cookie, Cookies};
+use crate::upload::{self, Part};
+use crate::{Cookie, Cookies, UploadedFile};
 
 /// One request, owned by whoever is handling it. Nothing here is shared with
 /// other requests.
@@ -92,10 +93,53 @@ impl Request {
         })
     }
 
+    fn is_multipart(&self) -> bool {
+        self.media_type().is_some_and(|kind| kind == "multipart/form-data")
+    }
+
+    // A body that is not what it says is a 400.
+    fn parts(&self) -> Result<Vec<Part>> {
+        let kind = self.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+        upload::parse(kind.unwrap_or_default(), &self.body)
+    }
+
+    // The text fields of a multipart body, in order.
+    fn multipart_fields(&self) -> Result<Vec<(String, String)>> {
+        let fields = self.parts()?.into_iter().filter_map(|part| match part {
+            Part::Text(name, value) => Some((name, String::from_utf8_lossy(&value).into_owned())),
+            Part::File(..) => None,
+        });
+        Ok(fields.collect())
+    }
+
+    /// The first file chosen in the field of that name, in a
+    /// `multipart/form-data` body.
+    pub fn file(&self, name: &str) -> Result<Option<UploadedFile>> {
+        Ok(self.files(name)?.into_iter().next())
+    }
+
+    /// Every file of a field, as `<input type="file" multiple>` sends them. A
+    /// field named `name[]` is the same one. A field with no file chosen has
+    /// none, and so has a body that is not multipart.
+    pub fn files(&self, name: &str) -> Result<Vec<UploadedFile>> {
+        if !self.is_multipart() {
+            return Ok(Vec::new());
+        }
+        let files = self.parts()?.into_iter().filter_map(|part| match part {
+            Part::File(field, file) => (field.strip_suffix("[]").unwrap_or(&field) == name).then_some(file),
+            Part::Text(..) => None,
+        });
+        Ok(files.collect())
+    }
+
     /// A field of a submitted form: the first of that name in an
-    /// `application/x-www-form-urlencoded` body. The query string is not looked
-    /// at, and multipart bodies are not read yet.
+    /// `application/x-www-form-urlencoded` or `multipart/form-data` body. The
+    /// query string is not looked at.
     pub fn input(&self, name: &str) -> Option<String> {
+        if self.is_multipart() {
+            let fields = self.multipart_fields().ok()?;
+            return fields.into_iter().find(|(key, _)| key == name).map(|(_, value)| value);
+        }
         if !self.is_form() {
             return None;
         }
@@ -105,10 +149,14 @@ impl Request {
     }
 
     /// The body, form or JSON, as data for `schema`, not yet validated. No body
-    /// is an empty object, and a body of another kind is a 415.
+    /// is an empty object, and a body of another kind is a 415. Files are not
+    /// part of it: see [`Request::file`].
     pub fn data(&self, schema: &Schema) -> Result<Value> {
         if !self.body.is_empty() && self.is_json() {
             return serde_json::from_slice(&self.body).map_err(|_| Error::http(400, "The body is not valid JSON."));
+        }
+        if !self.body.is_empty() && self.is_multipart() {
+            return Ok(schema.form(&self.multipart_fields()?));
         }
         if !self.body.is_empty() && !self.is_form() {
             return Err(Error::http(415, "Send a form or JSON."));

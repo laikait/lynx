@@ -176,6 +176,8 @@ Every response gets LPHP's security headers, and HTML pages a Content-Security-P
 
 A request body may be 1 MiB, and all the bodies in progress 128 MiB together; past these the answer is a 413 or a 503. Change them with `max_body_bytes` and `max_buffered_bytes` in `config/http.toml`.
 
+Files sent by a form with `enctype="multipart/form-data"` are read with `request.file(name)`, and checked and stored with `UploadPolicy`; a whole upload must fit `max_body_bytes`. See [File uploads](docs/architecture.md#file-uploads).
+
 A client slow to read a response is disconnected. It has `write_timeout` seconds (30) from when the server first has to wait, plus the time the response takes at `min_write_rate` bytes a second (8192).
 
 A module may declare a route another module has, to replace it, but not with fewer protections: dropping its login, capability, CSRF check or rate limit stops the boot.

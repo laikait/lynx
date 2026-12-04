@@ -7,6 +7,7 @@ mod pipeline;
 mod proxy;
 mod server;
 mod timed;
+mod upload;
 
 pub use cookie::{Cookie, Cookies, SameSite};
 pub use headers::SecurityHeaders;
@@ -18,3 +19,4 @@ pub use pipeline::{
 };
 pub use proxy::TrustedProxies;
 pub use server::{ServerOptions, serve};
+pub use upload::UploadedFile;
