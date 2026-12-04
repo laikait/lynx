@@ -118,7 +118,6 @@ impl Query {
     }
 
     pub fn compile(&self, dialect: Dialect) -> Result<(String, Vec<Value>)> {
-        self.check()?;
         let columns = if self.columns.is_empty() {
             "*".to_owned()
         } else {
@@ -128,6 +127,17 @@ impl Query {
                 .collect::<Result<Vec<_>>>()?
                 .join(", ")
         };
+        self.write_select(dialect, &columns)
+    }
+
+    // Whether nothing has been said about which columns to read.
+    pub(crate) fn selects_every_column(&self) -> bool {
+        self.columns.is_empty()
+    }
+
+    // The whole SELECT, of what is given in place of a list of columns.
+    fn write_select(&self, dialect: Dialect, columns: &str) -> Result<(String, Vec<Value>)> {
+        self.check()?;
         let mut sql = format!("SELECT {columns} FROM {}", dialect.name(&self.table)?);
         let mut bindings = Vec::new();
         self.write_conditions(dialect, &mut sql, &mut bindings)?;
@@ -185,7 +195,7 @@ impl Query {
     pub async fn count(&self, on: &mut dyn Executor) -> Result<u64> {
         self.check()?;
         let dialect = on.dialect();
-        let mut sql = format!("SELECT COUNT(*) AS \"total\" FROM {}", dialect.name(&self.table)?);
+        let mut sql = format!("SELECT COUNT(1) AS \"total\" FROM {}", dialect.name(&self.table)?);
         let mut bindings = Vec::new();
         self.write_conditions(dialect, &mut sql, &mut bindings)?;
         let rows = on.fetch(&sql, bindings).await?;
@@ -193,8 +203,10 @@ impl Query {
         u64::try_from(row.int("total")?).map_err(Error::internal)
     }
 
+    /// Whether [`Query::first`] would find a row, reading none of its columns.
     pub async fn exists(&self, on: &mut dyn Executor) -> Result<bool> {
-        Ok(self.first(on).await?.is_some())
+        let (sql, bindings) = self.clone().limit(1).write_select(on.dialect(), "1 AS \"found\"")?;
+        Ok(!on.fetch(&sql, bindings).await?.is_empty())
     }
 
     /// Page `page`, counting from 1 (0 is taken as 1), with the total. Order
@@ -481,11 +493,11 @@ mod tests {
 
         assert_eq!(
             sql,
-            r#"SELECT "id", "title" FROM "notes" WHERE "id" > ? ORDER BY "id" DESC LIMIT 5"#
+            "SELECT `id`, `title` FROM `notes` WHERE `id` > ? ORDER BY `id` DESC LIMIT 5"
         );
         assert_eq!(bindings, [Value::Int(3)]);
         assert_eq!(
-            base.compile(Dialect::Sqlite).unwrap().0,
+            base.compile(Dialect::Postgres).unwrap().0,
             r#"SELECT "id", "title" FROM "notes""#
         );
     }
@@ -505,7 +517,7 @@ mod tests {
 
         assert_eq!(
             sql,
-            r#"SELECT * FROM "t" WHERE "a" IN (?, ?) AND 1 = 1 AND "c" IS NULL AND "d" <= ? AND (("d" < ?) OR ("d" = ? AND "id" > ?))"#
+            "SELECT * FROM `t` WHERE `a` IN (?, ?) AND 1 = 1 AND `c` IS NULL AND `d` <= ? AND ((`d` < ?) OR (`d` = ? AND `id` > ?))"
         );
         assert_eq!(bindings, [1, 2, 5, 5, 5, 9].map(Value::Int));
         let everything = Query::table("t").filter_not_in("a", Vec::<i64>::new());

@@ -22,6 +22,7 @@ pub struct Note {
 
 impl Model for Note {
     const TABLE: &'static str = "notes";
+    const COLUMNS: &'static [&'static str] = &["id", "title"];
 
     fn id_mut(&mut self) -> &mut Option<i64> {
         &mut self.id
@@ -45,7 +46,7 @@ pub struct Notes {
 }
 
 fn newest_first() -> Query {
-    Query::table(Note::TABLE).select(&["id", "title"]).order_by_desc("id")
+    Query::table(Note::TABLE).select(Note::COLUMNS).order_by_desc("id")
 }
 
 // A repository: a service whose methods are named after what the module does.

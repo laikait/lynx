@@ -30,6 +30,13 @@ const ID: &str = "id";
 pub trait Model: Serialize + DeserializeOwned + Send {
     const TABLE: &'static str;
 
+    /// The columns [`find`] and [`load`] read: every field's, `id` included. A
+    /// query that selects columns of its own keeps them.
+    ///
+    /// Left empty, all of the table is read with `*`, which on SQLite and
+    /// PostgreSQL is not kept prepared and so is slower each time.
+    const COLUMNS: &'static [&'static str] = &[];
+
     /// Columns to keep encrypted. Each must be text or `NULL`; none can be
     /// searched, sorted or made unique, as no two encryptions are alike.
     const ENCRYPTED: &'static [&'static str] = &[];
@@ -163,12 +170,36 @@ pub async fn find<M: Model>(on: &mut dyn Executor, id: i64) -> Result<Option<Tra
 }
 
 /// The models a query of the model's own table matches, tracked and decrypted.
-pub async fn load<M: Model>(on: &mut dyn Executor, query: Query) -> Result<Vec<Tracked<M>>> {
+pub async fn load<M: Model>(on: &mut dyn Executor, mut query: Query) -> Result<Vec<Tracked<M>>> {
+    let named = !M::COLUMNS.is_empty() && query.selects_every_column();
+    if named {
+        query = query.select(M::COLUMNS);
+    }
     let mut rows = query.get(on).await?;
     for row in &mut rows {
         open::<M>(on, row)?;
     }
-    rows.iter().map(|row| Tracked::wrap(row.read()?)).collect()
+    let models = rows.iter().map(|row| Tracked::wrap(row.read()?));
+    let models: Vec<Tracked<M>> = models.collect::<Result<_>>()?;
+    if named {
+        check_named(&models)?;
+    }
+    Ok(models)
+}
+
+// An `Option` field that `COLUMNS` leaves out would read as `None` whatever the
+// row holds.
+fn check_named<M: Model>(models: &[Tracked<M>]) -> Result<()> {
+    let fields = models.iter().flat_map(|m| m.stored.iter().flatten());
+    for (field, _) in fields {
+        if !M::COLUMNS.contains(&field.as_str()) {
+            return Err(Error::internal(format!(
+                "COLUMNS of a {} model does not name its field \"{field}\"",
+                M::TABLE
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Inserts a new model, filling in its id, or writes the columns that changed.

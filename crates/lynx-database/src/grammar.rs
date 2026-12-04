@@ -12,6 +12,13 @@ pub enum Dialect {
 impl Dialect {
     /// Validates and quotes a name such as `column` or `table.column`.
     pub(crate) fn name(self, name: &str) -> Result<String> {
+        // SQLite reads a name in double quotes that matches no column as a
+        // string, so a mistake would select, or match, that text instead of
+        // failing. In backticks it is only ever a name.
+        let quote = match self {
+            Dialect::Sqlite => '`',
+            Dialect::Postgres | Dialect::Mysql => '"',
+        };
         let mut quoted = Vec::new();
         for part in name.split('.') {
             let mut chars = part.chars();
@@ -26,7 +33,7 @@ impl Dialect {
             if !valid || part.len() > longest {
                 return Err(Error::internal(format!("\"{name}\" is not a valid SQL name")));
             }
-            quoted.push(format!("\"{part}\""));
+            quoted.push(format!("{quote}{part}{quote}"));
         }
         Ok(quoted.join("."))
     }

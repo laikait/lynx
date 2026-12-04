@@ -38,6 +38,16 @@ static NEW_ACCOUNT: LazyLock<Schema> = LazyLock::new(|| {
 });
 
 // A row of `accounts`.
+const STORED: &[&str] = &[
+    "id",
+    "email",
+    "name",
+    "password_hash",
+    "active",
+    "revision",
+    "created_at",
+];
+
 #[derive(Deserialize)]
 struct Stored {
     id: i64,
@@ -143,7 +153,7 @@ impl Accounts {
 
     async fn first(&self, query: Query) -> Result<Option<Account>> {
         let mut db = self.db()?;
-        let Some(found) = query.first_as::<Stored>(&mut db).await? else {
+        let Some(found) = query.select(STORED).first_as::<Stored>(&mut db).await? else {
             return Ok(None);
         };
         let held = Query::table(ROLES)
@@ -163,11 +173,13 @@ impl Accounts {
     pub async fn list(&self) -> Result<Vec<Listed>> {
         let mut db = self.db()?;
         let mut roles: HashMap<i64, Vec<String>> = HashMap::new();
-        for row in Query::table(ROLES).order_by("role").get(&mut db).await? {
+        let held = Query::table(ROLES).select(&["account_id", "role"]).order_by("role");
+        for row in held.get(&mut db).await? {
             let held = roles.entry(row.int("account_id")?).or_default();
             held.push(row.text("role")?.to_owned());
         }
-        let stored: Vec<Stored> = Query::table(TABLE).order_by("email").get_as(&mut db).await?;
+        let query = Query::table(TABLE).select(STORED).order_by("email");
+        let stored: Vec<Stored> = query.get_as(&mut db).await?;
         Ok(stored
             .into_iter()
             .map(|a| Listed {

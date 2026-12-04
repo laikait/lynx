@@ -126,6 +126,8 @@ struct Customer { id: Option<i64>, name: String, owner_id: Option<i64>, active: 
 
 impl Model for Customer {
     const TABLE: &'static str = "customers";
+    // Optional: reads these by name instead of `*`, which is faster. Name every field.
+    const COLUMNS: &'static [&'static str] = &["id", "name", "owner_id", "active"];
     fn id_mut(&mut self) -> &mut Option<i64> { &mut self.id }
 }
 

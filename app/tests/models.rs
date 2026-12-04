@@ -1,6 +1,6 @@
 //! Models against a real database.
 
-use lynx::{Database, Error, Executor, Model, Query, Tracked, Value, delete, find, group_by, index_by, store};
+use lynx::{Database, Error, Executor, Model, Query, Tracked, Value, delete, find, group_by, index_by, load, store};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -138,6 +138,70 @@ async fn a_model_from_a_query_is_tracked_and_stored_in_a_transaction() {
     let stored = find::<Customer>(&mut db, 1).await.unwrap().unwrap();
     assert_eq!(stored.into_inner().tier, Tier::Paid);
     assert!(Tracked::loaded(ada()).is_err());
+}
+
+// `Customer`, saying which columns to read.
+#[derive(Debug, Serialize, Deserialize)]
+struct Named {
+    id: Option<i64>,
+    name: String,
+}
+
+impl Model for Named {
+    const TABLE: &'static str = "customers";
+    const COLUMNS: &'static [&'static str] = &["id", "name"];
+
+    fn id_mut(&mut self) -> &mut Option<i64> {
+        &mut self.id
+    }
+}
+
+// Its list forgets a field that would then read as `None`.
+#[derive(Serialize, Deserialize)]
+struct Forgetful {
+    id: Option<i64>,
+    name: Option<String>,
+}
+
+impl Model for Forgetful {
+    const TABLE: &'static str = "customers";
+    const COLUMNS: &'static [&'static str] = &["id"];
+
+    fn id_mut(&mut self) -> &mut Option<i64> {
+        &mut self.id
+    }
+}
+
+#[tokio::test]
+async fn a_model_reads_the_columns_it_names() {
+    let mut db = database().await;
+    store(&mut db, &mut Tracked::new(ada())).await.unwrap();
+
+    let named = find::<Named>(&mut db, 1).await.unwrap().unwrap();
+    assert_eq!(named.name, "Ada");
+    let error = find::<Forgetful>(&mut db, 1).await.err().unwrap().to_string();
+    assert!(error.contains("does not name its field \"name\""), "{error}");
+
+    // A query that says what to read is left as it is.
+    let query = Query::table("customers").select(&["id", "name"]);
+    let all = load::<Forgetful>(&mut db, query).await.unwrap();
+    assert_eq!(all[0].name.as_deref(), Some("Ada"));
+}
+
+#[tokio::test]
+async fn a_name_that_is_no_column_is_an_error_not_a_string() {
+    let mut db = database().await;
+    store(&mut db, &mut Tracked::new(ada())).await.unwrap();
+    let customers = || Query::table("customers");
+
+    assert!(customers().select(&["missing"]).get(&mut db).await.is_err());
+    // As a string, 'missing' would differ from 'x' in every row.
+    let typo = customers().filter("missing", "!=", "x");
+    assert!(typo.exists(&mut db).await.is_err());
+    assert!(typo.delete(&mut db).await.is_err());
+    assert_eq!(customers().count(&mut db).await.unwrap(), 1);
+    assert!(customers().exists(&mut db).await.unwrap());
+    assert!(!customers().offset(1).exists(&mut db).await.unwrap());
 }
 
 #[derive(Serialize, Deserialize)]

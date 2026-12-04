@@ -76,7 +76,9 @@ fn is_id(id: &str) -> bool {
 }
 
 async fn find(on: &mut dyn Executor, id: &str) -> Result<Option<Record>> {
-    let Some(row) = Query::table(TABLE).filter("id", "=", hashed(id)).first(on).await? else {
+    // Named, as every request with a session runs this: see `Model::COLUMNS`.
+    let query = Query::table(TABLE).select(&["payload", "successor", "created_at", "touched_at"]);
+    let Some(row) = query.filter("id", "=", hashed(id)).first(on).await? else {
         return Ok(None);
     };
     Ok(Some(Record {

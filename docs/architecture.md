@@ -360,7 +360,7 @@ Differences from LPHP:
 
 ### Databases
 
-SQLite, PostgreSQL, and MySQL or MariaDB. The URL chooses: `sqlite:`, `postgres:`, `mysql:` or `mariadb:`. The query builder, models, migrations and sessions are the same on all of them, and statements are written with `?` and name things in "double quotes" on all of them. SQL Server is not supported.
+SQLite, PostgreSQL, and MySQL or MariaDB. The URL chooses: `sqlite:`, `postgres:`, `mysql:` or `mariadb:`. The query builder, models, migrations and sessions are the same on all of them, and statements are written with `?` and name things in "double quotes" on all of them. SQLite reads a double-quoted name that matches no column as a string, so a raw statement with a mistyped column can succeed there; the query builder quotes with backticks on SQLite, so its mistakes are errors. SQL Server is not supported.
 
 `app/tests/databases.rs` and the session tests run on SQLite, and on the others as well when `LYNX_TEST_POSTGRES_URL` or `LYNX_TEST_MYSQL_URL` names a server. CI runs them on PostgreSQL 18, MySQL 8.4 and MariaDB 11.4; MariaDB 10.4 has been tried by hand.
 
@@ -419,7 +419,7 @@ tables.alter("notes", |t| {
 - **SQLite** takes a foreign key only in `create`, or on a nullable column with no default added in the same `alter`. It cannot drop one. Dropping a table that others point at deletes its rows first, so their `on_delete` acts; PostgreSQL and MySQL refuse the drop.
 - Renaming a column needs MySQL 8.0 or MariaDB 10.5.2. An older server is refused before the migration runs anything.
 
-Queries go on working while another process changes a table. For that, a statement with a `*` in it, as the query builder's reads have, is not kept prepared on SQLite or PostgreSQL. On PostgreSQL that costs a second round trip. On SQLite the schema is read first in the same call; a change that lands in the moment between the two can still fail that one request.
+Queries go on working while another process changes a table. For that, a statement with a `*` in it, as a query builder read with no `select` has, is not kept prepared on SQLite or PostgreSQL. **Name the columns of reads that run often.** A one-row read with `*` took about 1.8 times as long as a named one on PostgreSQL 18 and 1.5 times on SQLite (324 against 178 and 122 against 81 microseconds, on one Windows machine with the server local); across a network, PostgreSQL's second round trip costs more. Models say theirs in `Model::COLUMNS`, and sessions, accounts, `count` and `exists` use no `*`. On SQLite the schema is read first in the same call; a change that lands in the moment between the two can still fail that one request.
 
 ### Repositories and pagination
 
@@ -448,6 +448,7 @@ Differences from LPHP:
 - A row fills the fields directly, past any constructor; LPHP builds a model through its constructor.
 - `skip_serializing_if` on a field that then disappears is an error, not a silent lost change.
 - Encrypted fields are listed in `Model::ENCRYPTED`, not marked with an attribute.
+- Columns may be listed in `Model::COLUMNS`, which `find` and `load` then read instead of `*`. A field it leaves out is an error when a row is loaded.
 
 ### Encryption
 
