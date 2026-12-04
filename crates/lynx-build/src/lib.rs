@@ -35,7 +35,12 @@ pub fn module() {
     }
 
     let mut templates = String::new();
-    for (name, path) in files(&root.join("Templates"), "html") {
+    let pages = files(&root.join("Templates"), "html").into_iter();
+    // Plain text, such as a mail's, keeps its extension in its name.
+    let texts = files(&root.join("Templates"), "txt")
+        .into_iter()
+        .map(|(name, path)| (format!("{name}.txt"), path));
+    for (name, path) in pages.chain(texts) {
         writeln!(templates, "        ({name:?}, include_str!({:?})),", slashed(&path)).unwrap();
     }
 

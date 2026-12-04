@@ -22,6 +22,7 @@ pub use lynx_http::{
     REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestInfo, Response, SameSite, ServerOptions,
     UploadedFile, serve,
 };
+pub use lynx_mail::{MAIL_MESSAGE, MAIL_SENT, Mail, Mailer, Outgoing, Sent};
 pub use lynx_migration::{Migration, Migrator, Owned, Seeder, seed};
 pub use lynx_module::{Booted, Embedded, Engine, ModuleContext};
 pub use lynx_routing::Urls;

@@ -8,6 +8,7 @@ use lynx_console::Commands;
 use lynx_core::{Config, Error, Filters, Hooks, RequestContext, Result, ServiceBuilder, Services};
 use lynx_database::Connections;
 use lynx_http::{ASSET_PREFIX, HttpApp, RESPONSE_INSTANCE, Response, SecurityHeaders, TrustedProxies};
+use lynx_mail::{MailSettings, Mailer};
 use lynx_migration::{Migration, Owned, Seeder};
 use lynx_routing::{Router, Urls};
 use lynx_security::{Csrf, CsrfExempt, Encrypter, KnownDevices, RateLimiter, client_key};
@@ -186,6 +187,15 @@ impl Engine {
         });
         let access = access(&mut contexts)?;
         builder.singleton(move |b| Authorizer::new(access, b.get::<Filters>()?));
+        let mail = MailSettings::from_config(&config)?;
+        builder.singleton(move |b| {
+            Ok(Mailer::new(
+                mail,
+                b.get::<Views>()?,
+                b.get::<Hooks>()?,
+                b.get::<Filters>()?,
+            ))
+        });
         for context in &mut contexts {
             for declare in context.services.drain(..) {
                 declare(&mut builder)?;

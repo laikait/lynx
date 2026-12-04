@@ -1,0 +1,17 @@
+# log (nothing is sent: for development), smtp, or memory (for tests).
+transport = "log"
+
+# The sender of a mail that names none. Set your own before using smtp.
+[from]
+address = "app@localhost"
+# name = "My Application"
+
+# For transport = "smtp". encryption is tls (STARTTLS, usually port 587), ssl (port 465)
+# or none (a relay on this machine). Put the password in the MAIL_PASSWORD variable,
+# not here.
+# [smtp]
+# host = "smtp.example.com"
+# port = 587
+# encryption = "tls"
+# username = "app@example.com"
+# timeout = 30

@@ -1,7 +1,8 @@
 //! Template lookup, themes, module namespaces and layout slots. Cannot see HTTP.
 //!
 //! Lookup order, first hit wins: the theme, `templates/`, `templates/<Module>/`,
-//! the module's embedded copy.
+//! the module's embedded copy. A name ending `.txt` is plain text, such as the
+//! text of a mail: it is that file, not an `.html` one, and nothing is escaped.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -165,6 +166,15 @@ impl Views {
         Ok(())
     }
 
+    /// Whether there is a template of this name.
+    pub fn exists(&self, name: &str) -> Result<bool> {
+        match self.default.get_template(name) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::TemplateNotFound => Ok(false),
+            Err(error) => Err(Error::internal(error)),
+        }
+    }
+
     /// `name` has no extension: `home`, `@Notes/index`. `ctx` reaches the slots' data functions.
     pub fn render(
         &self,
@@ -255,7 +265,10 @@ fn environment(
     embedded: Arc<HashMap<String, &'static str>>,
 ) -> Environment<'static> {
     let mut environment = Environment::new();
-    environment.set_auto_escape_callback(|_| AutoEscape::Html);
+    environment.set_auto_escape_callback(|name| match name.ends_with(".txt") {
+        true => AutoEscape::None,
+        false => AutoEscape::Html,
+    });
 
     let root = root.to_owned();
     environment.set_loader(move |name| {
@@ -273,11 +286,15 @@ fn environment(
             Some(module) => format!("{module}/{rest}"),
             None => rest.to_owned(),
         };
+        let file = match relative.ends_with(".txt") {
+            true => relative.clone(),
+            false => format!("{relative}.html"),
+        };
         let candidates = theme
             .as_ref()
-            .map(|theme| root.join(theme).join(format!("{relative}.html")))
+            .map(|theme| root.join(theme).join(&file))
             .into_iter()
-            .chain([root.join(format!("{relative}.html"))]);
+            .chain([root.join(&file)]);
         for path in candidates {
             match std::fs::read_to_string(&path) {
                 Ok(source) => return Ok(Some(source)),
@@ -326,7 +343,7 @@ fn environment(
 fn add_url(environment: &mut Environment<'static>, linker: Arc<Linker>) {
     environment.add_function(
         "url",
-        move |name: String, passed: Kwargs| -> std::result::Result<Value, minijinja::Error> {
+        move |state: &minijinja::State, name: String, passed: Kwargs| -> std::result::Result<Value, minijinja::Error> {
             let mut values = Vec::new();
             for key in passed.args() {
                 let value: Value = passed.get(key)?;
@@ -338,7 +355,11 @@ fn add_url(environment: &mut Environment<'static>, linker: Arc<Linker>) {
             let values: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let url = linker(&name, &values)
                 .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
-            Ok(safe_url(url))
+            // Plain text is read as written: `&amp;` would break the link.
+            Ok(match state.auto_escape() {
+                AutoEscape::None => Value::from(url),
+                _ => safe_url(url),
+            })
         },
     );
 }

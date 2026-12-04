@@ -594,6 +594,41 @@ Differences from LPHP:
 - The stored name is always generated. There are no storage disks yet, so `store` takes a directory.
 - A file is memory, not a temporary file: there is no `move_to`.
 
+### Mail
+
+LPHP's mailer, over the `lettre` library:
+
+```rust
+async fn receipt(request: Request, mailer: Arc<Mailer>) -> Result<Response> {
+    let mail = Mail::new()
+        .to("ana@example.com")
+        .subject("Your receipt")
+        .view("@Shop/emails/receipt", serde_json::json!({ "total": "12.50" }))
+        .attach("receipt.pdf", "application/pdf", pdf);
+    mailer.send(&request.ctx, mail).await?;
+    Response::redirect("/thanks")
+}
+```
+
+A command passes `&RequestContext::new()`.
+
+**Nothing is sent until a transport is chosen** with `transport` in `config/mail.toml`. `log`, the default, writes each mail to the log instead, with its text outside production and only recipients and subject in production, where its links would let a reader of the log in. `memory` keeps mail for tests to read with `mailer.kept()`. `smtp` takes `[smtp]` `host`, `port`, `encryption`, `username` and `timeout`, and the password from `MAIL_PASSWORD`. `encryption` is `tls` (STARTTLS, and a server without it is refused), `ssl` (TLS from the first byte) or `none`, which does not take a password for another machine. Certificates are verified. `mail:test <address>` sends a short mail to check all this.
+
+**`send` waits for the mail server**, up to `timeout` (30 s): there is no queue. A page that mails only some visitors, such as a forgotten-password form, therefore tells by its timing which ones it mailed.
+
+`view` renders the template as HTML, and the one of the same name ending `.txt` as the plain text, if there is one: `Templates/emails/receipt.html` and `receipt.txt` in a module, or under `templates/`. A `.txt` template is not escaped. A view is rendered with no theme and nothing of the current request. `url()` gives a path, not a full address: pass the site's address in the data where a link is needed.
+
+Addresses, names, the subject and headers with a line break or other control character are refused when sending, and `to` takes one bare address (`to_named` adds the name). Blind copies are not named in the message. A `mail.message` filter sees every mail and may change it or return `None` to stop it; `mail.sent` fires after the transport accepts one.
+
+Differences from LPHP:
+
+- There is no `queue`, and no `sendmail` transport.
+- One filter, `mail.message`, does the work of LPHP's `mail.message` and `mail.allowed`.
+- A message is checked when it is sent, not as each part is set.
+- An attachment is given as bytes, not as a path.
+- There is no `security:check` to warn that production is still on `log`; each unsent mail is logged as a warning.
+- Modules cannot supply a transport of their own.
+
 ### Static files
 
 `lynx-asset` publishes four namespaces under `/assets/`, as LPHP does: `core` (`public/assets/`), `template` (`templates/assets/`), `template/<theme>` for each theme in `templates.themes`, and `module/<Module>`. `Shared` publishes nothing, and neither does a disabled module. A name is served only if every part of it starts with a letter, digit or `_` and holds only those, `.` and `-`; its extension is in LPHP's list of types; and, on disk, its canonical path is inside the folder. Every refusal is the same 404.
@@ -622,6 +657,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
+| Mail | A queue, `sendmail`, transports for provider APIs, absolute links, inline images |
 | Observability | Request ids, profiling, query diagnostics |
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |

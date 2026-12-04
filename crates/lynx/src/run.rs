@@ -8,9 +8,10 @@ use std::time::Duration;
 use lynx_asset::Assets;
 use lynx_auth::Authorizer;
 use lynx_console::{Commands, Input};
-use lynx_core::{Config, Error, Result, Services};
+use lynx_core::{Config, Error, RequestContext, Result, Services};
 use lynx_database::{Connections, Database};
 use lynx_http::{HttpApp, ServerOptions};
+use lynx_mail::{Mail, Mailer};
 use lynx_migration::{Migrator, seed};
 use lynx_module::{Booted, Engine};
 use lynx_security::{Csrf, generate_key};
@@ -22,8 +23,8 @@ const ENGINE: &str = "Engine";
 
 /// Loads `config/`, boots the modules `install` adds, and runs one command.
 /// `LYNX_DATABASE_URL` overrides the default connection, `APP_ENV` overrides
-/// `app.env`, `APP_KEY` overrides `security.key`, and `APP_PREVIOUS_KEYS` (comma separated)
-/// `security.previous_keys`.
+/// `app.env`, `APP_KEY` overrides `security.key`, `APP_PREVIOUS_KEYS` (comma separated)
+/// `security.previous_keys`, and `MAIL_PASSWORD` `mail.smtp.password`.
 pub fn run(base: impl AsRef<Path>, install: impl FnOnce(Engine) -> Engine) -> ExitCode {
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
     let base = base.as_ref().to_owned();
@@ -63,6 +64,9 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Command
     if let Ok(keys) = std::env::var("APP_PREVIOUS_KEYS") {
         let keys: Vec<&str> = keys.split(',').map(str::trim).filter(|k| !k.is_empty()).collect();
         config.set("security.previous_keys", keys);
+    }
+    if let Ok(password) = std::env::var("MAIL_PASSWORD") {
+        config.set("mail.smtp.password", password);
     }
     let engine = Engine::new(config, base.join("templates")).public(base.join("public/assets"));
     let booted = install(engine).boot()?;
@@ -260,6 +264,23 @@ fn with_builtins(booted: Booted, base: &Path) -> Result<Commands> {
             Ok(())
         })?
         .describe("List published files.");
+
+    commands
+        .add("mail:test", ENGINE, |input: Input, mailer: Arc<Mailer>| async move {
+            let to = input.required("to")?;
+            let mail = Mail::new()
+                .to(to)
+                .subject("Test mail")
+                .text("Mail from this application arrives.");
+            println!("transport: {}", mailer.describe());
+            match mailer.send(&RequestContext::new(), mail).await? {
+                Some(id) => println!("accepted {id}"),
+                None => println!("a mail.message filter stopped it"),
+            }
+            Ok(())
+        })?
+        .describe("Send a short mail, to check the mail settings.")
+        .argument("to", true);
 
     let authorizer = services.get::<Authorizer>()?;
     commands
