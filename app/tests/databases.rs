@@ -1,0 +1,383 @@
+//! The same behaviour on every database LYNX supports: SQLite always, the
+//! PostgreSQL database `LYNX_TEST_POSTGRES_URL` names, and the MySQL or MariaDB
+//! server `LYNX_TEST_MYSQL_URL` names, where they name one. Each test empties
+//! and uses a schema, or there a database, of its own: one run at a time.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use lynx::{
+    Booted, Config, Connections, Database, Engine, Error, Executor, Method, Migration, Migrator, Owned, Query, Request,
+    StatusCode, Tables, Value, header, seed,
+};
+use module_accounts::Accounts;
+
+const PASSWORD: &str = "correct horse battery";
+
+// The URLs of one empty database of each kind.
+async fn databases(name: &str) -> Vec<String> {
+    let mut urls = vec!["sqlite::memory:".to_owned()];
+    if let Ok(server) = std::env::var("LYNX_TEST_POSTGRES_URL") {
+        let schema = format!("lynx_app_{name}");
+        let mut database = Database::open(&server, 1).unwrap();
+        for statement in [
+            format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
+            format!("CREATE SCHEMA {schema}"),
+        ] {
+            database.execute(&statement, Vec::new()).await.unwrap();
+        }
+        let join = if server.contains('?') { '&' } else { '?' };
+        urls.push(format!("{server}{join}options[search_path]={schema}"));
+    }
+    if let Ok(server) = std::env::var("LYNX_TEST_MYSQL_URL") {
+        urls.push(mysql(&server, &format!("lynx_app_{name}")).await);
+    }
+    urls
+}
+
+// An emptied database of the name on the MySQL or MariaDB server whose URL is
+// given, and its URL.
+async fn mysql(server: &str, name: &str) -> String {
+    let mut database = Database::open(server, 1).unwrap();
+    for statement in [
+        format!("DROP DATABASE IF EXISTS {name}"),
+        format!("CREATE DATABASE {name}"),
+    ] {
+        database.execute(&statement, Vec::new()).await.unwrap();
+    }
+    // mysql://user:password@host:port/database?options
+    let (address, options) = server.split_at(server.find('?').unwrap_or(server.len()));
+    let host = address.find("//").unwrap() + 2;
+    let path = address[host..].find('/').map_or(address.len(), |at| host + at);
+    format!("{}/{name}{options}", &address[..path])
+}
+
+fn is_mysql(url: &str) -> bool {
+    url.starts_with("mysql:") || url.starts_with("mariadb:")
+}
+
+fn boot(url: &str) -> Booted {
+    let mut config = Config::default();
+    config.set("database.connections.default.url", url);
+    let templates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../templates");
+    app::install(Engine::new(config, templates)).boot().unwrap()
+}
+
+fn connection(booted: &Booted) -> Database {
+    booted.services.get::<Connections>().unwrap().get(None).unwrap()
+}
+
+#[tokio::test]
+async fn the_application_migrates_seeds_logs_in_and_rolls_back() {
+    for url in databases("application").await {
+        let booted = boot(&url);
+        let database = connection(&booted);
+        let migrator = Migrator::new(database.clone(), &booted.migrations);
+        let count = booted.migrations.len();
+
+        assert_eq!(migrator.migrate().await.unwrap().len(), count);
+        assert!(migrator.migrate().await.unwrap().is_empty());
+        seed(&database, &booted.seeders, None).await.unwrap();
+        seed(&database, &booted.seeders, None).await.unwrap();
+        let notes = Query::table("notes").count(&mut database.clone()).await.unwrap();
+        assert_eq!(notes, 1);
+
+        let accounts: Arc<Accounts> = booted.services.get().unwrap();
+        accounts.create("Ada@Example.test", "Ada", PASSWORD).await.unwrap();
+        let again = accounts.create("ada@example.test", "Ada", PASSWORD).await;
+        assert!(matches!(again, Err(Error::Duplicate(_))), "{again:?}");
+        accounts.grant("ada@example.test", "admin").await.unwrap();
+        accounts.set_active("ada@example.test", false).await.unwrap();
+        accounts.set_active("ada@example.test", true).await.unwrap();
+        let listed = accounts.list().await.unwrap();
+        assert!(listed.len() == 1 && listed[0].active && listed[0].roles == ["admin"]);
+        accounts.revoke("ada@example.test", "admin").await.unwrap();
+
+        // A page, then a login that has to read and write the session.
+        let first = booted.http.handle(Request::new(Method::GET, "/login").unwrap()).await;
+        assert_eq!(first.status, StatusCode::OK);
+        let cookies: Vec<&str> = first
+            .headers
+            .get_all(header::SET_COOKIE)
+            .into_iter()
+            .map(|c| c.to_str().unwrap().split(';').next().unwrap())
+            .collect();
+        let token = cookies
+            .iter()
+            .find_map(|c| c.strip_prefix("__Host-XSRF-TOKEN="))
+            .unwrap();
+        let mut login = Request::new(Method::POST, "/login").unwrap();
+        for (name, value) in [
+            (header::COOKIE.as_str(), cookies.join("; ")),
+            (
+                header::CONTENT_TYPE.as_str(),
+                "application/x-www-form-urlencoded".into(),
+            ),
+            ("x-csrf-token", token.to_owned()),
+        ] {
+            let name: header::HeaderName = name.parse().unwrap();
+            login.headers.insert(name, value.parse().unwrap());
+        }
+        login.body = format!("login=ada@example.test&password={}", PASSWORD.replace(' ', "+")).into();
+        let response = booted.http.handle(login).await;
+        assert_eq!(response.headers[header::LOCATION], "/account", "{url}");
+
+        migrator.rollback(1).await.unwrap();
+        assert!(migrator.status().await.unwrap().iter().all(|m| m.batch.is_none()));
+        assert_eq!(migrator.migrate().await.unwrap().len(), count);
+    }
+}
+
+fn items() -> [Owned<Migration>; 1] {
+    fn up(tables: &mut Tables) {
+        tables.create("items", |t| {
+            t.id();
+            t.string("name").unique();
+            t.big_integer("score").nullable();
+            t.text("note").nullable();
+            t.boolean("active").default_value(true);
+        });
+    }
+    [Owned {
+        module: "Probe",
+        name: "2026_12_04_000000_create_items",
+        item: Migration::new(up),
+    }]
+}
+
+async fn with_items(url: &str) -> Database {
+    let database = Database::open(url, 4).unwrap();
+    Migrator::new(database.clone(), &items()).migrate().await.unwrap();
+    database
+}
+
+fn named(name: &str) -> Vec<(&str, Value)> {
+    vec![("name", name.into())]
+}
+
+#[tokio::test]
+async fn values_and_queries_mean_the_same() {
+    for url in databases("values").await {
+        let mut db = with_items(&url).await;
+        let items = || Query::table("items");
+
+        let first = items()
+            .insert_id(
+                &mut db,
+                vec![("name", "a".into()), ("score", Value::Null), ("note", "é ? '".into())],
+            )
+            .await
+            .unwrap();
+        // The same statement with a number where there was a NULL.
+        let second = items()
+            .insert_id(
+                &mut db,
+                vec![("name", "b".into()), ("score", 7.into()), ("note", Value::Null)],
+            )
+            .await
+            .unwrap();
+        assert!(second > first);
+
+        let row = items().filter("id", "=", first).first(&mut db).await.unwrap().unwrap();
+        assert_eq!(row.text("note").unwrap(), "é ? '");
+        assert_eq!(row.get("score").unwrap(), &Value::Null);
+        #[derive(serde::Deserialize)]
+        struct Item {
+            active: bool,
+            score: Option<i64>,
+        }
+        let item: Item = row.read().unwrap();
+        assert!(item.active && item.score.is_none());
+
+        // The same text with a binding of another type, either way round.
+        let string = if is_mysql(&url) { "CHAR" } else { "TEXT" };
+        let raw = format!("SELECT name FROM items WHERE CAST(? AS {string}) = CAST(score AS {string})");
+        for binding in [Value::Int(7), Value::Text("7".into()), Value::Int(7)] {
+            assert_eq!(db.fetch(&raw, vec![binding]).await.unwrap().len(), 1, "{url}");
+        }
+
+        assert_eq!(items().filter("active", "=", true).count(&mut db).await.unwrap(), 2);
+        let some = items().filter_in("name", ["a", "z"]).get(&mut db).await.unwrap();
+        assert_eq!(some.len(), 1);
+        let rest = items().order_by("id").offset(1).get(&mut db).await.unwrap();
+        assert_eq!(rest.len(), 1);
+
+        let walk = items().order_by("name");
+        let page = walk.cursor(&mut db, 1, None).await.unwrap();
+        let next = walk.cursor(&mut db, 1, page.next.as_deref()).await.unwrap();
+        assert_eq!(next.items[0].text("name").unwrap(), "b");
+
+        let again = items().insert(&mut db, named("a")).await;
+        assert!(matches!(again, Err(Error::Duplicate(_))), "{again:?}");
+
+        // Case matters to what is unique and to what is equal.
+        items().insert(&mut db, named("A")).await.unwrap();
+        assert_eq!(items().filter("name", "=", "a").count(&mut db).await.unwrap(), 1);
+        items().filter("name", "=", "A").delete(&mut db).await.unwrap();
+
+        // An id the caller chose comes back as chosen.
+        let chosen = vec![("id", 900.into()), ("name", "chosen".into())];
+        assert_eq!(items().insert_id(&mut db, chosen).await.unwrap(), 900);
+
+        // An unchanged row still counts as one the update found.
+        let unchanged = items().filter("name", "=", "a");
+        assert_eq!(unchanged.update(&mut db, named("a")).await.unwrap(), 1);
+
+        // PostgreSQL cannot hold a zero byte in text: the sender's mistake, not
+        // the server's.
+        match items().filter("name", "=", "a\0").count(&mut db).await {
+            Ok(found) => assert!(!url.starts_with("postgres") && found == 0, "{url}"),
+            Err(error) => assert!(matches!(error, Error::Invalid(_)), "{url}: {error}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cursor_of_the_wrong_type_never_fails_the_server() {
+    for url in databases("cursor").await {
+        let mut db = with_items(&url).await;
+        Query::table("items").insert(&mut db, named("a")).await.unwrap();
+        let walk = Query::table("items").order_by("name");
+        // {"o":["name:asc","id:asc"],"v":[{"b":true},{"s":"x"}],"b":false}
+        let forged = "eyJvIjpbIm5hbWU6YXNjIiwiaWQ6YXNjIl0sInYiOlt7ImIiOnRydWV9LHsicyI6IngifV0sImIiOmZhbHNlfQ";
+        match walk.cursor(&mut db, 5, Some(forged)).await {
+            Ok(_) => assert!(!url.starts_with("postgres"), "{url}"),
+            Err(error) => assert!(matches!(error, Error::Invalid(_)), "{url}: {error}"),
+        }
+    }
+}
+
+// A table the application made itself need not hold every character, and a
+// server may refuse to compare one it cannot.
+#[tokio::test]
+async fn a_cursor_a_table_cannot_hold_never_fails_the_server() {
+    for url in databases("charset").await.into_iter().filter(|url| is_mysql(url)) {
+        let mut db = Database::open(&url, 2).unwrap();
+        let table = "CREATE TABLE old (id BIGINT PRIMARY KEY, name VARCHAR(20)) CHARACTER SET latin1";
+        db.execute(table, Vec::new()).await.unwrap();
+        // {"o":["name:asc","id:asc"],"v":[{"s":"漢"},{"i":1}],"b":false}
+        let forged = "eyJvIjpbIm5hbWU6YXNjIiwiaWQ6YXNjIl0sInYiOlt7InMiOiJcdTZmMjIifSx7ImkiOjF9XSwiYiI6ZmFsc2V9";
+        let walk = Query::table("old").order_by("name");
+        if let Err(error) = walk.cursor(&mut db, 5, Some(forged)).await {
+            assert!(matches!(error, Error::Invalid(_)), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_commit_never_claims_to_have_saved_what_it_did_not() {
+    for url in databases("commit").await {
+        let mut db = with_items(&url).await;
+
+        let mut transaction = db.begin().await.unwrap();
+        Query::table("items")
+            .insert(&mut transaction, named("kept"))
+            .await
+            .unwrap();
+        let duplicate = Query::table("items").insert(&mut transaction, named("kept")).await;
+        assert!(duplicate.is_err());
+        // The others carry on after the failure; PostgreSQL has thrown the whole
+        // transaction away and has to say so.
+        let committed = transaction.commit().await;
+        let saved = Query::table("items").count(&mut db).await.unwrap();
+        assert_eq!(committed.is_ok(), saved == 1, "{url}: {committed:?} with {saved} rows");
+        assert_eq!(committed.is_ok(), !url.starts_with("postgres"), "{url}");
+
+        let mut transaction = db.begin().await.unwrap();
+        Query::table("items")
+            .insert(&mut transaction, named("dropped"))
+            .await
+            .unwrap();
+        drop(transaction);
+        let dropped = Query::table("items").filter("name", "=", "dropped");
+        assert!(!dropped.exists(&mut db).await.unwrap());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_runs_that_start_together_apply_each_once() {
+    // One writer at a time is SQLite's own doing; this is for a server.
+    for url in databases("together").await.into_iter().skip(1) {
+        let runs: Vec<_> = (0..4)
+            .map(|_| {
+                let url = url.clone();
+                tokio::spawn(async move {
+                    let database = Database::open(&url, 2).unwrap();
+                    Migrator::new(database, &items()).migrate().await.unwrap().len()
+                })
+            })
+            .collect();
+        let mut applied = 0;
+        for run in runs {
+            applied += run.await.unwrap();
+        }
+        assert_eq!(applied, 1);
+    }
+}
+
+// A deadlock makes MySQL drop the transaction without ending it: what is sent
+// next would be saved on its own.
+#[tokio::test]
+async fn nothing_is_saved_after_a_deadlock_has_ended_a_transaction() {
+    for url in databases("deadlock").await.into_iter().filter(|url| is_mysql(url)) {
+        let mut db = with_items(&url).await;
+        for name in ["a", "b"] {
+            Query::table("items").insert(&mut db, named(name)).await.unwrap();
+        }
+        let touch = |name: &str| Query::table("items").filter("name", "=", name);
+        let score = || vec![("score", Value::Int(1))];
+
+        let mut first = db.begin().await.unwrap();
+        let mut second = db.begin().await.unwrap();
+        touch("a").update(&mut first, score()).await.unwrap();
+        touch("b").update(&mut second, score()).await.unwrap();
+        // Each now wants what the other holds.
+        let (waiting, closing) = tokio::join!(async { (touch("b").update(&mut first, score()).await, first) }, async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            (touch("a").update(&mut second, score()).await, second)
+        },);
+        let (survivor, mut victim) = match (waiting, closing) {
+            ((Ok(_), survivor), (Err(_), victim)) | ((Err(_), victim), (Ok(_), survivor)) => (survivor, victim),
+            _ => panic!("one of the two is given up"),
+        };
+        survivor.commit().await.unwrap();
+
+        let late = Query::table("items").insert(&mut victim, named("late")).await;
+        assert!(late.is_err());
+        assert!(victim.commit().await.is_err());
+        assert!(!touch("late").exists(&mut db).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn text_too_long_for_a_mysql_string_is_the_senders_mistake() {
+    for url in databases("long").await.into_iter().filter(|url| is_mysql(url)) {
+        let mut db = with_items(&url).await;
+        let long = "x".repeat(256);
+        let refused = Query::table("items").insert(&mut db, named(&long)).await;
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+        assert!(
+            !Query::table("items").exists(&mut db).await.unwrap(),
+            "nothing cut short"
+        );
+
+        // A default on long text, which MySQL takes only as an expression.
+        fn up(tables: &mut Tables) {
+            tables.create("defaults", |t| {
+                t.id();
+                t.text("body").default_value(r"a \ ' b");
+            });
+        }
+        let migration = [Owned {
+            module: "Probe",
+            name: "2026_12_04_000001_defaults",
+            item: Migration::new(up),
+        }];
+        Migrator::new(db.clone(), &migration).migrate().await.unwrap();
+        db.execute("INSERT INTO defaults (id) VALUES (1)", Vec::new())
+            .await
+            .unwrap();
+        let row = Query::table("defaults").first(&mut db).await.unwrap().unwrap();
+        assert_eq!(row.text("body").unwrap(), r"a \ ' b");
+    }
+}

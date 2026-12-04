@@ -30,6 +30,8 @@ cargo run -p app                          # list every command
 
 `app.env` counts as production unless configured otherwise, or `APP_ENV` says so. In production, `db:seed` needs `--force`, and `serve` needs `APP_KEY`: set it to the output of `security:key` and keep it the same between restarts.
 
+The database is SQLite in `system/app.db`. For a server, set `url` in `config/database.toml`, or `LYNX_DATABASE_URL`, to `postgres://user:password@host/database` or `mysql://user:password@host/database` (MariaDB too); [what differs](docs/architecture.md#databases) is worth reading first.
+
 To put an application on a server, see [docs/deployment.md](docs/deployment.md).
 
 ## Check it
@@ -39,6 +41,8 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 cargo fmt --all --check
 ```
+
+Set `LYNX_TEST_POSTGRES_URL` or `LYNX_TEST_MYSQL_URL` to run the database tests against a server too. They **delete and remake** schemas named `lynx_app_*` and `lynx_session_*` on PostgreSQL, and whole databases of those names on MySQL or MariaDB, where the user must be allowed to create them. Use a server kept for testing, and run one set of tests at a time.
 
 ## Layout
 

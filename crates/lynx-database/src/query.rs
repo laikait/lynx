@@ -143,7 +143,7 @@ impl Query {
             (Some(limit), 0) => sql.push_str(&format!(" LIMIT {limit}")),
             (Some(limit), offset) => sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}")),
             (None, 0) => {}
-            (None, offset) => sql.push_str(&format!(" LIMIT -1 OFFSET {offset}")),
+            (None, offset) => sql.push_str(&dialect.offset_only(offset)),
         }
         Ok((sql, bindings))
     }
@@ -258,7 +258,20 @@ impl Query {
         // One row more than a page says whether there is another.
         walk.limit = Some(per_page.saturating_add(1).min(i64::MAX as u64));
         walk.offset = 0;
-        let mut items = walk.get(on).await?;
+        let mut items = match walk.get(on).await {
+            Ok(items) => items,
+            // A cursor is not signed, and a server refuses one whose values do
+            // not suit the columns: PostgreSQL by type, MySQL by character set.
+            // If the list reads without it, it was that.
+            Err(error) if started && on.dialect() != Dialect::Sqlite => {
+                walk.conditions.pop();
+                return match walk.get(on).await {
+                    Ok(_) => Err(page::refused()),
+                    Err(_) => Err(error),
+                };
+            }
+            Err(error) => return Err(error),
+        };
         let more = items.len() as u64 > per_page;
         items.truncate(usize::try_from(per_page).unwrap_or(usize::MAX));
         if backward {
@@ -291,13 +304,16 @@ impl Query {
     /// `insert`, returning the `id` the database gave the row.
     pub async fn insert_id(&self, on: &mut dyn Executor, row: Vec<(&str, Value)>) -> Result<i64> {
         let dialect = on.dialect();
-        let (mut sql, bindings) = self.compile_insert(dialect, vec![row])?;
-        sql.push_str(&format!(" RETURNING {}", dialect.name(&self.key)?));
-        let rows = on.fetch(&sql, bindings).await?;
-        let row = rows
-            .first()
-            .ok_or_else(|| Error::internal("an insert returned no row"))?;
-        row.int(&self.key)
+        // An id the caller chose is not one the database gives back everywhere.
+        let chosen = row.iter().find_map(|(column, value)| match value {
+            Value::Int(id) if *column == self.key => Some(*id),
+            _ => None,
+        });
+        let (sql, bindings) = self.compile_insert(dialect, vec![row])?;
+        match chosen {
+            Some(id) => on.execute(&sql, bindings).await.map(|_| id),
+            None => on.insert(&sql, bindings, &self.key).await,
+        }
     }
 
     /// Many rows in as few statements as fit. Every row names the same columns

@@ -5,7 +5,7 @@ use lynx_core::{BoxFuture, Error, Result};
 use sqlx::sqlite::{SqliteArguments, SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{AssertSqlSafe, Column as _, Row as _, TypeInfo as _, ValueRef as _};
 
-use crate::{Dialect, Driver, DriverTransaction, Executor, Row, Transaction, Value};
+use crate::{Dialect, Driver, DriverTransaction, Executor, Guard, Row, Transaction, Value, returned, returning};
 
 pub(crate) struct Sqlite {
     pool: sqlx::SqlitePool,
@@ -122,6 +122,17 @@ impl Driver for Sqlite {
         })
     }
 
+    fn insert<'a>(&'a self, sql: &'a str, bindings: Vec<Value>, key: &'a str) -> BoxFuture<'a, Result<i64>> {
+        Box::pin(async move {
+            let sql = returning(Dialect::Sqlite, sql, key)?;
+            returned(self.fetch(&sql, bindings).await?, key)
+        })
+    }
+
+    fn migration_lock(&self) -> BoxFuture<'_, Result<Option<Guard>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn begin(&self) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>> {
         Box::pin(async move {
             let transaction = self.pool.begin().await.map_err(Error::internal)?;
@@ -156,6 +167,13 @@ impl Executor for SqliteTransaction {
                 .await
                 .map_err(|e| failure(sql, bound, e))?;
             Ok(done.rows_affected())
+        })
+    }
+
+    fn insert<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>, key: &'a str) -> BoxFuture<'a, Result<i64>> {
+        Box::pin(async move {
+            let sql = returning(Dialect::Sqlite, sql, key)?;
+            returned(self.fetch(&sql, bindings).await?, key)
         })
     }
 

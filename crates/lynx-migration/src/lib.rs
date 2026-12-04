@@ -90,6 +90,7 @@ impl<'a> Migrator<'a> {
 
     /// Runs every pending migration as one batch, each in its own transaction.
     pub async fn migrate(&self) -> Result<Vec<String>> {
+        let _alone = self.database.migration_lock().await?;
         self.create_table().await?;
         let ran = self.ran().await?;
         let batch = ran.values().map(|r| r.batch).max().unwrap_or(0) + 1;
@@ -120,6 +121,7 @@ impl<'a> Migrator<'a> {
     /// Undoes the newest `batches` batches. Refused before anything runs if any
     /// migration in range has gone or cannot be reversed.
     pub async fn rollback(&self, batches: usize) -> Result<Vec<String>> {
+        let _alone = self.database.migration_lock().await?;
         let ran = self.ran().await?;
         let mut numbers: Vec<i64> = ran.values().map(|r| r.batch).collect();
         numbers.sort_unstable_by(|a, b| b.cmp(a));
@@ -161,24 +163,14 @@ impl<'a> Migrator<'a> {
 
     async fn create_table(&self) -> Result<()> {
         let mut database = self.database.clone();
-        database
-            .execute(
-                "CREATE TABLE IF NOT EXISTS \"migrations\" (\"id\" TEXT NOT NULL PRIMARY KEY, \
-                 \"batch\" BIGINT NOT NULL, \"position\" BIGINT NOT NULL)",
-                Vec::new(),
-            )
-            .await?;
-        Ok(())
+        let statement = database.dialect().migrations_table();
+        database.execute(statement, Vec::new()).await.map(drop)
     }
 
     async fn ran(&self) -> Result<HashMap<String, Record>> {
         let mut database = self.database.clone();
-        let exists = database
-            .fetch(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                vec![Value::from(TABLE)],
-            )
-            .await?;
+        let query = database.dialect().table_exists();
+        let exists = database.fetch(query, vec![Value::from(TABLE)]).await?;
         if exists.is_empty() {
             return Ok(HashMap::new());
         }
@@ -196,11 +188,15 @@ impl<'a> Migrator<'a> {
 }
 
 async fn apply(transaction: &mut Transaction, tables: &Tables, id: &str) -> Result<()> {
+    let kept = match transaction.dialect().transactional_ddl() {
+        true => "and was rolled back",
+        false => "and is not recorded, but the changes of structure made before it failed are kept",
+    };
     for statement in tables.statements(transaction.dialect())? {
         transaction
             .execute(&statement, Vec::new())
             .await
-            .map_err(|e| Error::internal(format!("migration {id} failed and was rolled back: {e}")))?;
+            .map_err(|e| Error::internal(format!("migration {id} failed {kept}: {e}")))?;
     }
     Ok(())
 }

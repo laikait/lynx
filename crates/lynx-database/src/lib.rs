@@ -3,7 +3,9 @@
 
 mod grammar;
 mod model;
+mod mysql;
 mod page;
+mod postgres;
 mod query;
 mod read;
 mod schema;
@@ -29,6 +31,10 @@ pub trait Executor: Send {
     fn fetch<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>>;
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>>;
 
+    /// Runs an `INSERT` of one row and returns the id the database gave it,
+    /// which is in the column `key`.
+    fn insert<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>, key: &'a str) -> BoxFuture<'a, Result<i64>>;
+
     /// A new transaction, for work that takes several statements and must not be
     /// left half done. `None` if statements here are in one already.
     fn begin_own(&self) -> Option<BoxFuture<'_, Result<Transaction>>>;
@@ -44,7 +50,25 @@ pub(crate) trait Driver: Send + Sync {
     fn dialect(&self) -> Dialect;
     fn fetch<'a>(&'a self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>>;
     fn execute<'a>(&'a self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>>;
+    fn insert<'a>(&'a self, sql: &'a str, bindings: Vec<Value>, key: &'a str) -> BoxFuture<'a, Result<i64>>;
     fn begin(&self) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>>;
+    fn migration_lock(&self) -> BoxFuture<'_, Result<Option<Guard>>>;
+}
+
+/// Held for as long as something must not happen twice at once.
+pub type Guard = Box<dyn std::any::Any + Send>;
+
+// An insert that says what it made, where the database can: the statement, and
+// the id in what it returns.
+fn returning(dialect: Dialect, sql: &str, key: &str) -> Result<String> {
+    Ok(format!("{sql} RETURNING {}", dialect.name(key)?))
+}
+
+fn returned(rows: Vec<Row>, key: &str) -> Result<i64> {
+    let row = rows
+        .first()
+        .ok_or_else(|| Error::internal("an insert returned no row"))?;
+    row.int(key)
 }
 
 pub(crate) trait DriverTransaction: Executor {
@@ -68,14 +92,34 @@ impl Database {
                 cipher: None,
             });
         }
+        if url.starts_with("postgres:") || url.starts_with("postgresql:") {
+            return Ok(Self {
+                driver: Arc::new(postgres::Postgres::open(url, max_connections)?),
+                cipher: None,
+            });
+        }
+        if url.starts_with("mysql:") || url.starts_with("mariadb:") {
+            return Ok(Self {
+                driver: Arc::new(mysql::Mysql::open(url, max_connections)?),
+                cipher: None,
+            });
+        }
         // The URL is not echoed: it can hold a password.
-        Err(Error::boot("only sqlite: database URLs are supported so far"))
+        Err(Error::boot(
+            "a database URL starts with sqlite:, postgres:, mysql: or mariadb:",
+        ))
     }
 
     /// Needed to store or load a model with encrypted fields.
     pub fn with_cipher(mut self, cipher: Arc<dyn Cipher>) -> Self {
         self.cipher = Some(cipher);
         self
+    }
+
+    /// Waits up to ten seconds to be the only one running migrations, and stays
+    /// so until the result is dropped. `None` on SQLite, which has one writer.
+    pub async fn migration_lock(&self) -> Result<Option<Guard>> {
+        self.driver.migration_lock().await
     }
 
     pub async fn begin(&self) -> Result<Transaction> {
@@ -97,6 +141,10 @@ impl Executor for Database {
 
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
         self.driver.execute(sql, bindings)
+    }
+
+    fn insert<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>, key: &'a str) -> BoxFuture<'a, Result<i64>> {
+        self.driver.insert(sql, bindings, key)
     }
 
     fn begin_own(&self) -> Option<BoxFuture<'_, Result<Transaction>>> {
@@ -135,6 +183,10 @@ impl Executor for Transaction {
 
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
         self.inner.execute(sql, bindings)
+    }
+
+    fn insert<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>, key: &'a str) -> BoxFuture<'a, Result<i64>> {
+        self.inner.insert(sql, bindings, key)
     }
 
     fn begin_own(&self) -> Option<BoxFuture<'_, Result<Transaction>>> {

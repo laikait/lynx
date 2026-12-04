@@ -318,11 +318,56 @@ mod tests {
 
     use super::*;
 
-    // A file, so that several connections really do contend.
-    async fn sessions(file: &std::path::Path, grace: u64) -> Arc<Sessions> {
+    fn file(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("lynx_session_{name}-{}.db", std::process::id()))
+    }
+
+    // The URLs to test against, each an empty database of its own: always a
+    // SQLite file, so that several connections really do contend, a schema of
+    // the PostgreSQL database `LYNX_TEST_POSTGRES_URL` names, and a database on
+    // the server `LYNX_TEST_MYSQL_URL` names, where they name one.
+    async fn databases(name: &str) -> Vec<String> {
+        let file = file(name);
+        let name = format!("lynx_session_{name}");
+        let _ = std::fs::remove_file(&file);
+        let mut urls = vec![format!("sqlite://{}", file.display().to_string().replace('\\', "/"))];
+        if let Ok(server) = std::env::var("LYNX_TEST_POSTGRES_URL") {
+            let mut database = lynx_database::Database::open(&server, 1).unwrap();
+            for statement in [
+                format!("DROP SCHEMA IF EXISTS {name} CASCADE"),
+                format!("CREATE SCHEMA {name}"),
+            ] {
+                database.execute(&statement, Vec::new()).await.unwrap();
+            }
+            let join = if server.contains('?') { '&' } else { '?' };
+            urls.push(format!("{server}{join}options[search_path]={name}"));
+        }
+        if let Ok(server) = std::env::var("LYNX_TEST_MYSQL_URL") {
+            urls.push(mysql(&server, &name).await);
+        }
+        urls
+    }
+
+    // An emptied database of the name on the MySQL or MariaDB server whose URL is
+    // given, and its URL.
+    async fn mysql(server: &str, name: &str) -> String {
+        let mut database = lynx_database::Database::open(server, 1).unwrap();
+        for statement in [
+            format!("DROP DATABASE IF EXISTS {name}"),
+            format!("CREATE DATABASE {name}"),
+        ] {
+            database.execute(&statement, Vec::new()).await.unwrap();
+        }
+        // mysql://user:password@host:port/database?options
+        let (address, options) = server.split_at(server.find('?').unwrap_or(server.len()));
+        let host = address.find("//").unwrap() + 2;
+        let path = address[host..].find('/').map_or(address.len(), |at| host + at);
+        format!("{}/{name}{options}", &address[..path])
+    }
+
+    async fn sessions(url: &str, grace: u64) -> Arc<Sessions> {
         let mut config = Config::default();
         config.set("session.grace", grace);
-        let url = format!("sqlite://{}", file.display().to_string().replace('\\', "/"));
         config.set("database.connections.default.url", url);
         let connections = Arc::new(Connections::from_config(&config));
         let migration = [Owned {
@@ -353,36 +398,45 @@ mod tests {
     #[tokio::test]
     async fn logging_out_ends_a_session_another_request_has_renamed() {
         for grace in [30, 0] {
-            let file = std::env::temp_dir().join(format!("lynx-logout-{grace}-{}.db", std::process::id()));
-            let _ = std::fs::remove_file(&file);
-            let sessions = sessions(&file, grace).await;
-            let id = start(&sessions).await;
-
-            // Both requests opened the session before either saved, and it is
-            // renamed twice before the logout is saved.
-            let logging_out = sessions.read(Some(&id)).await.unwrap();
-            let mut latest = id.clone();
-            for _ in 0..2 {
-                let renaming = sessions.read(Some(&latest)).await.unwrap();
-                renaming.regenerate();
-                let Browser::Send(renamed) = sessions.write(&renaming).await.unwrap() else {
-                    panic!("regenerating sends the new id");
-                };
-                latest = renamed;
+            for url in databases(&format!("logout{grace}")).await {
+                logging_out_of_a_renamed_session(&url, grace).await;
             }
-            logging_out.invalidate();
-            sessions.write(&logging_out).await.unwrap();
-
-            assert!(stored(&sessions, &latest).await.is_empty(), "grace {grace}");
-            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(file(&format!("logout{grace}")));
         }
+    }
+
+    async fn logging_out_of_a_renamed_session(url: &str, grace: u64) {
+        let sessions = sessions(url, grace).await;
+        let id = start(&sessions).await;
+
+        // Both requests opened the session before either saved, and it is
+        // renamed twice before the logout is saved.
+        let logging_out = sessions.read(Some(&id)).await.unwrap();
+        let mut latest = id.clone();
+        for _ in 0..2 {
+            let renaming = sessions.read(Some(&latest)).await.unwrap();
+            renaming.regenerate();
+            let Browser::Send(renamed) = sessions.write(&renaming).await.unwrap() else {
+                panic!("regenerating sends the new id");
+            };
+            latest = renamed;
+        }
+        logging_out.invalidate();
+        sessions.write(&logging_out).await.unwrap();
+
+        assert!(stored(&sessions, &latest).await.is_empty(), "grace {grace} on {url}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn parallel_connections_lose_no_write_and_a_login_always_gets_a_new_id() {
-        let file = std::env::temp_dir().join(format!("lynx-sessions-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&file);
-        let sessions = sessions(&file, 30).await;
+        for url in databases("parallel").await {
+            parallel_writes(&url).await;
+        }
+        let _ = std::fs::remove_file(file("parallel"));
+    }
+
+    async fn parallel_writes(url: &str) {
+        let sessions = sessions(url, 30).await;
         let id = start(&sessions).await;
 
         let writers: Vec<_> = (0..20)
@@ -417,7 +471,5 @@ mod tests {
         assert_eq!(stored(&sessions, &signed_in).await["user"], 7);
         assert!(stored(&sessions, &successor).await.is_empty());
         assert!(stored(&sessions, &id).await.is_empty());
-
-        let _ = std::fs::remove_file(&file);
     }
 }

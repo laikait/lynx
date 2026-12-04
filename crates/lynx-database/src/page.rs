@@ -89,7 +89,7 @@ fn signature(order: &[(String, bool)]) -> Vec<String> {
         .collect()
 }
 
-fn refused() -> Error {
+pub(crate) fn refused() -> Error {
     let mut problems = Invalid::default();
     problems.add("cursor", "is not valid for this list");
     Error::Invalid(problems)

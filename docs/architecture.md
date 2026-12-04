@@ -358,11 +358,43 @@ Differences from LPHP:
 - There is no `serialize` (a Rust type already fixes what goes out), no `describe` (so no `expected` block in the 400), and no schema name.
 - Only bodies are read by `request.read`; the query string and route parameters are not.
 
+### Databases
+
+SQLite, PostgreSQL, and MySQL or MariaDB. The URL chooses: `sqlite:`, `postgres:`, `mysql:` or `mariadb:`. The query builder, models, migrations and sessions are the same on all of them, and statements are written with `?` and name things in "double quotes" on all of them. SQL Server is not supported.
+
+`app/tests/databases.rs` and the session tests run on SQLite, and on the others as well when `LYNX_TEST_POSTGRES_URL` or `LYNX_TEST_MYSQL_URL` names a server. Tried so far: PostgreSQL 18 and MariaDB 10.4. CI is set up to try PostgreSQL 18, MySQL 8.4 and MariaDB 11.4.
+
+Migration runs on a server that start together take turns, as in LPHP: a lock is held for the whole run, a second run waits up to ten seconds for it, and each migration is applied once.
+
+On both kinds of server, unlike SQLite:
+
+- Only booleans, integers, floats, text and binary columns can be read. Cast anything else in the query, such as a timestamp or JSON to text, or the decimal that `sum` returns.
+- `like` minds the case of letters.
+- A raw statement holds one statement, not several.
+
+**On PostgreSQL:**
+
+- Types are strict. A number compared with a text column, or a `bool` written to a number column, is an error. Use `t.boolean(..)` for a `bool`.
+- A failed statement ends its transaction. Later statements in it fail, and `commit` returns an error. Catching `Error::Duplicate` and carrying on works only outside a transaction.
+- Text sorts by the database's collation, and `NULL` sorts last, not first.
+- Text cannot hold a zero byte; a value that has one is a 400.
+- A table or column name may be 63 bytes, including the index names made from them. Statements are numbered for it: a `?` in a string, quoted name or comment is left alone, and `??` is one `?`.
+
+**On MySQL and MariaDB:**
+
+- `t.string(..)` is a `VARCHAR(255)`; a longer value is a 400. `t.text(..)` has no practical limit but cannot be indexed.
+- Tables are made `InnoDB`, `utf8mb4`, with the `utf8mb4_bin` collation: case matters to what is equal and unique, but spaces at the end do not.
+- **A failed migration is not undone.** Changes of structure are committed as they run, so those made before the failure stay, and the migration is not recorded.
+- After a deadlock or a lock wait timeout the transaction refuses everything more, and `commit` returns an error.
+- Each connection adds `ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES` and `STRICT_ALL_TABLES` to the server's `sql_mode`, and uses `READ COMMITTED`. A server with its binary log in `STATEMENT` format refuses writes at that level: use `MIXED` or `ROW`.
+- MySQL's default way of checking a password needs an encrypted connection.
+- A table or column name may be 64 bytes.
+
 ### Repositories and pagination
 
 A repository is a service with methods named after what the module does, as in LPHP, which publishes no `find` or `save` on its base class. Here there is no base class at all: `Query` is the plumbing. Rows are read into a type with `serde` by column name (`Row::read`, `get_as`, `first_as`); a 0 or 1 may be read as a `bool`.
 
-`page` is LPHP's numbered page: an offset and a count on every request. `cursor` is its keyset walk: the query's order with the key last, forwards and back, with the first order column bounded separately so that an index is used. A cursor carries the order it was made for; a malformed one, or one for another order, is `Error::Invalid` and so a 400. It is not signed: it only moves a read position within the query's own conditions. Order columns must not hold NULL, and want an index.
+`page` is LPHP's numbered page: an offset and a count on every request. `cursor` is its keyset walk: the query's order with the key last, forwards and back, with the first order column bounded separately so that an index is used. A cursor carries the order it was made for; a malformed one, one for another order, or on a server one holding a value that does not suit its column, is `Error::Invalid` and so a 400. It is not signed: it only moves a read position within the query's own conditions. Order columns must not hold NULL, and want an index.
 
 Differences from LPHP:
 
@@ -465,8 +497,8 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Area | Missing |
 |---|---|
 | Security | Database-managed roles, guest roles, API tokens, password reset, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
-| Database | Drivers other than SQLite; savepoints, isolation levels, retries; joins, grouping, aggregates other than a count, upsert; foreign keys and `alter` in the schema builder; capability table |
-| Migrations | `--pretend` for seeders; a lock for databases that need one |
+| Database | SQL Server; savepoints, isolation levels, retries; joins, grouping, aggregates other than a count, upsert; foreign keys and `alter` in the schema builder; capability table |
+| Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, base path, file uploads, multipart, streaming and byte ranges, maintenance mode, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |

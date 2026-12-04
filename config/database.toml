@@ -1,5 +1,5 @@
 default = "default"
 
-# LYNX_DATABASE_URL overrides this. The system/ folder is created below.
+# sqlite:, or postgres:// or mysql://user:password@host/database. LYNX_DATABASE_URL overrides this. The system/ folder is created below.
 [connections.default]
 url = "sqlite://system/app.db"

@@ -20,7 +20,7 @@ cargo build --release --locked -p app
   config/      your settings
   templates/   the application's templates and their assets/
   public/      the application's own static files, if it has any
-  system/      the database; the only folder the application writes to
+  system/      the SQLite database; the only folder the application writes to
 ```
 
 Module templates, assets and migrations are compiled into the binary. `config/`, `templates/` and `public/` are read from disk.
@@ -81,6 +81,28 @@ disabled = ["Notes"]
 Leave `session.cookie.secure` at its default. It requires HTTPS, which the proxy provides.
 
 ## 5. The database and first account
+
+SQLite needs nothing. To use PostgreSQL, MySQL or MariaDB instead, create a database and a user that owns it, and set the URL in `/opt/lynx/config/database.toml`:
+
+```toml
+default = "default"
+
+[connections.default]
+url = "postgres://lynx:PASSWORD@db.example.internal/lynx?sslmode=verify-full"
+```
+
+The file now holds a password, so let only the application read it:
+
+```bash
+sudo chown root:lynx /opt/lynx/config/database.toml
+sudo chmod 640 /opt/lynx/config/database.toml
+```
+
+For MySQL or MariaDB the URL is `mysql://lynx:PASSWORD@db.example.internal/lynx?ssl-mode=verify_identity`; make the database with `CHARACTER SET utf8mb4`.
+
+Keep that last setting for a server on another machine: without it the connection is encrypted only if the server offers, and the server's certificate is not checked. For a private certificate authority add `&sslrootcert=/etc/lynx/ca.crt` (PostgreSQL) or `&ssl-ca=/etc/lynx/ca.crt` (MySQL). Characters such as `@`, `:` or `/` in the password must be percent-encoded.
+
+Then, whichever database it is:
 
 ```bash
 cd /opt/lynx
@@ -176,7 +198,7 @@ Do not open port 8080 to the network.
 17 3 * * * cd /opt/lynx && ./app session:gc
 ```
 
-**Backups.** Copy the database with SQLite's own backup, which is safe while the application runs, and store it elsewhere:
+**Backups.** With PostgreSQL use `pg_dump`, and with MySQL or MariaDB `mysqldump --single-transaction`. With SQLite, copy the database with its own backup, which is safe while the application runs, and store it elsewhere:
 
 ```bash
 sudo -u lynx sqlite3 /opt/lynx/system/app.db ".backup /opt/lynx/system/backup.db"
@@ -193,5 +215,5 @@ sudo systemctl start lynx
 
 ## Limits to plan around
 
-- Run **one instance**. Login and route limits are counted in memory, so they are per process and reset on restart, and the database is a local SQLite file.
+- Run **one instance**. Login and route limits are counted in memory, so they are per process and reset on restart, and a SQLite database is a local file. A database server does not change this.
 - LYNX cannot send email, so there is no password reset by the user. Use `accounts:password`.
