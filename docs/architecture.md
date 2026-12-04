@@ -403,6 +403,12 @@ Differences from LPHP:
 
 Password guessing is limited inside `Auth::verify`, with LPHP's three limits and defaults: `auth.throttle.per_login_ip` (`5/15m`), `per_ip` (`30/15m`) and `per_login` (`100/1h`). Only failures count, a success clears the first, and past a limit the answer is a 429 with `Retry-After` before the password is looked at. `auth.throttle.enabled = false` turns it off, an unreadable limit stops the boot, and `auth.throttled` fires on a refusal. A route takes `.rate_limit("60/1m")`, counted per route and client address before the CSRF check, and a refusal adds the `RateLimit-*` headers. Code of its own can use the `RateLimiter` service.
 
+LPHP's `per_login` limit lets anybody shut an owner out: about 20 addresses fill it. LYNX adds known devices. A successful password check gives the browser a `known-device` cookie (`__Host-` prefixed with secure cookies, 90 days, renewed at each login, kept across logout): a random id, an expiry and an HMAC over both and the login, under `security.key`. A login attempt that presents a valid one for that login is counted under `auth.throttle.per_device` (`5/15m`) instead of `per_login`; `per_login_ip` and `per_ip` apply as before. `auth.throttle.known_devices = false` turns it off, and without a key there is none.
+
+- It does not help an owner on a browser that has never logged in, or whose cookies were cleared.
+- A browser remembers one account: logging in to a second replaces the first.
+- Nothing is stored on the server, so one device cannot be withdrawn, and a password change does not forget it. A stolen cookie logs nobody in; it allows `per_device` guesses until it expires. Changing the application key forgets every device.
+
 A limiter holds at most 100,000 counters. When full it forgets the expired ones, then a tenth of the rest: those that have used least of their limit first, then those closest to expiring. The login throttle has a limiter of its own, so route limits and module code cannot push its counters out, and the `RateLimiter` service cannot reach them. This raises the price of a flood rather than ending it: roughly 13,000 client networks making failed logins can still fill the login limiter with used-up counters.
 
 The client address is `ctx.client_ip()`. `X-Forwarded-For` is believed only from `http.trusted_proxies` (addresses or CIDR blocks), read from the right as LPHP reads it.

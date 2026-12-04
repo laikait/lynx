@@ -5,7 +5,7 @@
 //!   request, so suspending it takes effect at once.
 //! - Nothing is looked up until something asks who the request is.
 //! - Every failed login is the same failure.
-//! - Password guessing is limited.
+//! - Password guessing is limited, without shutting out a browser known to the account.
 //! - What somebody may do comes from the roles their account holds.
 
 mod access;
@@ -15,7 +15,7 @@ mod throttle;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use lynx_core::{BoxFuture, Error, HookKey, Hooks, RequestContext, Result};
-use lynx_security::{CsrfExempt, RateLimiter};
+use lynx_security::{CsrfExempt, KnownDevices, RateLimiter};
 use lynx_session::Sessions;
 use serde::Serialize;
 
@@ -121,6 +121,7 @@ pub struct Auth {
     hooks: Arc<Hooks>,
     // None when `auth.throttle.enabled` is false.
     throttle: Option<(Throttle, Arc<RateLimiter>)>,
+    devices: Arc<KnownDevices>,
 }
 
 impl Auth {
@@ -130,6 +131,7 @@ impl Auth {
         passwords: Arc<Passwords>,
         hooks: Arc<Hooks>,
         throttle: Option<(Throttle, Arc<RateLimiter>)>,
+        devices: Arc<KnownDevices>,
     ) -> Self {
         Self {
             users,
@@ -137,6 +139,7 @@ impl Auth {
             passwords,
             hooks,
             throttle,
+            devices,
         }
     }
 
@@ -196,7 +199,9 @@ impl Auth {
 
     /// `attempt` without the logging in, for a second step before `login`.
     ///
-    /// Failures are counted per login and client address (see `Throttle`). Past a
+    /// Failures are counted per login and client address (see `Throttle`), and for
+    /// a browser that has known the password before, apart from everybody else's
+    /// (see `KnownDevices`). Past a
     /// limit the password is not looked at and the result is `Error::Throttled`,
     /// so a right guess there says no more than a wrong one.
     pub async fn verify(&self, ctx: &RequestContext, login: &str, password: &str) -> Result<Option<Account>> {
@@ -204,7 +209,8 @@ impl Auth {
         // be looked at; given back unless this one turns out to be a failure.
         let reserved = match &self.throttle {
             Some((throttle, limiter)) => {
-                let keys = throttle.keys(login, ctx.client_ip());
+                let device = self.devices.presented(ctx, login);
+                let keys = throttle.keys(login, ctx.client_ip(), device.as_deref());
                 if let Err(refused) = limiter.take(&keys.limits()) {
                     let name = keys.name(refused.index).to_owned();
                     self.hooks.fire(AUTH_THROTTLED, ctx, &name).await?;
@@ -230,6 +236,7 @@ impl Auth {
             self.hooks.fire(AUTH_FAILED, ctx, &login.to_owned()).await?;
             return Ok(None);
         };
+        self.devices.remember(ctx, login)?;
         // The one moment the password is at hand.
         if account
             .password_hash

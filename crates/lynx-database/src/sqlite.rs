@@ -21,7 +21,13 @@ impl Sqlite {
         let memory = url.contains(":memory:");
         let mut pool = SqlitePoolOptions::new().max_connections(if memory { 1 } else { max_connections });
         if memory {
-            pool = pool.min_connections(1).idle_timeout(None).max_lifetime(None);
+            pool = pool
+                .min_connections(1)
+                .idle_timeout(None)
+                .max_lifetime(None)
+                // A query dropped while the pool was still checking the connection
+                // would close it, and the database with it.
+                .test_before_acquire(false);
         }
         Ok(Self {
             pool: pool.connect_lazy_with(options),

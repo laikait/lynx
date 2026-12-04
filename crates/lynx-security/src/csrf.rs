@@ -15,7 +15,7 @@ use lynx_http::{Cookie, Cookies, Method, Request, Response, header};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
-use crate::key::{KEY_BYTES, random, read_key};
+use crate::key::{KEY_BYTES, mac, random};
 
 /// The form field that carries the token.
 pub const CSRF_FIELD: &str = "_token";
@@ -44,7 +44,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -52,11 +52,6 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|at| u8::from_str_radix(&text[at..at + 2], 16).ok())
         .collect()
-}
-
-fn mac(key: &str) -> Result<Hmac<Sha256>> {
-    let bytes = read_key("security.key", key)?;
-    Hmac::new_from_slice(&bytes).map_err(|_| Error::boot("security.key cannot be used"))
 }
 
 // The host name in `host`, `host:port` or `[v6]:port`.

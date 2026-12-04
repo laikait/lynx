@@ -23,7 +23,7 @@ pub use lynx_migration::{Migration, Migrator, Seeder, seed};
 pub use lynx_module::{Booted, Embedded, Engine, ModuleContext};
 pub use lynx_routing::Urls;
 pub use lynx_schema::{Boolean, Field, Float, Integer, List, Object, Schema, Text};
-pub use lynx_security::{CSRF_FIELD, Csrf, CsrfExempt, Encrypter, Limit, RateLimiter, generate_key};
+pub use lynx_security::{CSRF_FIELD, Csrf, CsrfExempt, Encrypter, KnownDevices, Limit, RateLimiter, generate_key};
 pub use lynx_session::{Session, Sessions};
 pub use lynx_template::Views;
 pub use run::run;

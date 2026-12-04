@@ -1,5 +1,7 @@
 //! Pagination and typed reads against a real database.
 
+use std::task::Poll;
+
 use lynx::{Config, Database, Engine, Error, Executor, Method, Query, Request, StatusCode, Value};
 use serde::Deserialize;
 
@@ -190,5 +192,29 @@ async fn the_notes_page_is_paginated() {
         assert_eq!(response.status, StatusCode::OK);
         let body = String::from_utf8_lossy(&response.body);
         assert!(body.contains(shown), "{target}: {body}");
+    }
+}
+
+// A request that is cut off drops its query wherever it happens to be.
+#[tokio::test]
+async fn an_abandoned_query_does_not_lose_an_in_memory_database() {
+    let db = items(3).await;
+    for polls in 0..8 {
+        let mut other = db.clone();
+        let mut query = Box::pin(async move { Query::table("items").count(&mut other).await });
+        let mut left = polls;
+        std::future::poll_fn(|context| {
+            if query.as_mut().poll(context).is_ready() || left == 0 {
+                return Poll::Ready(());
+            }
+            left -= 1;
+            Poll::Pending
+        })
+        .await;
+        drop(query);
+
+        let mut db = db.clone();
+        let count = Query::table("items").count(&mut db).await;
+        assert_eq!(count.unwrap(), 3, "dropped after {polls} polls");
     }
 }

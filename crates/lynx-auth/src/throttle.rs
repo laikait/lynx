@@ -15,6 +15,9 @@ pub struct Throttle {
     /// Many addresses guessing one account. Loose, because somebody could use it
     /// to lock another person out.
     per_login: Limit,
+    /// One known device guessing one account, from anywhere. It stands in for
+    /// `per_login`, so that others cannot use that to shut the owner out.
+    per_device: Limit,
 }
 
 impl Throttle {
@@ -38,13 +41,19 @@ impl Throttle {
             per_login_ip: limit("per_login_ip", "5/15m")?,
             per_ip: limit("per_ip", "30/15m")?,
             per_login: limit("per_login", "100/1h")?,
+            per_device: limit("per_device", "5/15m")?,
         }))
     }
 
-    // Without a client address, as in a command, only the per-login limit applies.
-    pub(crate) fn keys(&self, login: &str, address: Option<IpAddr>) -> Keys {
+    // Without a client address, as in a command, only the first limit applies.
+    // `device` is the id of a browser known for this login.
+    pub(crate) fn keys(&self, login: &str, address: Option<IpAddr>, device: Option<&str>) -> Keys {
         let who = login.trim().to_lowercase();
-        let mut keys = vec![("per_login", format!("login:{who}"), self.per_login)];
+        let first = match device {
+            Some(id) => ("per_device", format!("login-device:{id}|{who}"), self.per_device),
+            None => ("per_login", format!("login:{who}"), self.per_login),
+        };
+        let mut keys = vec![first];
         if address.is_some() {
             let from = client_key(address);
             // The address goes first: it cannot hold the separator, a login can.
@@ -69,7 +78,7 @@ impl Keys {
 
     pub(crate) fn succeeded(&self, limiter: &RateLimiter) {
         for (name, key, _) in &self.0 {
-            if *name == "per_login_ip" {
+            if *name == "per_login_ip" || *name == "per_device" {
                 limiter.clear(key);
             } else {
                 limiter.give_back(key);

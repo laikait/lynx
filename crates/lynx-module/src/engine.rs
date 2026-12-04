@@ -9,7 +9,7 @@ use lynx_database::Connections;
 use lynx_http::{HttpApp, RESPONSE_INSTANCE, Response, SecurityHeaders, TrustedProxies};
 use lynx_migration::{Migration, Owned, Seeder};
 use lynx_routing::{Router, Urls};
-use lynx_security::{Csrf, CsrfExempt, Encrypter, RateLimiter, client_key};
+use lynx_security::{Csrf, CsrfExempt, Encrypter, KnownDevices, RateLimiter, client_key};
 use lynx_session::Sessions;
 use lynx_template::{Slots, Views};
 
@@ -152,6 +152,8 @@ impl Engine {
         let proxies = TrustedProxies::parse(&config.strings("http.trusted_proxies"))?;
         let throttle = Throttle::from_config(&config)?;
         let headers = SecurityHeaders::from_config(&config)?;
+        let devices = Arc::new(KnownDevices::from_config(&config)?);
+        builder.shared(devices.clone());
         let users = user_provider(&contexts)?;
         builder.singleton(move |b| {
             let users = match users {
@@ -164,6 +166,7 @@ impl Engine {
                 b.get::<Passwords>()?,
                 b.get::<Hooks>()?,
                 throttle.map(|throttle| (throttle, login_limiter.clone())),
+                b.get::<KnownDevices>()?,
             ))
         });
         let access = access(&mut contexts)?;
@@ -252,6 +255,10 @@ impl Engine {
                 async move { sessions.commit(&ctx, response).await }
             },
         )?;
+
+        filters.add(RESPONSE_INSTANCE, i32::MAX, ENGINE, move |ctx, response| {
+            devices.commit(ctx, response)
+        })?;
 
         // Boot: hooks are immutable now, so services may hold them.
         let hooks = Arc::new(hooks);

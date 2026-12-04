@@ -2,7 +2,9 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use hmac::{Hmac, Mac};
 use lynx_core::{Error, Result};
+use sha2::Sha256;
 
 const KEY_PREFIX: &str = "base64:";
 pub(crate) const KEY_BYTES: usize = 32;
@@ -30,4 +32,10 @@ pub(crate) fn read_key(setting: &str, text: &str) -> Result<Vec<u8>> {
         )));
     }
     Ok(bytes)
+}
+
+/// For signing with `security.key`. Each use signs its own purpose first.
+pub(crate) fn mac(key: &str) -> Result<Hmac<Sha256>> {
+    let bytes = read_key("security.key", key)?;
+    Hmac::new_from_slice(&bytes).map_err(|_| Error::boot("security.key cannot be used"))
 }

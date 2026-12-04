@@ -31,6 +31,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 name = "app"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "lynx",
  "module-accounts",
  "module-notes",
@@ -1015,6 +1016,7 @@ dependencies = [
  "lynx-http",
  "lynx-routing",
  "lynx-session",
+ "serde_json",
  "sha2 0.10.9",
  "subtle",
 ]
