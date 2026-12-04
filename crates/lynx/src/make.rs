@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use lynx_core::{Error, Result};
+use lynx_http::ASSET_PREFIX;
 
 const MANIFEST: &str = r#"[package]
 name = "module-{slug}"
@@ -67,6 +68,9 @@ pub(crate) fn module(base: &Path, name: &str, taken: &Taken) -> Result<Vec<Strin
     let slug = slug(name)?;
     let path = format!("/{slug}");
     let route = format!("{slug}.index");
+    if path == ASSET_PREFIX {
+        return Err(Error::internal(format!("paths below {path} are for published files")));
+    }
     if name == "Engine" || taken.modules.iter().any(|m| m.eq_ignore_ascii_case(name)) {
         return Err(Error::internal(format!("there is already a module called {name}")));
     }

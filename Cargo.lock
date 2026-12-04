@@ -870,6 +870,7 @@ name = "lynx"
 version = "0.1.0"
 dependencies = [
  "http",
+ "lynx-asset",
  "lynx-auth",
  "lynx-console",
  "lynx-core",
@@ -887,6 +888,20 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "lynx-asset"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "lynx-core",
+ "lynx-http",
+ "percent-encoding",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
 ]
 
 [[package]]
@@ -969,6 +984,7 @@ dependencies = [
 name = "lynx-module"
 version = "0.1.0"
 dependencies = [
+ "lynx-asset",
  "lynx-auth",
  "lynx-console",
  "lynx-core",

@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lynx_asset::Assets;
 use lynx_auth::Authorizer;
 use lynx_console::{Commands, Input};
 use lynx_core::{Config, Error, Result, Services};
@@ -63,7 +64,8 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Command
         let keys: Vec<&str> = keys.split(',').map(str::trim).filter(|k| !k.is_empty()).collect();
         config.set("security.previous_keys", keys);
     }
-    let booted = install(Engine::new(config, base.join("templates"))).boot()?;
+    let engine = Engine::new(config, base.join("templates")).public(base.join("public/assets"));
+    let booted = install(engine).boot()?;
     let services = booted.services.clone();
     let commands = with_builtins(booted, base)?;
     commands.check(&services)?;
@@ -251,6 +253,13 @@ fn with_builtins(booted: Booted, base: &Path) -> Result<Commands> {
             }
         })?
         .describe("List routes.");
+
+    commands
+        .add("asset:list", ENGINE, |_: Input, assets: Arc<Assets>| async move {
+            assets.list().iter().for_each(|path| println!("{path}"));
+            Ok(())
+        })?
+        .describe("List published files.");
 
     let authorizer = services.get::<Authorizer>()?;
     commands

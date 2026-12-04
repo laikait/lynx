@@ -12,6 +12,12 @@ use crate::{Cookies, Request, Response, SecurityHeaders, TrustedProxies};
 
 pub type Handler = Bound<Request, Result<Response>>;
 
+/// The paths below this belong to published files, not to routes.
+pub const ASSET_PREFIX: &str = "/assets";
+
+/// Answers every request under [`ASSET_PREFIX`].
+pub type Files = Box<dyn Fn(Request) -> BoxFuture<'static, Response> + Send + Sync>;
+
 /// Looks at a request once its route is known and before anything handles it.
 /// An error refuses the request. A check that has to wait for something returns
 /// the rest of its work, so that routes without one allocate nothing.
@@ -69,6 +75,7 @@ pub struct HttpApp {
     guard: Option<Guard>,
     proxies: TrustedProxies,
     headers: SecurityHeaders,
+    files: Option<Files>,
 }
 
 impl HttpApp {
@@ -80,6 +87,7 @@ impl HttpApp {
             guard: None,
             proxies: TrustedProxies::default(),
             headers: SecurityHeaders::default(),
+            files: None,
         }
     }
 
@@ -96,6 +104,13 @@ impl HttpApp {
 
     pub fn sending(mut self, headers: SecurityHeaders) -> Self {
         self.headers = headers;
+        self
+    }
+
+    /// Static files. Their requests reach no route, hook, filter or guard, so no
+    /// session is read and no module takes part; security headers still apply.
+    pub fn publishing(mut self, files: Files) -> Self {
+        self.files = Some(files);
         self
     }
 
@@ -117,11 +132,22 @@ impl HttpApp {
             ctx.set_client_ip(self.proxies.client(peer, &request.headers));
             secure = self.proxies.https(peer, &request.headers);
         }
+        let head = request.method == Method::HEAD;
+        if let Some(files) = &self.files
+            && is_asset(&request.path)
+        {
+            let json = request.wants_json();
+            let response = AssertUnwindSafe(files(request)).catch_unwind().await;
+            let response = response.unwrap_or_else(|_| {
+                tracing::error!(request = ctx.id(), "serving a file panicked");
+                document(500, "Internal Server Error", json)
+            });
+            return self.finished(response, secure, head);
+        }
         if request.headers.contains_key(http::header::COOKIE) {
             ctx.insert(Cookies::parse(&request.headers));
         }
         let json = request.wants_json();
-        let head = request.method == Method::HEAD;
         // Only worth keeping if something will look at a failure.
         let page = self
             .filters
@@ -141,18 +167,26 @@ impl HttpApp {
             Err(_) => self.failed(&ctx, Error::internal("a handler panicked"), json).await,
         };
 
-        let mut response = match self.filters.apply(RESPONSE_INSTANCE, &ctx, response).await {
+        let response = match self.filters.apply(RESPONSE_INSTANCE, &ctx, response).await {
             Ok(response) => response,
             Err(error) => {
                 tracing::error!(request = ctx.id(), %error, "response filter failed");
                 document(500, "Internal Server Error", json)
             }
         };
+        self.finished(response, secure, head)
+    }
+
+    // What is done to every response on its way out.
+    fn finished(&self, mut response: Response, secure: bool, head: bool) -> Response {
         self.headers.apply(&mut response.headers, secure);
         if head {
-            response
-                .headers
-                .insert(http::header::CONTENT_LENGTH, response.body.len().into());
+            // A 304 has no body to give the length of.
+            if response.status != StatusCode::NOT_MODIFIED {
+                response
+                    .headers
+                    .insert(http::header::CONTENT_LENGTH, response.body.len().into());
+            }
             response.body = Default::default();
         }
         response
@@ -252,6 +286,11 @@ impl HttpApp {
             }
         }
     }
+}
+
+fn is_asset(path: &str) -> bool {
+    path.strip_prefix(ASSET_PREFIX)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 // A 400 that says what is wrong with each field.

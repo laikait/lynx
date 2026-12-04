@@ -1,5 +1,6 @@
 {% extends "layout" %}
 {% block title %}Notes{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ asset("@Notes/css/notes.css") }}">{% endblock %}
 {% block content %}
 <h1>Notes</h1>
 {% if status %}<p role="status">{{ status }}</p>{% endif %}
@@ -12,7 +13,7 @@
 {% else %}
 <p><a href="/login?next=/notes">Log in</a> to add a note.</p>
 {% endif %}
-<ul>
+<ul class="notes">
 {% for note in notes.items %}
 <li><a href="{{ url("notes.show", id=note.id) }}">{{ note.title }}</a></li>
 {% else %}

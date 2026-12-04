@@ -40,6 +40,7 @@ pub struct Embedded {
     pub migrations: Vec<(&'static str, Migration)>,
     pub seeders: Vec<(&'static str, Seeder)>,
     pub templates: Vec<(&'static str, &'static str)>,
+    pub assets: Vec<(&'static str, &'static [u8])>,
 }
 
 /// Everything a module declares. Nothing takes effect until the engine registers it.

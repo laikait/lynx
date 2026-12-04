@@ -13,8 +13,8 @@ pub use headers::SecurityHeaders;
 pub use http::{Method, header};
 pub use message::{Request, Response};
 pub use pipeline::{
-    DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, Guard, Handler, HttpApp, PageRequest, Pending, REQUEST_FAILED,
-    REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, RequestInfo,
+    ASSET_PREFIX, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, Files, Guard, Handler, HttpApp, PageRequest,
+    Pending, REQUEST_FAILED, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, RequestInfo,
 };
 pub use proxy::TrustedProxies;
 pub use server::{ServerOptions, serve};

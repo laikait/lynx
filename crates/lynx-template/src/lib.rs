@@ -72,6 +72,12 @@ const CSRF_TOKEN: &str = "csrf_token";
 /// Builds the path of a named route from `(parameter, value)` pairs.
 pub type Linker = dyn Fn(&str, &[(&str, &str)]) -> Result<String> + Send + Sync;
 
+/// The URL of an application or module file.
+pub type AssetLinker = dyn Fn(&str) -> Result<String> + Send + Sync;
+
+/// The URL of a file of the templates, or of the theme named.
+pub type TemplateAssetLinker = dyn Fn(Option<&str>, &str) -> Result<String> + Send + Sync;
+
 /// One compiled environment per theme, so a theme's layout is never cached for another.
 pub struct Views {
     default: Environment<'static>,
@@ -107,6 +113,14 @@ impl Views {
     pub fn link_with(&mut self, linker: Arc<Linker>) {
         for environment in std::iter::once(&mut self.default).chain(self.themes.values_mut()) {
             add_url(environment, linker.clone());
+        }
+    }
+
+    /// Gives templates `asset("css/app.css")` and
+    /// `template_asset("css/site.css", theme="dark")`.
+    pub fn link_assets(&mut self, asset: Arc<AssetLinker>, template: Arc<TemplateAssetLinker>) {
+        for environment in std::iter::once(&mut self.default).chain(self.themes.values_mut()) {
+            add_assets(environment, asset.clone(), template.clone());
         }
     }
 
@@ -324,11 +338,32 @@ fn add_url(environment: &mut Environment<'static>, linker: Arc<Linker>) {
             let values: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let url = linker(&name, &values)
                 .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))?;
-            // Escaped here, so that the slashes stay readable.
-            let url = url.replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#x27;");
-            Ok(Value::from_safe_string(url.replace('<', "&lt;").replace('>', "&gt;")))
+            Ok(safe_url(url))
         },
     );
+}
+
+fn add_assets(environment: &mut Environment<'static>, asset: Arc<AssetLinker>, template: Arc<TemplateAssetLinker>) {
+    environment.add_function("asset", move |name: String| linked(asset(&name)));
+    environment.add_function(
+        "template_asset",
+        move |path: String, passed: Kwargs| -> std::result::Result<Value, minijinja::Error> {
+            let theme: Option<String> = passed.get("theme")?;
+            passed.assert_all_used()?;
+            linked(template(theme.as_deref(), &path))
+        },
+    );
+}
+
+fn linked(url: Result<String>) -> std::result::Result<Value, minijinja::Error> {
+    url.map(safe_url)
+        .map_err(|e| minijinja::Error::new(ErrorKind::InvalidOperation, e.to_string()))
+}
+
+// Escaped here, so that the slashes stay readable.
+fn safe_url(url: String) -> Value {
+    let url = url.replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#x27;");
+    Value::from_safe_string(url.replace('<', "&lt;").replace('>', "&gt;"))
 }
 
 fn is_plain(name: &str) -> bool {

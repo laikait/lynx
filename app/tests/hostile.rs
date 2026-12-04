@@ -339,7 +339,18 @@ async fn hostile_requests_are_never_a_server_error() {
         "GET", "POST", "POST", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "BREW",
     ];
     let booted = boot().await;
-    let paths: Vec<String> = booted.http.router().routes().iter().map(|r| r.path.clone()).collect();
+    let mut paths: Vec<String> = booted.http.router().routes().iter().map(|r| r.path.clone()).collect();
+    // Published files have no routes.
+    paths.extend(
+        [
+            "/assets/template/css/site.css",
+            "/assets/template/css/{name}",
+            "/assets/template/{a}/{b}/{c}",
+            "/assets/module/Notes/css/{name}",
+            "/assets/{kind}/{name}",
+        ]
+        .map(str::to_owned),
+    );
     let (mut cookie, mut token) = logged_in(&booted).await;
     let mut random = Random::seeded(0);
     let mut seen = BTreeSet::new();
@@ -376,6 +387,7 @@ async fn hostile_requests_are_never_a_server_error() {
             "host",
             "x-forwarded-for",
             "x-forwarded-proto",
+            "if-none-match",
             "cookie",
         ] {
             if random.one_in(5) {

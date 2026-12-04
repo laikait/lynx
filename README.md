@@ -45,9 +45,10 @@ cargo fmt --all --check
 | Folder | Holds |
 |---|---|
 | `crates/` | The framework |
-| `modules/` | One crate per module: code, `Database/`, `Templates/` |
+| `modules/` | One crate per module: code, `Database/`, `Templates/`, `assets/` |
 | `app/` | The application and its list of modules |
-| `templates/` | Site layout and overrides |
+| `templates/` | Site layout and overrides, and their `assets/` |
+| `public/assets/` | The application's own static files (create it when needed) |
 | `config/` | TOML settings; `config/database.toml` becomes `database.*` |
 | `benchmarks/` | Benchmark servers, `run.py` and reports |
 
@@ -72,6 +73,17 @@ The application refuses to start if one is not registered.
 Link to a page by its route's name, so that changing a path breaks nothing. Templates write `{{ url("notes.show", id=note.id) }}`; a handler takes `urls: Arc<Urls>` and calls `urls.to("notes.index", &[])?`. Values the path does not declare become the query string, and `request.page_number()` reads `?page=`.
 
 A row that breaks a unique column is `Error::Duplicate`: match it to say so in your own words, or leave it to be a 409. To check a value you already hold against a schema, call `SCHEMA.check(&value)?`.
+
+Link to a stylesheet, script, image or font through a function, so that its URL changes when its contents do and browsers fetch it again:
+
+| File | Served below | In a template |
+|---|---|---|
+| `public/assets/css/app.css` | `/assets/core/` | `{{ asset("css/app.css") }}` |
+| `modules/Notes/assets/css/notes.css` | `/assets/module/Notes/` | `{{ asset("@Notes/css/notes.css") }}` |
+| `templates/assets/css/site.css` | `/assets/template/` | `{{ template_asset("css/site.css") }}` |
+| `templates/dark/assets/css/site.css` | `/assets/template/dark/` | `{{ template_asset("css/site.css", theme="dark") }}` |
+
+A module's files are compiled into the application, so build again after changing one; the others are read from disk. Only listed types are served (stylesheets, scripts, images, fonts, documents, audio and video, never HTML), up to 16 MiB each, and nothing whose name starts with a dot. `asset:list` shows what is published. In a handler, take `assets: Arc<Assets>`. Anybody may fetch these files: put a file that needs a login behind a route.
 
 To put a block on every page that uses the layout, use `m.slot_with("layout.sidebar", "@Notes/sidebar", 20, sidebar)`, where `sidebar` returns the partial's data. Templates print a slot with `{{ slot("layout.sidebar") }}`; they cannot filter or test what it returns.
 

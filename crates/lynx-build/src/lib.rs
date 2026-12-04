@@ -1,5 +1,5 @@
-//! Called from a module's `build.rs`. Finds the module's migrations, seeders and
-//! templates and embeds them, so that adding the file is enough.
+//! Called from a module's `build.rs`. Finds the module's migrations, seeders,
+//! templates and assets and embeds them, so that adding the file is enough.
 
 use std::env;
 use std::fmt::Write as _;
@@ -39,21 +39,32 @@ pub fn module() {
         writeln!(templates, "        ({name:?}, include_str!({:?})),", slashed(&path)).unwrap();
     }
 
+    let mut assets = String::new();
+    for (name, path) in published(&root.join("assets")) {
+        writeln!(
+            assets,
+            "        ({name:?}, include_bytes!({:?}).as_slice()),",
+            slashed(&path)
+        )
+        .unwrap();
+    }
+
     let code = format!(
         "{modules}\npub fn embedded() -> ::lynx::Embedded {{\n    ::lynx::Embedded {{\n        \
          migrations: vec![\n{migrations}        ],\n        seeders: vec![\n{seeders}        ],\n        \
-         templates: vec![\n{templates}        ],\n    }}\n}}\n"
+         templates: vec![\n{templates}        ],\n        \
+         assets: vec![\n{assets}        ],\n    }}\n}}\n"
     );
     fs::write(out.join("embedded.rs"), code).expect("write embedded.rs");
 
     println!("cargo::rerun-if-changed=build.rs");
     // A missing directory is watched through its parent, so creating it is noticed.
-    for directory in ["Database", "Templates"] {
+    for directory in ["Database", "Templates", "assets"] {
         if !root.join(directory).exists() {
             println!("cargo::rerun-if-changed={}", root.display());
         }
     }
-    for directory in ["Database", "Templates"] {
+    for directory in ["Database", "Templates", "assets"] {
         watch(&root.join(directory));
     }
 }
@@ -93,6 +104,31 @@ fn files(directory: &Path, extension: &str) -> Vec<(String, PathBuf)> {
     }
     let mut found = Vec::new();
     walk(directory, directory, extension, &mut found);
+    found.sort();
+    found
+}
+
+/// Every file under `directory` as `(name with its extension; path)`, leaving out
+/// files and folders whose name starts with a dot: none of those is ever served.
+fn published(directory: &Path) -> Vec<(String, PathBuf)> {
+    fn walk(base: &Path, directory: &Path, found: &mut Vec<(String, PathBuf)>) {
+        let Ok(entries) = fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.expect("readable directory").path();
+            if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+                continue;
+            }
+            if path.is_dir() {
+                walk(base, &path, found);
+            } else {
+                found.push((slashed(path.strip_prefix(base).expect("under base")), path));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(directory, directory, &mut found);
     found.sort();
     found
 }

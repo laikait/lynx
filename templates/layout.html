@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}LYNX{% endblock %}</title>
+<link rel="stylesheet" href="{{ template_asset("css/site.css") }}">
+{% block head %}{% endblock %}
 </head>
 <body>
 <main>{% block content %}{% endblock %}</main>

@@ -1,0 +1,17 @@
+[package]
+name = "lynx-asset"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lynx-core.workspace = true
+lynx-http.workspace = true
+bytes.workspace = true
+http.workspace = true
+percent-encoding.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true

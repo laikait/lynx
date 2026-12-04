@@ -443,6 +443,23 @@ A client slow to read its response is given up on. Once a write has had to wait,
 
 As in LPHP, the last declaration of a method and path wins. Unlike it, one that drops the login requirement, a capability, the CSRF check or the rate limit of the route it replaces stops the boot.
 
+### Static files
+
+`lynx-asset` publishes four namespaces under `/assets/`, as LPHP does: `core` (`public/assets/`), `template` (`templates/assets/`), `template/<theme>` for each theme in `templates.themes`, and `module/<Module>`. `Shared` publishes nothing, and neither does a disabled module. A name is served only if every part of it starts with a letter, digit or `_` and holds only those, `.` and `-`; its extension is in LPHP's list of types; and, on disk, its canonical path is inside the folder. Every refusal is the same 404.
+
+An asset request is answered before routing: no session, CSRF check, rate limit, hook or filter, so no module takes part. It still gets the security headers, and an SVG a policy that stops it running script. A route below `/assets/` stops the boot.
+
+A URL carries `?v=` and a hash of the contents, and is then cached as immutable for a year; without it the browser revalidates by ETag. A bundler's `manifest.json` in a published folder wins over `?v=`. Outside production, a template naming a file that is not there fails to render. Settings are `assets.url` (a prefix such as a CDN's origin; a CDN also has to be allowed by the Content-Security-Policy), `versioning` (`content` or `none`), `manifests`, `max_age` and `max_bytes`.
+
+Differences from LPHP:
+
+- A module's `assets/` are compiled into the binary, like its templates.
+- A file is read whole and kept in memory until its size or modification time changes, instead of being streamed. So there is a size limit, `max_bytes` (16 MiB), and memory use can reach the total size of the published files. As in LPHP, a change that keeps both is missed (here, until a restart).
+- The ETag is the hash of the contents, and there is no `Last-Modified`.
+- There is no `modified` versioning, no debug text in a 404 and no `asset.response` filter.
+
+On Windows a name reaches its file in any case of letters, as the filesystem does.
+
 ### Not built
 
 | Area | Missing |
@@ -450,7 +467,7 @@ As in LPHP, the last declaration of a method and path wins. Unlike it, one that 
 | Security | Database-managed roles, guest roles, API tokens, password reset, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | Drivers other than SQLite; savepoints, isolation levels, retries; joins, grouping, aggregates other than a count, upsert; foreign keys and `alter` in the schema builder; capability table |
 | Migrations | `--pretend` for seeders; a lock for databases that need one |
-| HTTP | TLS, `X-Forwarded-Host`, base path, files, multipart, streaming, assets, maintenance mode, request id headers |
+| HTTP | TLS, `X-Forwarded-Host`, base path, file uploads, multipart, streaming and byte ranges, maintenance mode, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |

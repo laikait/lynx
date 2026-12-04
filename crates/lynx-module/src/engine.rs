@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use lynx_asset::Assets;
 use lynx_auth::{Access, Auth, Authorizer, NoUsers, Passwords, Role, Throttle};
 use lynx_console::Commands;
 use lynx_core::{Config, Error, Filters, Hooks, RequestContext, Result, ServiceBuilder, Services};
 use lynx_database::Connections;
-use lynx_http::{HttpApp, RESPONSE_INSTANCE, Response, SecurityHeaders, TrustedProxies};
+use lynx_http::{ASSET_PREFIX, HttpApp, RESPONSE_INSTANCE, Response, SecurityHeaders, TrustedProxies};
 use lynx_migration::{Migration, Owned, Seeder};
 use lynx_routing::{Router, Urls};
 use lynx_security::{Csrf, CsrfExempt, Encrypter, KnownDevices, RateLimiter, client_key};
@@ -24,6 +25,7 @@ const ENGINE: &str = "Engine";
 pub struct Engine {
     config: Config,
     templates: PathBuf,
+    public: Option<PathBuf>,
     modules: Vec<(&'static str, Declare)>,
 }
 
@@ -50,8 +52,15 @@ impl Engine {
         Self {
             config,
             templates: templates.into(),
+            public: None,
             modules: Vec::new(),
         }
+    }
+
+    /// The folder of the application's own files, served below `/assets/core/`.
+    pub fn public(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.public = Some(folder.into());
+        self
     }
 
     /// `id` is the module's folder name.
@@ -64,6 +73,7 @@ impl Engine {
         let Self {
             mut config,
             templates,
+            public,
             modules,
         } = self;
         let disabled = config.strings("modules.disabled");
@@ -114,9 +124,14 @@ impl Engine {
             item: lynx_session::MIGRATION,
         }];
         let mut seeders = Vec::new();
+        let mut assets = Vec::new();
         for context in &mut contexts {
             let module = context.id;
             let embedded = std::mem::take(&mut context.embedded);
+            // Shared has no name of its own that a URL could use.
+            if module != SHARED {
+                assets.push((module, embedded.assets));
+            }
             for (name, source) in embedded.templates {
                 embedded_templates.insert(format!("{module}/{name}"), source);
             }
@@ -188,6 +203,19 @@ impl Engine {
             }
         }
 
+        if let Some(route) = routes.iter().find(|r| {
+            let rest = r.path.strip_prefix(ASSET_PREFIX);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        }) {
+            return Err(Error::boot(format!(
+                "route {} {} (module {}): paths below {ASSET_PREFIX} are for published files",
+                route.method, route.path, route.module
+            )));
+        }
+
+        let assets = Arc::new(Assets::new(&config, public, templates.clone(), assets)?);
+        builder.shared(assets.clone());
+
         let mut slots = Slots::default();
         for context in &mut contexts {
             for d in context.slots.drain(..) {
@@ -203,6 +231,11 @@ impl Engine {
         let urls = Arc::new(Urls::new(&routes));
         builder.shared(urls.clone());
         views.link_with(Arc::new(move |name, values| urls.to(name, values)));
+        let (own, themed) = (assets.clone(), assets.clone());
+        views.link_assets(
+            Arc::new(move |name| own.url(name)),
+            Arc::new(move |theme, path| themed.template_url(theme, path)),
+        );
         let tokens = csrf.clone();
         views.provide("csrf_token", Box::new(move |ctx| tokens.token(ctx)));
         let views = Arc::new(views);
@@ -322,6 +355,16 @@ impl Engine {
                 HttpApp::new(router, hooks, filters)
                     .trusting(proxies)
                     .sending(headers)
+                    .publishing(Box::new(move |request| {
+                        let assets = assets.clone();
+                        Box::pin(async move {
+                            // Files are read on a thread that may wait.
+                            tokio::task::spawn_blocking(move || assets.serve(&request))
+                                .await
+                                // The pipeline turns this into a 500.
+                                .expect("serving a file failed")
+                        })
+                    }))
                     .guarded(Box::new(move |request, route| {
                         // Before CSRF, so that requests it would refuse are counted too.
                         if let Some(Ok(limit)) = &route.rate_limit {

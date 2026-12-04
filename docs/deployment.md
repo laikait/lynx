@@ -18,17 +18,19 @@ cargo build --release --locked -p app
 /opt/lynx/
   app          target/release/app
   config/      your settings
-  templates/   the application's templates
+  templates/   the application's templates and their assets/
+  public/      the application's own static files, if it has any
   system/      the database; the only folder the application writes to
 ```
 
-Module templates and migrations are compiled into the binary. `config/` and `templates/` are read from disk.
+Module templates, assets and migrations are compiled into the binary. `config/`, `templates/` and `public/` are read from disk.
 
 ```bash
 sudo useradd --system --home /opt/lynx --shell /usr/sbin/nologin lynx
 sudo install -d /opt/lynx /etc/lynx
 sudo install -m 755 target/release/app /opt/lynx/app
 sudo cp -r config templates /opt/lynx/
+[ -d public ] && sudo cp -r public /opt/lynx/
 sudo install -d -o lynx -g lynx -m 700 /opt/lynx/system
 ```
 
@@ -162,7 +164,7 @@ server {
 }
 ```
 
-Limit connections per client at the proxy: LYNX only limits their total. LYNX also serves no static files, so let the proxy serve any you have.
+Limit connections per client at the proxy: LYNX only limits their total. LYNX serves static files under `/assets/` itself; the proxy needs no rule for them.
 
 Do not open port 8080 to the network.
 
@@ -184,7 +186,7 @@ sudo -u lynx sqlite3 /opt/lynx/system/app.db ".backup /opt/lynx/system/backup.db
 
 ```bash
 sudo systemctl stop lynx
-# back up the database, then replace app, templates/ and any changed settings
+# back up the database, then replace app, templates/, public/ and any changed settings
 cd /opt/lynx && sudo -u lynx ./app migrate
 sudo systemctl start lynx
 ```

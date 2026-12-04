@@ -24,6 +24,7 @@ lynx-http = { path = "crates/lynx-http" }
 lynx-session = { path = "crates/lynx-session" }
 lynx-security = { path = "crates/lynx-security" }
 lynx-auth = { path = "crates/lynx-auth" }
+lynx-asset = { path = "crates/lynx-asset" }
 
 
 argon2 = "0.6"
