@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use lynx_core::{BoxFuture, Error, Result};
-use lynx_database::{Database, Executor, Query, Tables, Transaction, Value};
+use lynx_database::{Database, Dialect, Executor, Query, Tables, Transaction, Value};
 
 const TABLE: &str = "migrations";
 
@@ -192,7 +192,18 @@ async fn apply(transaction: &mut Transaction, tables: &Tables, id: &str) -> Resu
         true => "and was rolled back",
         false => "and is not recorded, but the changes of structure made before it failed are kept",
     };
-    for statement in tables.statements(transaction.dialect())? {
+    let statements = tables.statements(transaction.dialect())?;
+    // Asked first: on these servers what ran before a refusal would stay.
+    if transaction.dialect() == Dialect::Mysql && tables.renames_columns() {
+        let rows = transaction.fetch("SELECT VERSION() AS \"version\"", Vec::new()).await?;
+        let version = rows.first().map(|row| row.text("version")).transpose()?.unwrap_or("");
+        if !Dialect::renames_columns(version) {
+            return Err(Error::internal(format!(
+                "migration {id} renames a column, which needs MySQL 8.0 or MariaDB 10.5.2: this is {version}"
+            )));
+        }
+    }
+    for statement in statements {
         transaction
             .execute(&statement, Vec::new())
             .await

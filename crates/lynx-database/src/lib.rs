@@ -22,7 +22,7 @@ pub use grammar::Dialect;
 pub use model::{Model, Tracked, delete, find, group_by, index_by, load, reseal, store};
 pub use page::{CursorPage, Page};
 pub use query::Query;
-pub use schema::{Column, Table, Tables};
+pub use schema::{Column, ForeignAction, ForeignKey, Table, Tables};
 pub use value::{Row, Value};
 
 /// Anything statements can run on: a database or an open transaction.

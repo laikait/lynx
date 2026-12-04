@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lynx::{
-    Booted, Config, Connections, Database, Engine, Error, Executor, Method, Migration, Migrator, Owned, Query, Request,
-    StatusCode, Tables, Value, header, seed,
+    Booted, Config, Connections, Database, Engine, Error, Executor, ForeignAction, Method, Migration, Migrator, Owned,
+    Query, Request, StatusCode, Tables, Value, header, seed,
 };
 use module_accounts::Accounts;
 
@@ -385,4 +385,267 @@ async fn text_too_long_for_a_mysql_string_is_the_senders_mistake() {
         assert_eq!(row.text("title").unwrap(), "a \\ ' b\n\té");
         assert_eq!(row.text("empty").unwrap(), "");
     }
+}
+
+fn migration(name: &'static str, item: Migration) -> Owned<Migration> {
+    Owned {
+        module: "Probe",
+        name,
+        item,
+    }
+}
+
+async fn can_rename(db: &mut Database, url: &str) -> bool {
+    if !is_mysql(url) {
+        return true;
+    }
+    let rows = db.fetch("SELECT VERSION() AS \"version\"", Vec::new()).await.unwrap();
+    lynx::Dialect::renames_columns(rows[0].text("version").unwrap())
+}
+
+#[tokio::test]
+async fn a_table_can_be_altered_and_put_back() {
+    fn up(tables: &mut Tables) {
+        tables.alter("items", |t| {
+            t.string("title").default_value("untitled").index();
+            t.big_integer("rank").nullable().unique();
+            t.text("extra").default_value("a \\ ' b\n");
+            t.drop_column("note");
+            t.index(&["active", "score"]);
+        });
+    }
+    fn down(tables: &mut Tables) {
+        tables.alter("items", |t| {
+            t.drop_index(&["title"]);
+            t.drop_unique(&["rank"]);
+            t.drop_index(&["active", "score"]);
+            t.drop_column("title");
+            t.drop_column("rank");
+            t.drop_column("extra");
+            t.text("note").nullable();
+        });
+    }
+    fn rename(tables: &mut Tables) {
+        tables.alter("items", |t| t.rename_column("score", "points"));
+    }
+    for url in databases("alter").await {
+        let mut db = with_items(&url).await;
+        let items = || Query::table("items");
+        items().insert(&mut db, named("old")).await.unwrap();
+        // Run before the change, on the connections that run it after.
+        for _ in 0..8 {
+            items().get(&mut db).await.unwrap();
+        }
+
+        let changes = [migration(
+            "2026_12_04_000002_alter",
+            Migration::new(up).reversible(down),
+        )];
+        let migrator = Migrator::new(db.clone(), &changes);
+        migrator.migrate().await.unwrap();
+        for _ in 0..8 {
+            let row = items().first(&mut db).await.unwrap().unwrap();
+            assert_eq!(row.text("name").unwrap(), "old", "{url}");
+            assert_eq!(row.text("title").unwrap(), "untitled", "{url}");
+            assert_eq!(row.text("extra").unwrap(), "a \\ ' b\n", "{url}");
+            assert_eq!(row.get("rank").unwrap(), &Value::Null);
+            assert!(row.get("note").is_err(), "{url}");
+        }
+
+        items()
+            .filter("name", "=", "old")
+            .update(&mut db, vec![("rank", 1.into())])
+            .await
+            .unwrap();
+        let twice = items()
+            .insert(&mut db, vec![("name", "new".into()), ("rank", 1.into())])
+            .await;
+        assert!(matches!(twice, Err(Error::Duplicate(_))), "{twice:?} on {url}");
+
+        migrator.rollback(1).await.unwrap();
+        for _ in 0..8 {
+            let row = items().first(&mut db).await.unwrap().unwrap();
+            assert!(row.get("note").is_ok() && row.get("title").is_err(), "{url}");
+        }
+
+        let renames = [migration("2026_12_04_000003_rename", Migration::new(rename))];
+        let renamed = Migrator::new(db.clone(), &renames).migrate().await;
+        if can_rename(&mut db, &url).await {
+            renamed.unwrap();
+            let row = items().first(&mut db).await.unwrap().unwrap();
+            assert!(row.get("points").is_ok() && row.get("score").is_err(), "{url}");
+        } else {
+            let error = renamed.unwrap_err().to_string();
+            assert!(error.contains("MariaDB 10.5.2"), "{error}");
+        }
+    }
+}
+
+fn family(tables: &mut Tables) {
+    tables.create("parents", |t| {
+        t.id();
+        t.string("name");
+    });
+    tables.create("children", |t| {
+        t.id();
+        t.big_integer("parent_id");
+        t.big_integer("guardian_id").nullable();
+        t.big_integer("sponsor_id").nullable();
+        t.foreign("parent_id")
+            .references("parents")
+            .on_delete(ForeignAction::Cascade);
+        t.foreign("guardian_id")
+            .references("parents")
+            .on_delete(ForeignAction::SetNull);
+        t.foreign("sponsor_id").references("parents");
+        t.unique(&["parent_id", "guardian_id"]);
+    });
+}
+
+#[tokio::test]
+async fn foreign_keys_hold_and_act() {
+    fn later(tables: &mut Tables) {
+        tables.alter("children", |t| {
+            t.big_integer("mentor_id").nullable();
+            t.foreign("mentor_id")
+                .references("parents")
+                .on_delete(ForeignAction::Restrict);
+        });
+    }
+    for url in databases("foreign").await {
+        let mut db = Database::open(&url, 4).unwrap();
+        let all = [
+            migration("2026_12_04_000004_family", Migration::new(family)),
+            migration("2026_12_04_000005_mentor", Migration::new(later)),
+        ];
+        Migrator::new(db.clone(), &all).migrate().await.unwrap();
+        let parents = || Query::table("parents");
+        let children = || Query::table("children");
+        let one = parents().insert_id(&mut db, named("one")).await.unwrap();
+        let two = parents().insert_id(&mut db, named("two")).await.unwrap();
+        let three = parents().insert_id(&mut db, named("three")).await.unwrap();
+
+        let orphan = children().insert(&mut db, vec![("parent_id", 999.into())]).await;
+        assert!(orphan.is_err(), "{url}");
+        let child = vec![
+            ("parent_id", one.into()),
+            ("guardian_id", two.into()),
+            ("mentor_id", three.into()),
+        ];
+        children().insert(&mut db, child).await.unwrap();
+        children()
+            .insert(&mut db, vec![("parent_id", two.into()), ("sponsor_id", three.into())])
+            .await
+            .unwrap();
+
+        // Pointed at by a sponsor and a mentor.
+        let kept = parents().filter("id", "=", three).delete(&mut db).await;
+        assert!(kept.is_err(), "{url}");
+        children().filter("parent_id", "=", two).delete(&mut db).await.unwrap();
+        let still_a_mentor = parents().filter("id", "=", three).delete(&mut db).await;
+        assert!(still_a_mentor.is_err(), "the key added later holds on {url}");
+
+        parents().filter("id", "=", two).delete(&mut db).await.unwrap();
+        let row = children().first(&mut db).await.unwrap().unwrap();
+        assert_eq!(row.get("guardian_id").unwrap(), &Value::Null, "{url}");
+        parents().filter("id", "=", one).delete(&mut db).await.unwrap();
+        assert!(!children().exists(&mut db).await.unwrap(), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_is_added_to_and_dropped_from_a_column_that_is_there() {
+    fn tables_without(tables: &mut Tables) {
+        tables.create("parents", |t| {
+            t.id();
+            t.string("name");
+        });
+        tables.create("children", |t| {
+            t.id();
+            t.big_integer("parent_id");
+        });
+    }
+    fn add(tables: &mut Tables) {
+        tables.alter("children", |t| {
+            t.string("seen").nullable();
+        });
+        tables.alter("children", |t| {
+            t.foreign("parent_id").references("parents");
+        });
+    }
+    fn remove(tables: &mut Tables) {
+        tables.alter("children", |t| t.drop_foreign("parent_id"));
+    }
+    for url in databases("later").await {
+        let mut db = Database::open(&url, 4).unwrap();
+        let base = migration("2026_12_04_000006_plain", Migration::new(tables_without));
+        let keyed = migration("2026_12_04_000007_key", Migration::new(add).reversible(remove));
+        Migrator::new(db.clone(), &[base]).migrate().await.unwrap();
+        let all = [base, keyed];
+        let migrator = Migrator::new(db.clone(), &all);
+        let child = || vec![("parent_id", 999.into())];
+
+        if url.starts_with("sqlite:") {
+            let error = migrator.migrate().await.unwrap_err().to_string();
+            assert!(error.contains("SQLite cannot add a foreign key"), "{error}");
+            // Refused as a whole: the column before the key was not added.
+            let row = Query::table("children").insert(&mut db, child()).await;
+            row.unwrap();
+            let found = Query::table("children").first(&mut db).await.unwrap().unwrap();
+            assert!(found.get("seen").is_err());
+            continue;
+        }
+        migrator.migrate().await.unwrap();
+        assert!(
+            Query::table("children").insert(&mut db, child()).await.is_err(),
+            "{url}"
+        );
+        migrator.rollback(1).await.unwrap();
+        Query::table("children").insert(&mut db, child()).await.unwrap();
+    }
+}
+
+// A server that is running while `lynx migrate` changes a table under it.
+#[tokio::test]
+async fn queries_go_on_after_another_connection_changes_the_table() {
+    fn widen(tables: &mut Tables) {
+        tables.alter("items", |t| {
+            t.string("title").default_value("untitled");
+        });
+    }
+    fn narrow(tables: &mut Tables) {
+        tables.alter("items", |t| {
+            t.drop_column("title");
+            t.drop_column("note");
+        });
+    }
+    let file = std::env::temp_dir().join(format!("lynx_app_alive-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let mut urls = databases("alive").await;
+    urls[0] = format!("sqlite://{}", file.display().to_string().replace('\\', "/"));
+    for url in urls {
+        let mut server = with_items(&url).await;
+        let items = || Query::table("items");
+        items().insert(&mut server, named("old")).await.unwrap();
+        let command = Database::open(&url, 1).unwrap();
+        let steps = [
+            (migration("2026_12_04_000008_widen", Migration::new(widen)), 6),
+            (migration("2026_12_04_000009_narrow", Migration::new(narrow)), 4),
+        ];
+        for (step, columns) in steps {
+            for _ in 0..8 {
+                items().get(&mut server).await.unwrap();
+            }
+            Migrator::new(command.clone(), &[step]).migrate().await.unwrap();
+            for _ in 0..8 {
+                let row = items().first(&mut server).await.unwrap().unwrap();
+                assert_eq!(row.text("name").unwrap(), "old", "{url}");
+                assert_eq!(row.get("title").is_ok(), columns == 6, "{url}");
+                let mut inside = server.begin().await.unwrap();
+                assert_eq!(items().get(&mut inside).await.unwrap().len(), 1);
+                inside.commit().await.unwrap();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&file);
 }

@@ -58,6 +58,19 @@ impl Dialect {
         self != Dialect::Mysql
     }
 
+    /// Whether a MySQL or MariaDB server of this `VERSION()` has
+    /// `RENAME COLUMN`: MySQL from 8.0, MariaDB from 10.5.2.
+    pub fn renames_columns(version: &str) -> bool {
+        let mut numbers = version
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|part| part.parse::<u32>().unwrap_or(0));
+        let found = [(); 3].map(|()| numbers.next().unwrap_or(0));
+        match version.contains("MariaDB") {
+            true => found >= [10, 5, 2],
+            false => found >= [8, 0, 0],
+        }
+    }
+
     /// The table that records which migrations have run, made if missing.
     pub fn migrations_table(self) -> &'static str {
         match self {
@@ -79,4 +92,19 @@ pub(crate) fn operator(operator: &str) -> Result<&'static str> {
         .into_iter()
         .find(|known| known.eq_ignore_ascii_case(operator))
         .ok_or_else(|| Error::internal(format!("\"{operator}\" is not an allowed operator")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_newer_servers_rename_columns() {
+        for old in ["10.4.32-MariaDB", "10.5.1-MariaDB-log", "5.7.44"] {
+            assert!(!Dialect::renames_columns(old), "{old}");
+        }
+        for new in ["10.5.2-MariaDB", "11.4.2-MariaDB-ubu2404", "8.0.36", "8.4.10"] {
+            assert!(Dialect::renames_columns(new), "{new}");
+        }
+    }
 }

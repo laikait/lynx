@@ -37,10 +37,43 @@ impl Sqlite {
 
 type Statement = sqlx::query::Query<'static, sqlx::Sqlite, SqliteArguments>;
 
+// A connection learns that another has changed a table only when it next runs
+// something, and the driver lists a statement's columns before running it: rows
+// of the old list would be misread, or panic. So what selects with `*` first
+// reads the schema, in the same call, and is never kept. Nothing else can have
+// its columns change under it.
+const REFRESH: &str = "SELECT count(*) FROM sqlite_master;";
+
+fn selects_all(sql: &str) -> bool {
+    sql.contains('*')
+}
+
+async fn rows<'e>(
+    on: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    sql: &str,
+    bindings: Vec<Value>,
+) -> Result<Vec<Row>> {
+    let bound = bindings.len();
+    let refresh = selects_all(sql);
+    let sent = match refresh {
+        true => format!("{REFRESH}{sql}"),
+        false => sql.to_owned(),
+    };
+    let mut rows = statement(&sent, bindings)
+        .fetch_all(on)
+        .await
+        .map_err(|e| failure(sql, bound, e))?;
+    if refresh {
+        // The row of the schema's count, always there.
+        rows.remove(0);
+    }
+    decode(rows)
+}
+
 // SQL here is either written by `grammar`/`schema` or is the application's own
 // raw statement; values only ever arrive as bindings.
 fn statement(sql: &str, bindings: Vec<Value>) -> Statement {
-    let mut query = sqlx::query(AssertSqlSafe(sql.to_owned()));
+    let mut query = sqlx::query(AssertSqlSafe(sql.to_owned())).persistent(!selects_all(sql));
     for value in bindings {
         query = match value {
             Value::Null => query.bind(None::<i64>),
@@ -101,14 +134,7 @@ impl Driver for Sqlite {
     }
 
     fn fetch<'a>(&'a self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>> {
-        Box::pin(async move {
-            let bound = bindings.len();
-            let rows = statement(sql, bindings)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| failure(sql, bound, e))?;
-            decode(rows)
-        })
+        Box::pin(rows(&self.pool, sql, bindings))
     }
 
     fn execute<'a>(&'a self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
@@ -149,14 +175,7 @@ impl Executor for SqliteTransaction {
     }
 
     fn fetch<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>> {
-        Box::pin(async move {
-            let bound = bindings.len();
-            let rows = statement(sql, bindings)
-                .fetch_all(&mut *self.0)
-                .await
-                .map_err(|e| failure(sql, bound, e))?;
-            decode(rows)
-        })
+        Box::pin(rows(&mut *self.0, sql, bindings))
     }
 
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {

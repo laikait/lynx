@@ -129,7 +129,10 @@ fn statement(sql: &str, bindings: Vec<Value>) -> Statement {
     text.push_str("*/ ");
     text.push_str(&numbered(sql));
 
-    let mut query = sqlx::query(AssertSqlSafe(text));
+    // A kept statement that selects with `*` is refused by the server once the
+    // table has changed shape ("cached plan must not change result type"), and
+    // stays refused on that connection. So those are prepared each time.
+    let mut query = sqlx::query(AssertSqlSafe(text)).persistent(!sql.contains('*'));
     for value in bindings {
         query = match value {
             Value::Null => query.bind(Null),

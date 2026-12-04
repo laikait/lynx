@@ -362,7 +362,7 @@ Differences from LPHP:
 
 SQLite, PostgreSQL, and MySQL or MariaDB. The URL chooses: `sqlite:`, `postgres:`, `mysql:` or `mariadb:`. The query builder, models, migrations and sessions are the same on all of them, and statements are written with `?` and name things in "double quotes" on all of them. SQL Server is not supported.
 
-`app/tests/databases.rs` and the session tests run on SQLite, and on the others as well when `LYNX_TEST_POSTGRES_URL` or `LYNX_TEST_MYSQL_URL` names a server. Tried so far: PostgreSQL 18 and MariaDB 10.4. CI is set up to try PostgreSQL 18, MySQL 8.4 and MariaDB 11.4.
+`app/tests/databases.rs` and the session tests run on SQLite, and on the others as well when `LYNX_TEST_POSTGRES_URL` or `LYNX_TEST_MYSQL_URL` names a server. CI runs them on PostgreSQL 18, MySQL 8.4 and MariaDB 11.4; MariaDB 10.4 has been tried by hand.
 
 Migration runs on a server that start together take turns, as in LPHP: a lock is held for the whole run, a second run waits up to ten seconds for it, and each migration is applied once.
 
@@ -378,7 +378,7 @@ On both kinds of server, unlike SQLite:
 - A failed statement ends its transaction. Later statements in it fail, and `commit` returns an error. Catching `Error::Duplicate` and carrying on works only outside a transaction.
 - Text sorts by the database's collation, and `NULL` sorts last, not first.
 - Text cannot hold a zero byte; a value that has one is a 400.
-- A table or column name may be 63 bytes, including the index names made from them. Statements are numbered for it: a `?` in a string, quoted name or comment is left alone, and `??` is one `?`.
+- A table or column name may be 63 bytes. Statements are numbered for it: a `?` in a string, quoted name or comment is left alone, and `??` is one `?`.
 
 **On MySQL and MariaDB:**
 
@@ -390,6 +390,36 @@ On both kinds of server, unlike SQLite:
 - MySQL's default way of checking a password needs an encrypted connection.
 - In your own `CREATE` or `ALTER` statements, MySQL 8 can refuse or change a quoted string inside an expression default if it has a quote, backslash or line break, because of `NO_BACKSLASH_ESCAPES`. `t.text(..).default_value(..)` writes it in hex to avoid this.
 - A table or column name may be 64 bytes.
+
+### Changing tables
+
+As LPHP's: `tables.create`, `tables.alter` and `tables.drop`.
+
+```rust
+tables.create("notes", |t| {
+    t.id();
+    t.big_integer("account_id");
+    t.foreign("account_id").references("accounts").on_delete(ForeignAction::Cascade);
+    t.unique(&["account_id", "id"]);
+});
+tables.alter("notes", |t| {
+    t.string("title").default_value("");
+    t.rename_column("body", "text");
+    t.drop_column("draft");
+});
+```
+
+`alter` has `drop_column`, `rename_column`, `drop_index`, `drop_unique` and `drop_foreign`, and adds with the same methods as `create`. It drops foreign keys, indexes and columns first, then renames, then adds. A migration's statements are all written before the first runs, so what the builder knows a database cannot do is refused with nothing changed.
+
+- A column added to a table must be nullable or have a default. An id cannot be added.
+- Column types cannot be changed and tables cannot be renamed. Use a raw statement.
+- A foreign key column is a `big_integer` where it points at an `id`. Left unsaid, a delete or key change is refused while rows point there. The database's refusal is an ordinary error, a 500: check first where a user can cause it.
+- Names are made from the table and columns, as `notes_account_id_foreign`; one over 63 bytes is cut and given a hash. A rename keeps the old names.
+- Drop a column's index and foreign key in the same change. Otherwise SQLite refuses to drop it, PostgreSQL drops a whole index over it, and MySQL takes it out of the index, which can make a unique one stricter.
+- **SQLite** takes a foreign key only in `create`, or on a nullable column with no default added in the same `alter`. It cannot drop one. Dropping a table that others point at deletes its rows first, so their `on_delete` acts; PostgreSQL and MySQL refuse the drop.
+- Renaming a column needs MySQL 8.0 or MariaDB 10.5.2. An older server is refused before the migration runs anything.
+
+Queries go on working while another process changes a table. For that, a statement with a `*` in it, as the query builder's reads have, is not kept prepared on SQLite or PostgreSQL. On PostgreSQL that costs a second round trip. On SQLite the schema is read first in the same call; a change that lands in the moment between the two can still fail that one request.
 
 ### Repositories and pagination
 
@@ -498,7 +528,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Area | Missing |
 |---|---|
 | Security | Database-managed roles, guest roles, API tokens, password reset, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
-| Database | SQL Server; savepoints, isolation levels, retries; joins, grouping, aggregates other than a count, upsert; foreign keys and `alter` in the schema builder; capability table |
+| Database | SQL Server; savepoints, isolation levels, retries; joins, grouping, aggregates other than a count, upsert; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, base path, file uploads, multipart, streaming and byte ranges, maintenance mode, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
