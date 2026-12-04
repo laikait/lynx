@@ -10,4 +10,5 @@
 <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
 <button>Log in</button>
 </form>
+{% if can_reset %}<p><a href="{{ url("password.forgot") }}">Forgot your password?</a></p>{% endif %}
 {% endblock %}

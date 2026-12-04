@@ -1,0 +1,17 @@
+{% extends "layout" %}
+{% block title %}Choose a new password{% endblock %}
+{% block content %}
+<h1>Choose a new password</h1>
+{% if status %}<p role="status">{{ status }}</p>{% endif %}
+{% if token %}
+<form method="post" action="{{ url("password.reset") }}">
+{{ csrf_field() }}
+<input type="hidden" name="token" value="{{ token }}">
+<label>New password <input name="password" type="password" autocomplete="new-password" minlength="{{ minimum }}" required></label>
+<label>New password again <input name="password_confirmation" type="password" autocomplete="new-password" minlength="{{ minimum }}" required></label>
+<button>Set password</button>
+</form>
+{% else %}
+<p>This link no longer works. <a href="{{ url("password.forgot") }}">Ask for a new one</a>.</p>
+{% endif %}
+{% endblock %}

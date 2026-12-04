@@ -175,7 +175,11 @@ pub struct Router<H> {
 /// The paths of the named routes, so that links are written by name and survive
 /// a path being changed.
 #[derive(Default)]
-pub struct Urls(HashMap<String, Vec<Part>>);
+pub struct Urls {
+    named: HashMap<String, Vec<Part>>,
+    // The site's own address, such as `https://example.com`.
+    address: Option<String>,
+}
 
 enum Part {
     Literal(String),
@@ -204,23 +208,54 @@ impl Urls {
                 constraint: constraint.and_then(|p| Regex::new(&format!("^(?:{p})$")).ok()),
             }
         };
-        Self(
-            routes
-                .iter()
-                .filter_map(|route| {
-                    let path = normalize(&route.path);
-                    let parts = segments(&path).into_iter().map(|s| part(route, s)).collect();
-                    Some((route.name.clone()?, parts))
-                })
-                .collect(),
-        )
+        let named = routes
+            .iter()
+            .filter_map(|route| {
+                let path = normalize(&route.path);
+                let parts = segments(&path).into_iter().map(|s| part(route, s)).collect();
+                Some((route.name.clone()?, parts))
+            })
+            .collect();
+        Self { named, address: None }
+    }
+
+    /// Sets the site's address, which [`Urls::full`] puts before a path:
+    /// `http` or `https`, a host and optionally a port, and nothing else.
+    pub fn at(mut self, address: &str) -> Result<Self> {
+        let trimmed = address.strip_suffix('/').unwrap_or(address);
+        let authority = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .unwrap_or_default();
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b);
+        if authority.is_empty() || authority.starts_with(':') || !authority.bytes().all(plain) {
+            return Err(Error::boot(
+                "app.url must be an address such as https://example.com, with no path",
+            ));
+        }
+        self.address = Some(trimmed.to_owned());
+        Ok(self)
+    }
+
+    pub fn has_address(&self) -> bool {
+        self.address.is_some()
+    }
+
+    /// [`Urls::to`] as a whole address, for a link that leaves the page, as in a
+    /// mail. It comes from `app.url`, never from what a request says its host is.
+    pub fn full(&self, name: &str, values: &[(&str, &str)]) -> Result<String> {
+        let address = self
+            .address
+            .as_ref()
+            .ok_or_else(|| Error::internal("a whole address needs app.url"))?;
+        Ok(format!("{address}{}", self.to(name, values)?))
     }
 
     /// The path of the route called `name`. Values its path does not declare
     /// become the query string.
     pub fn to(&self, name: &str, values: &[(&str, &str)]) -> Result<String> {
         let route = self
-            .0
+            .named
             .get(name)
             .ok_or_else(|| Error::internal(format!("no route is named \"{name}\"")))?;
         let encode = |text| utf8_percent_encode(text, SEGMENT).to_string();
@@ -439,6 +474,42 @@ fn segments(path: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_site_address_is_an_origin_and_nothing_more() {
+        let mut routes = [Route::new("GET", "/reset", "M", ())];
+        routes[0].name("reset");
+        for good in [
+            "https://example.com",
+            "https://example.com/",
+            "http://127.0.0.1:8080",
+            "http://[::1]:80",
+        ] {
+            let urls = Urls::new(&routes).at(good).unwrap();
+            let full = urls.full("reset", &[("token", "a b")]).unwrap();
+            assert_eq!(full, format!("{}/reset?token=a%20b", good.trim_end_matches('/')));
+        }
+        for bad in [
+            "",
+            "example.com",
+            "//example.com",
+            "ftp://example.com",
+            "https://",
+            "https://:80",
+            "https://example.com/app",
+            "https://example.com//",
+            "https://user@example.com",
+            "https://example.com?x",
+            "https://example.com#x",
+            "https://exa mple.com",
+            "https://example.com
+",
+        ] {
+            assert!(Urls::new(&routes).at(bad).is_err(), "{bad:?}");
+        }
+        assert!(!Urls::new(&routes).has_address());
+        assert!(Urls::new(&routes).full("reset", &[]).is_err());
+    }
 
     fn router(routes: &[(&'static str, &str, u8)]) -> Router<u8> {
         Router::compile(routes.iter().map(|(m, p, h)| Route::new(m, *p, "Test", *h)).collect()).unwrap()

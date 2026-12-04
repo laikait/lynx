@@ -238,7 +238,11 @@ impl Engine {
             embedded_templates,
             slots,
         )?;
-        let urls = Arc::new(Urls::new(&routes));
+        let mut urls = Urls::new(&routes);
+        if let Some(address) = config.str("app.url").filter(|a| !a.is_empty()) {
+            urls = urls.at(address)?;
+        }
+        let urls = Arc::new(urls);
         builder.shared(urls.clone());
         views.link_with(Arc::new(move |name, values| urls.to(name, values)));
         let (own, themed) = (assets.clone(), assets.clone());

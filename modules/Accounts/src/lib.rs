@@ -1,19 +1,23 @@
-//! Accounts kept in the database, with pages to log in and out and to change a
-//! password. The engine knows nothing about them beyond the `UserProvider`
+//! Accounts kept in the database, with pages to log in and out, to change a
+//! password and to reset a forgotten one by mail. The engine knows nothing about them beyond the `UserProvider`
 //! implemented here. Which roles
 //! exist is declared by modules; which of them an account holds is stored here.
+
+mod reset;
 
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::sync::{Arc, LazyLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lynx::{
-    Account, Auth, Authorizer, BoxFuture, Connections, Database, ERROR_RESPONSE, Error, Field, Identity, Input,
-    ModuleContext, PageRequest, Passwords, Query, Request, RequestContext, Response, Result, Schema, Sessions,
-    StatusCode, Urls, UserProvider, Value, Views,
+    Account, Auth, Authorizer, BoxFuture, Config, Connections, Database, ERROR_RESPONSE, Encrypter, Error, Field,
+    Identity, Input, Limit, Mailer, ModuleContext, PageRequest, Passwords, Query, RateLimiter, Request, RequestContext,
+    Response, Result, Schema, Sessions, StatusCode, Urls, UserProvider, Value, Views, header,
 };
 use serde::{Deserialize, Serialize};
+
+pub use reset::PasswordReset;
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
@@ -21,6 +25,12 @@ const TABLE: &str = "accounts";
 const ROLES: &str = "account_roles";
 const MINIMUM_PASSWORD: usize = 8;
 const LOGIN_PATH: &str = "/login";
+const CHANGED: &str = "Your password has been changed. Log in with the new one.";
+// How many reset links one address is sent, whether or not it has an account.
+const RESETS_PER_EMAIL: Limit = Limit {
+    attempts: 3,
+    window: Duration::from_secs(15 * 60),
+};
 
 // What a browser accepts in an `<input type="email">`, as HTML defines it.
 const EMAIL: &str = concat!(
@@ -348,6 +358,8 @@ impl UserProvider for Accounts {
 
 pub fn module(m: &mut ModuleContext) {
     m.version("1.0.0").embedded(embedded());
+    // How long a link to reset a password works.
+    m.config("reset_minutes", 60);
 
     m.services(|s| {
         s.singleton(|b| {
@@ -356,6 +368,15 @@ pub fn module(m: &mut ModuleContext) {
                 passwords: b.get::<Passwords>()?,
                 authorizer: b.get::<Authorizer>()?,
             })
+        });
+        s.singleton(|b| {
+            Ok(PasswordReset::new(
+                b.get::<Accounts>()?,
+                b.get::<Encrypter>()?,
+                b.get::<Mailer>()?,
+                b.get::<Urls>()?,
+                b.get::<Config>()?.u64("Accounts.reset_minutes", 60),
+            ))
         });
     });
     m.user_provider::<Accounts>();
@@ -371,6 +392,10 @@ pub fn module(m: &mut ModuleContext) {
             .name("account.password")
             .auth()
             .rate_limit("10/1m");
+        r.get("/password/forgot", forgot_form).name("password.forgot");
+        r.post("/password/forgot", forgot).rate_limit("10/15m");
+        r.get("/password/reset", reset_form).name("password.reset");
+        r.post("/password/reset", reset_password).rate_limit("10/1m");
     });
 
     // A browser asking for a page it must be logged in for is shown the way.
@@ -415,10 +440,15 @@ pub fn module(m: &mut ModuleContext) {
     m.slot_with("layout.sidebar", "@Accounts/sidebar", 10, sidebar);
 }
 
-async fn form(request: Request, views: Arc<Views>, sessions: Arc<Sessions>) -> Result<Response> {
+async fn form(
+    request: Request,
+    views: Arc<Views>,
+    sessions: Arc<Sessions>,
+    reset: Arc<PasswordReset>,
+) -> Result<Response> {
     let status = sessions.open(&request.ctx).await?.get::<String>("status");
     let next = request.query_value("next").filter(|n| is_local(n));
-    let data = serde_json::json!({ "status": status, "next": next });
+    let data = serde_json::json!({ "status": status, "next": next, "can_reset": reset.available() });
     let page = views.render(&request.ctx, "@Accounts/login", data).await?;
     Ok(Response::html(page))
 }
@@ -454,6 +484,115 @@ async fn home(request: Request, auth: Arc<Auth>, views: Arc<Views>, sessions: Ar
     Ok(Response::html(page))
 }
 
+// What is wrong with a new password as typed, twice.
+fn unusable(password: &str, again: &str) -> Option<String> {
+    if !long_enough(password) {
+        Some(format!("A new password needs at least {MINIMUM_PASSWORD} characters."))
+    } else if password != again {
+        Some("The two new passwords are not the same.".to_owned())
+    } else {
+        None
+    }
+}
+
+fn require(reset: &PasswordReset) -> Result<()> {
+    if reset.available() {
+        return Ok(());
+    }
+    // As if there were no such page: it is a choice, not a fault.
+    Err(Error::not_found())
+}
+
+async fn forgot_form(
+    request: Request,
+    views: Arc<Views>,
+    sessions: Arc<Sessions>,
+    reset: Arc<PasswordReset>,
+) -> Result<Response> {
+    require(&reset)?;
+    let status = sessions.open(&request.ctx).await?.get::<String>("status");
+    let data = serde_json::json!({ "status": status });
+    let page = views.render(&request.ctx, "@Accounts/forgot", data).await?;
+    Ok(Response::html(page))
+}
+
+// Nothing here depends on whether the address has an account: not the answer,
+// not the limit and not how long it takes.
+async fn forgot(
+    request: Request,
+    reset: Arc<PasswordReset>,
+    limiter: Arc<RateLimiter>,
+    sessions: Arc<Sessions>,
+    urls: Arc<Urls>,
+) -> Result<Response> {
+    require(&reset)?;
+    let email = normalised(&request.input("email").unwrap_or_default());
+    let session = sessions.open(&request.ctx).await?;
+    if email.is_empty() || email.len() > 254 {
+        session.flash("status", "Enter your email address.")?;
+        return Response::redirect(&urls.to("password.forgot", &[])?);
+    }
+    limiter.attempt(&format!("password-reset:{email}"), RESETS_PER_EMAIL)?;
+    reset.send_later(email);
+    session.flash(
+        "status",
+        "If that address has an account, a link to reset its password is on its way.",
+    )?;
+    Response::redirect(&urls.to("login", &[])?)
+}
+
+async fn reset_form(
+    request: Request,
+    views: Arc<Views>,
+    sessions: Arc<Sessions>,
+    reset: Arc<PasswordReset>,
+) -> Result<Response> {
+    require(&reset)?;
+    let status = sessions.open(&request.ctx).await?.get::<String>("status");
+    let mut token = request.query_value("token");
+    if let Some(given) = &token
+        && reset.check(given).await?.is_none()
+    {
+        token = None;
+    }
+    let data = serde_json::json!({ "status": status, "token": token, "minimum": MINIMUM_PASSWORD });
+    let page = views.render(&request.ctx, "@Accounts/reset", data).await?;
+    // The address of this page holds the token: it is not to be kept, nor passed
+    // on in a Referer.
+    Ok(Response::html(page)
+        .with_header(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"))
+        .with_header(
+            header::REFERRER_POLICY,
+            header::HeaderValue::from_static("strict-origin"),
+        ))
+}
+
+async fn reset_password(
+    request: Request,
+    reset: Arc<PasswordReset>,
+    auth: Arc<Auth>,
+    sessions: Arc<Sessions>,
+    urls: Arc<Urls>,
+) -> Result<Response> {
+    require(&reset)?;
+    let typed = |name: &str| request.input(name).unwrap_or_default();
+    let (token, new) = (typed("token"), typed("password"));
+    let back = urls.to("password.reset", &[("token", &token)])?;
+    if let Some(problem) = unusable(&new, &typed("password_confirmation")) {
+        sessions.open(&request.ctx).await?.flash("status", problem)?;
+        return Response::redirect(&back);
+    }
+    // The page it goes back to says the link no longer works.
+    let Some(account) = reset.reset(&token, &new).await? else {
+        return Response::redirect(&back);
+    };
+    if auth.identity(&request.ctx).await?.id == account.identity.id {
+        auth.logout(&request.ctx).await?;
+    }
+    sessions.open(&request.ctx).await?.flash("status", CHANGED)?;
+    Response::redirect(&urls.to("login", &[])?)
+}
+
 // The current password is asked for again: a browser left logged in, or a
 // stolen session, is not enough to take the account over.
 async fn change_own_password(
@@ -468,13 +607,7 @@ async fn change_own_password(
     let new = typed("password");
 
     // Said before the current one is looked at.
-    let mut problem = if !long_enough(&new) {
-        Some(format!("A new password needs at least {MINIMUM_PASSWORD} characters."))
-    } else if new != typed("password_confirmation") {
-        Some("The two new passwords are not the same.".to_owned())
-    } else {
-        None
-    };
+    let mut problem = unusable(&new, &typed("password_confirmation"));
     if problem.is_none() {
         let email = accounts.email_of(&identity.id).await?;
         // Counted as a login is, so that guessing here is limited too.
@@ -492,7 +625,7 @@ async fn change_own_password(
     // As LPHP does, this browser logs in again too.
     auth.logout(&request.ctx).await?;
     let session = sessions.open(&request.ctx).await?;
-    session.flash("status", "Your password has been changed. Log in with the new one.")?;
+    session.flash("status", CHANGED)?;
     Response::redirect(&urls.to("login", &[])?)
 }
 

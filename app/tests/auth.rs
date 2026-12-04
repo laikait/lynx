@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lynx::{
-    Auth, Booted, Config, Connections, Engine, Method, Migrator, ModuleContext, Query, Request, Response, Result,
-    Sessions, StatusCode, UserProvider, header,
+    Auth, Booted, Config, Connections, Engine, Mailer, Method, Migrator, ModuleContext, Query, Request, Response,
+    Result, Sessions, StatusCode, UserProvider, header,
 };
-use module_accounts::Accounts;
+use module_accounts::{Accounts, PasswordReset};
 
 const PASSWORD: &str = "correct horse battery";
 
@@ -35,10 +35,14 @@ async fn boot() -> Booted {
 
 async fn boot_with(settings: &[(&str, &str)]) -> Booted {
     let mut config = Config::default();
-    config.set("database.connections.default.url", "sqlite::memory:");
     for (key, value) in settings {
         config.set(key, *value);
     }
+    start(config).await
+}
+
+async fn start(mut config: Config) -> Booted {
+    config.set("database.connections.default.url", "sqlite::memory:");
     let templates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../templates");
     let booted = app::install(Engine::new(config, templates))
         .module("Probe", probe)
@@ -491,4 +495,209 @@ async fn a_change_does_not_undo_a_reset_made_meanwhile() {
         .log_in(&booted, "ada@example.test", "set by an administrator")
         .await;
     assert_eq!(after, "/account");
+}
+
+const SITE: &str = "https://app.example.test";
+const SENT: &str = "If that address has an account, a link to reset its password is on its way.";
+
+fn reset_config() -> Config {
+    let mut config = Config::default();
+    config.set("security.key", "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=");
+    config.set("app.url", SITE);
+    config.set("mail.transport", "memory");
+    config.set("mail.from.address", "app@example.test");
+    config
+}
+
+async fn boot_for_reset() -> Booted {
+    start(reset_config()).await
+}
+
+fn resets(booted: &Booted) -> Arc<PasswordReset> {
+    booted.services.get::<PasswordReset>().unwrap()
+}
+
+// Asks for a link and waits for whatever is mailed.
+async fn forgot(browser: &mut Browser, booted: &Booted, email: &str) -> Response {
+    browser.get(booted, "/password/forgot").await;
+    let response = browser
+        .post(booted, "/password/forgot", &format!("email={email}"))
+        .await;
+    resets(booted).settled().await;
+    response
+}
+
+fn mailed(booted: &Booted) -> Vec<lynx::Outgoing> {
+    booted.services.get::<Mailer>().unwrap().kept()
+}
+
+// The path and query of the link in the last mail.
+fn link(booted: &Booted) -> String {
+    let text = mailed(booted).pop().unwrap().text.unwrap();
+    let link = text.lines().find(|line| line.starts_with(SITE)).unwrap();
+    link[SITE.len()..].to_owned()
+}
+
+fn token(link: &str) -> &str {
+    link.strip_prefix("/password/reset?token=").unwrap()
+}
+
+async fn choose(browser: &mut Browser, booted: &Booted, token: &str, new: &str, again: &str) -> String {
+    let encode = |text: &str| text.replace(' ', "+");
+    let form = format!(
+        "token={token}&password={}&password_confirmation={}",
+        encode(new),
+        encode(again)
+    );
+    let response = browser.post(booted, "/password/reset", &form).await;
+    assert_eq!(response.status, StatusCode::SEE_OTHER, "{}", body(&response));
+    response.headers[header::LOCATION].to_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_forgotten_password_is_reset_once_by_the_link_in_the_mail() {
+    let booted = boot_for_reset().await;
+    let mut logged_in = Browser::default();
+    logged_in.log_in(&booted, "ada@example.test", PASSWORD).await;
+    let mut browser = Browser::default();
+    let login = body(&browser.get(&booted, "/login").await);
+    assert!(login.contains("href=\"/password/forgot\""), "{login}");
+
+    let asked = forgot(&mut browser, &booted, "+ADA@Example.TEST+").await;
+
+    assert_eq!(asked.headers[header::LOCATION], "/login");
+    assert!(body(&browser.get(&booted, "/login").await).contains(SENT));
+    let mail = mailed(&booted).pop().unwrap();
+    assert_eq!(mail.recipients, ["ada@example.test"]);
+    // Escaped as HTML, which a mail program undoes.
+    let html = mail.html.unwrap().replace("&#x2f;", "/");
+    assert!(html.contains(&format!("href=\"{SITE}/password/reset?token=")), "{html}");
+
+    let link = link(&booted);
+    let page = browser.get(&booted, &link).await;
+    assert!(body(&page).contains(token(&link)), "{}", body(&page));
+    // The address holds the token.
+    assert_eq!(page.headers[header::REFERRER_POLICY], "strict-origin");
+    assert_eq!(page.headers[header::CACHE_CONTROL], "no-store");
+
+    let new = "a brand new password";
+    let back = choose(&mut browser, &booted, token(&link), new, "something else").await;
+    assert_eq!(back, link);
+    let page = body(&browser.get(&booted, &back).await);
+    assert!(page.contains("The two new passwords are not the same."), "{page}");
+    assert!(logged_in.signed_in(&booted).await, "nothing has changed yet");
+
+    assert_eq!(choose(&mut browser, &booted, token(&link), new, new).await, "/login");
+
+    let page = body(&browser.get(&booted, "/login").await);
+    assert!(page.contains("Your password has been changed."), "{page}");
+    assert!(!logged_in.signed_in(&booted).await);
+    assert_eq!(
+        Browser::default().log_in(&booted, "ada@example.test", PASSWORD).await,
+        "/login"
+    );
+    assert_eq!(
+        Browser::default().log_in(&booted, "ada@example.test", new).await,
+        "/account"
+    );
+
+    // The link is spent.
+    let page = body(&browser.get(&booted, &link).await);
+    assert!(page.contains("This link no longer works."), "{page}");
+    assert!(!page.contains("name=\"token\""), "{page}");
+    let other = "yet another password";
+    assert_eq!(choose(&mut browser, &booted, token(&link), other, other).await, link);
+    assert_eq!(
+        Browser::default().log_in(&booted, "ada@example.test", new).await,
+        "/account"
+    );
+}
+
+#[tokio::test]
+async fn asking_for_a_link_says_nothing_about_who_has_an_account() {
+    let booted = boot_for_reset().await;
+    accounts(&booted)
+        .create("gone@example.test", "", PASSWORD)
+        .await
+        .unwrap();
+    accounts(&booted).set_active("gone@example.test", false).await.unwrap();
+
+    for email in ["nobody@example.test", "gone@example.test", "not+an+address"] {
+        let mut browser = Browser::default();
+        let asked = forgot(&mut browser, &booted, email).await;
+        assert_eq!(asked.headers[header::LOCATION], "/login", "{email}");
+        assert!(body(&browser.get(&booted, "/login").await).contains(SENT), "{email}");
+    }
+    assert!(mailed(&booted).is_empty());
+
+    // Three for an address in a quarter of an hour, whether or not it is known.
+    for email in ["ada@example.test", "someone@example.test"] {
+        let mut browser = Browser::default();
+        for _ in 0..3 {
+            assert_eq!(forgot(&mut browser, &booted, email).await.status, StatusCode::SEE_OTHER);
+        }
+        let refused = forgot(&mut browser, &booted, email).await;
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS, "{email}");
+    }
+    assert_eq!(mailed(&booted).len(), 3);
+}
+
+#[tokio::test]
+async fn a_link_stops_working_when_the_account_changes_or_its_time_is_up() {
+    let booted = boot_for_reset().await;
+    let resets = resets(&booted);
+    let accounts = accounts(&booted);
+    let send = async || {
+        assert!(resets.send("ada@example.test").await.unwrap());
+        token(&link(&booted)).to_owned()
+    };
+
+    let first = send().await;
+    assert!(resets.check(&first).await.unwrap().is_some());
+    accounts.set_active("ada@example.test", false).await.unwrap();
+    assert!(resets.check(&first).await.unwrap().is_none(), "suspended");
+    accounts.set_active("ada@example.test", true).await.unwrap();
+
+    let second = send().await;
+    accounts
+        .set_password("ada@example.test", "set by an administrator")
+        .await
+        .unwrap();
+    for stale in [&first, &second] {
+        assert!(resets.reset(stale, "chosen too late").await.unwrap().is_none());
+    }
+
+    let good = send().await;
+    // A token of this application for another purpose, and one changed.
+    let encrypter = booted.services.get::<lynx::Encrypter>().unwrap();
+    let account = accounts.by_login("ada@example.test").await.unwrap().unwrap();
+    let claims = format!("{}:9999999999:{}", account.identity.id, account.revision.unwrap());
+    let other = encrypter.encrypt(&claims, "something.else").unwrap();
+    for bad in [other.as_str(), &good[..good.len() - 2], "", "v1.AAAA"] {
+        assert!(resets.check(bad).await.unwrap().is_none(), "{bad}");
+    }
+
+    let mut config = reset_config();
+    config.set("Accounts.reset_minutes", 0);
+    let booted = start(config).await;
+    let resets = self::resets(&booted);
+    assert!(resets.send("ada@example.test").await.unwrap());
+    assert!(resets.check(token(&link(&booted))).await.unwrap().is_none(), "expired");
+}
+
+#[tokio::test]
+async fn without_a_key_or_an_address_of_its_own_there_is_no_reset() {
+    for missing in ["app.url", "security.key"] {
+        let mut config = reset_config();
+        config.set(missing, "");
+        let booted = start(config).await;
+        let mut browser = Browser::default();
+        let login = body(&browser.get(&booted, "/login").await);
+        assert!(!login.contains("/password/forgot"), "{missing}: {login}");
+        for path in ["/password/forgot", "/password/reset?token=x"] {
+            let refused = browser.get(&booted, path).await;
+            assert_eq!(refused.status, StatusCode::NOT_FOUND, "{missing} {path}");
+        }
+        assert!(resets(&booted).send("ada@example.test").await.is_err(), "{missing}");
+    }
 }

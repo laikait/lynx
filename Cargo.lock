@@ -1316,6 +1316,8 @@ dependencies = [
  "rpassword",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

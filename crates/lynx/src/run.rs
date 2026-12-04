@@ -23,7 +23,7 @@ const ENGINE: &str = "Engine";
 
 /// Loads `config/`, boots the modules `install` adds, and runs one command.
 /// `LYNX_DATABASE_URL` overrides the default connection, `APP_ENV` overrides
-/// `app.env`, `APP_KEY` overrides `security.key`, `APP_PREVIOUS_KEYS` (comma separated)
+/// `app.env`, `APP_URL` `app.url`, `APP_KEY` overrides `security.key`, `APP_PREVIOUS_KEYS` (comma separated)
 /// `security.previous_keys`, and `MAIL_PASSWORD` `mail.smtp.password`.
 pub fn run(base: impl AsRef<Path>, install: impl FnOnce(Engine) -> Engine) -> ExitCode {
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
@@ -57,6 +57,9 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Command
     }
     if let Ok(env) = std::env::var("APP_ENV") {
         config.set("app.env", env);
+    }
+    if let Ok(url) = std::env::var("APP_URL") {
+        config.set("app.url", url);
     }
     if let Ok(key) = std::env::var("APP_KEY") {
         config.set("security.key", key);

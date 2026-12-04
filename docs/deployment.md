@@ -50,7 +50,7 @@ Do this once. Keep a copy of the key somewhere other than this server: without i
 
 Do not set `APP_ENV=development` on a server.
 
-To send mail, set `transport = "smtp"`, `[from]` and `[smtp]` in `config/mail.toml`. Add a line `MAIL_PASSWORD=...` to the file the key is in, with `sudoedit /etc/lynx/env` so that it stays out of your shell history. Then check it, with the same settings the service will have:
+To send mail, which users also need to reset a forgotten password, set `url = "https://yourdomain.example"` in `config/app.toml`, set `transport = "smtp"`, `[from]` and `[smtp]` in `config/mail.toml`. Add a line `MAIL_PASSWORD=...` to the file the key is in, with `sudoedit /etc/lynx/env` so that it stays out of your shell history. Then check it, with the same settings the service will have:
 
 ```bash
 sudo systemd-run --pty -p User=lynx -p WorkingDirectory=/opt/lynx -p EnvironmentFile=/etc/lynx/env /opt/lynx/app mail:test you@yourdomain.example

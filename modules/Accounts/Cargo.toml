@@ -16,6 +16,8 @@ getrandom.workspace = true
 rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [build-dependencies]
 lynx-build.workspace = true

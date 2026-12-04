@@ -1,0 +1,6 @@
+# env is production unless set otherwise; APP_ENV overrides it.
+# env = "development"
+
+# The site's address as visitors type it, for links that leave a page, such as those in
+# mail. APP_URL overrides it. Without it there is no "Forgot your password?".
+# url = "https://example.com"

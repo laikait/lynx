@@ -1,0 +1,12 @@
+{% extends "layout" %}
+{% block title %}Forgot your password?{% endblock %}
+{% block content %}
+<h1>Forgot your password?</h1>
+{% if status %}<p role="status">{{ status }}</p>{% endif %}
+<form method="post" action="{{ url("password.forgot") }}">
+{{ csrf_field() }}
+<label>Email <input name="email" type="email" autocomplete="username" required></label>
+<button>Send me a link</button>
+</form>
+<p><a href="{{ url("login") }}">Back to logging in</a></p>
+{% endblock %}

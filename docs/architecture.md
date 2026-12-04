@@ -328,7 +328,13 @@ Differences from LPHP:
 - Accounts passwords need 8 characters. There is no `auth:hash` command, since `accounts:create` stores the account itself.
 - A password is changed on `/account`, by a form where LPHP has a JSON endpoint. As there, the current one is asked for, every session ends, this one included, and the change is refused if the account has changed since it was checked. The current password is counted under the login limits, and the route takes 10 requests a minute.
 
-Not yet: API tokens, password reset by email (an administrator sets one with `accounts:password`), email verification, two-factor and social login.
+- A forgotten password is reset at `/password/forgot`, by a link to `/password/reset`. As in LPHP the answer is the same whether or not the address has an account, an address gets 3 links in 15 minutes and a client 10 requests, the link works once and for an hour (`Accounts.reset_minutes`), and nobody is logged in by using it.
+- LPHP puts this in the engine, behind a `PasswordResettable` provider. Here it is the `PasswordReset` service of `Accounts`, so a provider of your own writes its own.
+- The token is encrypted, where LPHP signs it, and is bound to the account's revision, which every new password changes. It needs `APP_KEY` and `app.url`; without them the pages answer 404 and the login page has no link to them.
+- The mail is sent in the background, so that the time the answer takes says nothing. At most 32 are sent at once and further ones are dropped and logged; one still being sent when the application stops is lost. LPHP queues it.
+- Resetting does not clear the login limits: after too many wrong passwords the owner still waits them out.
+
+Not yet: API tokens, email verification, two-factor and social login. `accounts:password` also sets a password, for whoever has no mail.
 
 ### Capabilities and roles
 
@@ -614,9 +620,9 @@ A command passes `&RequestContext::new()`.
 
 **Nothing is sent until a transport is chosen** with `transport` in `config/mail.toml`. `log`, the default, writes each mail to the log instead, with its text outside production and only recipients and subject in production, where its links would let a reader of the log in. `memory` keeps mail for tests to read with `mailer.kept()`. `smtp` takes `[smtp]` `host`, `port`, `encryption`, `username` and `timeout`, and the password from `MAIL_PASSWORD`. `encryption` is `tls` (STARTTLS, and a server without it is refused), `ssl` (TLS from the first byte) or `none`, which does not take a password for another machine. Certificates are verified. `mail:test <address>` sends a short mail to check all this.
 
-**`send` waits for the mail server**, up to `timeout` (30 s): there is no queue. A page that mails only some visitors, such as a forgotten-password form, therefore tells by its timing which ones it mailed.
+**`send` waits for the mail server**, up to `timeout` (30 s): there is no queue. A page that mails only some visitors would therefore tell by its timing which ones it mailed; `Accounts` sends its reset links in the background for that reason.
 
-`view` renders the template as HTML, and the one of the same name ending `.txt` as the plain text, if there is one: `Templates/emails/receipt.html` and `receipt.txt` in a module, or under `templates/`. A `.txt` template is not escaped. A view is rendered with no theme and nothing of the current request. `url()` gives a path, not a full address: pass the site's address in the data where a link is needed.
+`view` renders the template as HTML, and the one of the same name ending `.txt` as the plain text, if there is one: `Templates/emails/receipt.html` and `receipt.txt` in a module, or under `templates/`. A `.txt` template is not escaped. A view is rendered with no theme and nothing of the current request. `url()` gives a path, which is no use in a mail: make the link with `urls.full("route.name", &[..])` and pass it in the data. It starts with `app.url` (or `APP_URL`), such as `https://example.com`, and never with what a request says its host is.
 
 Addresses, names, the subject and headers with a line break or other control character are refused when sending, and `to` takes one bare address (`to_named` adds the name). Blind copies are not named in the message. A `mail.message` filter sees every mail and may change it or return `None` to stop it; `mail.sent` fires after the transport accepts one.
 
@@ -650,14 +656,14 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Database-managed roles, guest roles, API tokens, password reset, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
+| Security | Database-managed roles, guest roles, API tokens, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; savepoints, isolation levels, retries; `OR` in `having` and join conditions, raw expressions, right joins, upsert, row locks; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, storage disks such as S3, byte ranges, maintenance mode, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
-| Mail | A queue, `sendmail`, transports for provider APIs, absolute links, inline images |
+| Mail | A queue, `sendmail`, transports for provider APIs, inline images |
 | Observability | Request ids, profiling, query diagnostics |
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |

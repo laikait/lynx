@@ -166,6 +166,10 @@ async fn boot() -> Booted {
     let mut config = Config::default();
     config.set("database.connections.default.url", "sqlite::memory:");
     config.set("http.trusted_proxies", vec![PROXY]);
+    config.set("security.key", "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=");
+    config.set("app.url", "https://app.example.test");
+    config.set("mail.transport", "memory");
+    config.set("mail.from.address", "app@example.test");
     let templates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../templates");
     let booted = app::install(Engine::new(config, templates)).boot().unwrap();
     let database = booted.services.get::<Connections>().unwrap().get(None).unwrap();
