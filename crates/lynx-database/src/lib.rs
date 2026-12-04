@@ -2,6 +2,7 @@
 //! Knows nothing about modules or migrations. Only `grammar` and `schema` write SQL.
 
 mod grammar;
+mod join;
 mod model;
 mod mysql;
 mod page;
@@ -19,6 +20,7 @@ use std::sync::{Arc, OnceLock};
 use lynx_core::{BoxFuture, Cipher, Config, Error, Result};
 
 pub use grammar::Dialect;
+pub use join::{Aggregate, JoinClause};
 pub use model::{Model, Tracked, delete, find, group_by, index_by, load, reseal, store};
 pub use page::{CursorPage, Page};
 pub use query::Query;

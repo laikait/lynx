@@ -31,6 +31,13 @@ impl<T: Into<Value>> From<Option<T>> for Value {
     }
 }
 
+// A decimal of a server, such as what `sum` of an integer column gives: a whole
+// number as an integer, and any other as the text it is, so that no digit is
+// lost to a float.
+pub(crate) fn decimal(text: String) -> Value {
+    text.parse().map_or(Value::Text(text), Value::Int)
+}
+
 #[derive(Clone)]
 pub struct Row {
     pub(crate) columns: Arc<[String]>,

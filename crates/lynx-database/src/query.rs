@@ -2,8 +2,9 @@ use lynx_core::{Error, Result};
 use serde::de::DeserializeOwned;
 
 use crate::grammar::operator;
+use crate::join::Join;
 use crate::page::{self, CursorPage, Page};
-use crate::{Dialect, Executor, Row, Value};
+use crate::{Aggregate, Dialect, Executor, JoinClause, Row, Value};
 
 // The most values one statement of a bulk insert binds.
 const PLACEHOLDERS: usize = 999;
@@ -13,6 +14,8 @@ enum Condition {
     Compare(String, &'static str, Value),
     In(String, bool, Vec<Value>),
     Null(String, bool),
+    // One column compared with another.
+    Columns(String, &'static str, String),
     // The rows after a boundary in an order: (column, descending) and its value.
     After(Vec<(String, bool)>, Vec<Value>),
 }
@@ -24,7 +27,12 @@ enum Condition {
 pub struct Query {
     table: String,
     columns: Vec<String>,
+    // Selected after the columns, each under its name.
+    aggregates: Vec<(Aggregate, String)>,
+    joins: Vec<Join>,
     conditions: Vec<Condition>,
+    groups: Vec<String>,
+    havings: Vec<(Aggregate, &'static str, Value)>,
     // The unique column that breaks ties when walking by cursor.
     key: String,
     order: Vec<(String, bool)>,
@@ -39,7 +47,11 @@ impl Query {
         Self {
             table: table.to_owned(),
             columns: Vec::new(),
+            aggregates: Vec::new(),
+            joins: Vec::new(),
             conditions: Vec::new(),
+            groups: Vec::new(),
+            havings: Vec::new(),
             key: "id".to_owned(),
             order: Vec::new(),
             limit: None,
@@ -48,6 +60,8 @@ impl Query {
         }
     }
 
+    /// The columns to read: `name`, `orders.total`, `orders.*` or
+    /// `total AS amount`. None means all of them.
     pub fn select(mut self, columns: &[&str]) -> Self {
         self.columns = columns.iter().map(|c| (*c).to_owned()).collect();
         self
@@ -91,6 +105,87 @@ impl Query {
         self
     }
 
+    /// One column compared with another: `filter_column("updated_at", ">",
+    /// "created_at")`.
+    pub fn filter_column(mut self, first: &str, op: &str, second: &str) -> Self {
+        match operator(op) {
+            Ok(op) => self
+                .conditions
+                .push(Condition::Columns(first.to_owned(), op, second.to_owned())),
+            Err(error) => self.invalid = Some(error.to_string()),
+        }
+        self
+    }
+
+    /// An inner join, only rows with a match on both sides:
+    /// `join("orders AS o", "o.customer_id", "=", "c.id")`. For reads.
+    ///
+    /// Select the columns wanted: tables often share names, and `*` returns
+    /// both.
+    pub fn join(self, table: &str, first: &str, op: &str, second: &str) -> Self {
+        self.join_with(table, |join| join.on(first, op, second))
+    }
+
+    /// [`Query::join`] on more than one thing.
+    pub fn join_with(self, table: &str, clause: impl FnOnce(JoinClause) -> JoinClause) -> Self {
+        self.joining(false, table, clause(JoinClause::default()))
+    }
+
+    /// Every row on the left, the other side's columns `NULL` where nothing
+    /// matched.
+    pub fn left_join(self, table: &str, first: &str, op: &str, second: &str) -> Self {
+        self.left_join_with(table, |join| join.on(first, op, second))
+    }
+
+    /// [`Query::left_join`] on more than one thing.
+    pub fn left_join_with(self, table: &str, clause: impl FnOnce(JoinClause) -> JoinClause) -> Self {
+        self.joining(true, table, clause(JoinClause::default()))
+    }
+
+    fn joining(mut self, left: bool, table: &str, clause: JoinClause) -> Self {
+        let join = Join {
+            left,
+            table: table.to_owned(),
+            clause,
+        };
+        if let Some(problem) = join.problem() {
+            self.invalid = Some(problem);
+        }
+        self.joins.push(join);
+        self
+    }
+
+    /// Also selects an aggregate, read by the name given. With no
+    /// [`Query::select`] only aggregates are read.
+    pub fn aggregate(mut self, aggregate: Aggregate, name: &str) -> Self {
+        self.aggregates.push((aggregate, name.to_owned()));
+        self
+    }
+
+    /// One row for each distinct value of these columns. Select no column that
+    /// is not among them: SQLite and some servers would pick any row's.
+    pub fn group_by(mut self, columns: &[&str]) -> Self {
+        self.groups.extend(columns.iter().map(|c| (*c).to_owned()));
+        self
+    }
+
+    /// Only the groups whose aggregate compares so. A condition on a grouped
+    /// column is a `filter`.
+    pub fn having(mut self, aggregate: Aggregate, op: &str, value: impl Into<Value>) -> Self {
+        let value = value.into();
+        match operator(op) {
+            Ok(_) if value == Value::Null => self.invalid = Some("an aggregate compared with NULL".to_owned()),
+            Ok(op) => self.havings.push((aggregate, op, value)),
+            Err(error) => self.invalid = Some(error.to_string()),
+        }
+        self
+    }
+
+    // Whether a result row is something other than a row of the tables.
+    fn is_grouped(&self) -> bool {
+        !(self.aggregates.is_empty() && self.groups.is_empty() && self.havings.is_empty())
+    }
+
     /// The unique column [`Query::cursor`] orders by last. `id` unless said.
     pub fn key(mut self, column: &str) -> Self {
         self.key = column.to_owned();
@@ -118,29 +213,63 @@ impl Query {
     }
 
     pub fn compile(&self, dialect: Dialect) -> Result<(String, Vec<Value>)> {
-        let columns = if self.columns.is_empty() {
-            "*".to_owned()
-        } else {
-            self.columns
-                .iter()
-                .map(|c| dialect.name(c))
-                .collect::<Result<Vec<_>>>()?
-                .join(", ")
-        };
-        self.write_select(dialect, &columns)
+        let mut columns = self
+            .columns
+            .iter()
+            .map(|c| dialect.column(c))
+            .collect::<Result<Vec<_>>>()?;
+        for (aggregate, name) in &self.aggregates {
+            columns.push(format!("{} AS {}", aggregate.write(dialect)?, dialect.alias(name)?));
+        }
+        if columns.is_empty() {
+            columns.push("*".to_owned());
+        }
+        self.write_select(dialect, &columns.join(", "))
     }
 
     // Whether nothing has been said about which columns to read.
     pub(crate) fn selects_every_column(&self) -> bool {
-        self.columns.is_empty()
+        self.columns.is_empty() && self.aggregates.is_empty()
+    }
+
+    // What stands for a result row where its columns are not wanted. Aggregates
+    // with no grouping make one row of all that match, so one is kept.
+    fn placeholder(&self) -> &'static str {
+        match self.aggregates.is_empty() {
+            true => "1",
+            false => "COUNT(1)",
+        }
+    }
+
+    // FROM, the joins, WHERE, GROUP BY and HAVING.
+    fn write_body(&self, dialect: Dialect, sql: &mut String, bindings: &mut Vec<Value>) -> Result<()> {
+        sql.push_str(&format!(" FROM {}", dialect.table(&self.table)?));
+        for join in &self.joins {
+            join.write(dialect, sql, bindings)?;
+        }
+        self.write_conditions(dialect, sql, bindings)?;
+        if !self.groups.is_empty() {
+            let groups = self
+                .groups
+                .iter()
+                .map(|c| dialect.name(c))
+                .collect::<Result<Vec<_>>>()?;
+            sql.push_str(&format!(" GROUP BY {}", groups.join(", ")));
+        }
+        for (index, (aggregate, op, value)) in self.havings.iter().enumerate() {
+            sql.push_str(if index == 0 { " HAVING " } else { " AND " });
+            sql.push_str(&format!("{} {op} ?", aggregate.write(dialect)?));
+            bindings.push(value.clone());
+        }
+        Ok(())
     }
 
     // The whole SELECT, of what is given in place of a list of columns.
     fn write_select(&self, dialect: Dialect, columns: &str) -> Result<(String, Vec<Value>)> {
         self.check()?;
-        let mut sql = format!("SELECT {columns} FROM {}", dialect.name(&self.table)?);
+        let mut sql = format!("SELECT {columns}");
         let mut bindings = Vec::new();
-        self.write_conditions(dialect, &mut sql, &mut bindings)?;
+        self.write_body(dialect, &mut sql, &mut bindings)?;
         if !self.order.is_empty() {
             let order = self
                 .order
@@ -191,13 +320,21 @@ impl Query {
         Ok(self.clone().limit(1).column(on, column).await?.into_iter().next())
     }
 
-    /// How many rows match, whatever the order, limit or offset.
+    /// How many rows [`Query::get`] would return with no limit or offset. A
+    /// grouped query counts its groups.
     pub async fn count(&self, on: &mut dyn Executor) -> Result<u64> {
         self.check()?;
         let dialect = on.dialect();
-        let mut sql = format!("SELECT COUNT(1) AS \"total\" FROM {}", dialect.name(&self.table)?);
+        let mut body = String::new();
         let mut bindings = Vec::new();
-        self.write_conditions(dialect, &mut sql, &mut bindings)?;
+        self.write_body(dialect, &mut body, &mut bindings)?;
+        let sql = match self.is_grouped() {
+            false => format!("SELECT COUNT(1) AS \"total\"{body}"),
+            true => format!(
+                "SELECT COUNT(1) AS \"total\" FROM (SELECT {} AS \"grouped_row\"{body}) AS \"grouped_rows\"",
+                self.placeholder()
+            ),
+        };
         let rows = on.fetch(&sql, bindings).await?;
         let row = rows.first().ok_or_else(|| Error::internal("a count returned no row"))?;
         u64::try_from(row.int("total")?).map_err(Error::internal)
@@ -205,8 +342,48 @@ impl Query {
 
     /// Whether [`Query::first`] would find a row, reading none of its columns.
     pub async fn exists(&self, on: &mut dyn Executor) -> Result<bool> {
-        let (sql, bindings) = self.clone().limit(1).write_select(on.dialect(), "1 AS \"found\"")?;
+        let found = format!("{} AS \"found\"", self.placeholder());
+        // Order makes no difference, and may name a column no longer selected.
+        let mut any = self.clone().limit(1);
+        any.order.clear();
+        let (sql, bindings) = any.write_select(on.dialect(), &found)?;
         Ok(!on.fetch(&sql, bindings).await?.is_empty())
+    }
+
+    /// The total of a column over every matching row. `None` if no row has a
+    /// value, as in SQL. A decimal that is not a whole number is text.
+    pub async fn sum(&self, on: &mut dyn Executor, column: &str) -> Result<Option<Value>> {
+        self.one_aggregate(on, Aggregate::sum(column)).await
+    }
+
+    /// The mean of a column: a float on SQLite, and on the servers a decimal as
+    /// text. Both read into an `f64` field with [`Query::aggregate`].
+    pub async fn avg(&self, on: &mut dyn Executor, column: &str) -> Result<Option<Value>> {
+        self.one_aggregate(on, Aggregate::avg(column)).await
+    }
+
+    pub async fn min(&self, on: &mut dyn Executor, column: &str) -> Result<Option<Value>> {
+        self.one_aggregate(on, Aggregate::min(column)).await
+    }
+
+    pub async fn max(&self, on: &mut dyn Executor, column: &str) -> Result<Option<Value>> {
+        self.one_aggregate(on, Aggregate::max(column)).await
+    }
+
+    async fn one_aggregate(&self, on: &mut dyn Executor, aggregate: Aggregate) -> Result<Option<Value>> {
+        self.check()?;
+        if self.is_grouped() {
+            return Err(Error::internal(
+                "a grouped query has an aggregate for each group: select it with aggregate",
+            ));
+        }
+        let dialect = on.dialect();
+        let mut sql = format!("SELECT {} AS \"result\"", aggregate.write(dialect)?);
+        let mut bindings = Vec::new();
+        self.write_body(dialect, &mut sql, &mut bindings)?;
+        let rows = on.fetch(&sql, bindings).await?;
+        let value = rows.into_iter().next().and_then(|row| row.values.into_iter().next());
+        Ok(value.filter(|v| *v != Value::Null))
     }
 
     /// Page `page`, counting from 1 (0 is taken as 1), with the total. Order
@@ -237,9 +414,17 @@ impl Query {
     /// last so that no two rows tie. `None` or `""` is the first page. Index
     /// the order columns, and order by none that can be NULL. A cursor made
     /// for another order is [`Error::Invalid`].
+    ///
+    /// A query with joins or groups has no key that is sure to be unique, so it
+    /// is refused: use [`Query::page`].
     pub async fn cursor(&self, on: &mut dyn Executor, per_page: u64, cursor: Option<&str>) -> Result<CursorPage<Row>> {
         if per_page == 0 {
             return Err(Error::internal("a page needs room for at least one row"));
+        }
+        if !self.joins.is_empty() || self.is_grouped() {
+            return Err(Error::internal(
+                "a query with joins or groups cannot be walked by cursor",
+            ));
         }
         let mut order = self.order.clone();
         if !order.iter().any(|(column, _)| *column == self.key) {
@@ -358,8 +543,11 @@ impl Query {
     // Every row has the columns of the first.
     fn compile_insert(&self, dialect: Dialect, rows: Vec<Vec<(&str, Value)>>) -> Result<(String, Vec<Value>)> {
         self.check()?;
-        if !self.conditions.is_empty() || !self.order.is_empty() || self.limit.is_some() || self.offset != 0 {
-            return Err(Error::internal("an insert takes no conditions, order or limit"));
+        let reads = !self.joins.is_empty() || self.is_grouped();
+        if reads || !self.conditions.is_empty() || !self.order.is_empty() || self.limit.is_some() || self.offset != 0 {
+            return Err(Error::internal(
+                "an insert takes no joins, groups, conditions, order or limit",
+            ));
         }
         let Some(first) = rows.first().filter(|row| !row.is_empty()) else {
             return Err(Error::internal("an insert needs at least one column"));
@@ -419,6 +607,9 @@ impl Query {
         if !self.order.is_empty() || self.limit.is_some() || self.offset != 0 || !self.columns.is_empty() {
             return Err(Error::internal("an update or delete takes no columns, order or limit"));
         }
+        if !self.joins.is_empty() || self.is_grouped() {
+            return Err(Error::internal("an update or delete takes no joins or groups"));
+        }
         Ok(())
     }
 
@@ -444,6 +635,9 @@ impl Query {
                 Condition::Null(column, negated) => {
                     let not = if *negated { "NOT " } else { "" };
                     sql.push_str(&format!("{} IS {not}NULL", dialect.name(column)?));
+                }
+                Condition::Columns(first, op, second) => {
+                    sql.push_str(&format!("{} {op} {}", dialect.name(first)?, dialect.name(second)?));
                 }
                 Condition::After(order, values) => write_after(dialect, order, values, sql, bindings)?,
             }
@@ -525,12 +719,44 @@ mod tests {
     }
 
     #[test]
+    fn joins_and_groups_are_written_in_order() {
+        let query = Query::table("customers AS c")
+            .select(&["c.region", "o.*"])
+            .aggregate(Aggregate::count(), "orders")
+            .left_join_with("orders AS o", |join| {
+                join.on("o.customer_id", "=", "c.id").filter("o.status", "=", "open")
+            })
+            .filter("c.id", ">", 1)
+            .group_by(&["c.region"])
+            .having(Aggregate::sum("o.total"), ">", 10);
+
+        let (sql, bindings) = query.compile(Dialect::Postgres).unwrap();
+
+        assert_eq!(
+            sql,
+            "SELECT \"c\".\"region\", \"o\".*, COUNT(1) AS \"orders\" FROM \"customers\" AS \"c\" \
+             LEFT JOIN \"orders\" AS \"o\" ON \"o\".\"customer_id\" = \"c\".\"id\" AND \"o\".\"status\" = ? \
+             WHERE \"c\".\"id\" > ? GROUP BY \"c\".\"region\" HAVING SUM(\"o\".\"total\") > ?"
+        );
+        assert_eq!(bindings, ["open".into(), Value::Int(1), Value::Int(10)]);
+    }
+
+    #[test]
     fn hostile_names_operators_and_null_comparisons_are_refused() {
         for query in [
             Query::table("notes; DROP TABLE x"),
             Query::table("notes").order_by("id desc--"),
             Query::table("notes").filter("id", "= 1 OR 1", 1),
             Query::table("notes").filter("id", "=", None::<i64>),
+            Query::table("notes AS n; DROP TABLE x"),
+            Query::table("notes").select(&["id AS a.b"]),
+            Query::table("notes").select(&["count(1)"]),
+            Query::table("notes").join("tags", "tags.id", "= 1 OR", "notes.id"),
+            Query::table("notes").join_with("tags", |join| join),
+            Query::table("notes").group_by(&["id; --"]),
+            Query::table("notes").aggregate(Aggregate::sum("*"), "total"),
+            Query::table("notes").aggregate(Aggregate::count(), "a b"),
+            Query::table("notes").filter_column("id", "||", "title"),
         ] {
             assert!(query.compile(Dialect::Sqlite).is_err());
         }

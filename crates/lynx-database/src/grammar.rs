@@ -38,6 +38,35 @@ impl Dialect {
         Ok(quoted.join("."))
     }
 
+    /// A selected column: a name, `*` or `table.*`, or a name `AS` another.
+    pub(crate) fn column(self, expression: &str) -> Result<String> {
+        if expression == "*" {
+            return Ok("*".to_owned());
+        }
+        if let Some(table) = expression.strip_suffix(".*") {
+            return Ok(format!("{}.*", self.name(table)?));
+        }
+        self.table(expression)
+    }
+
+    /// A name, or a name `AS` another.
+    pub(crate) fn table(self, expression: &str) -> Result<String> {
+        match *expression.split(' ').collect::<Vec<_>>() {
+            [name, as_word, alias] if as_word.eq_ignore_ascii_case("as") => {
+                Ok(format!("{} AS {}", self.name(name)?, self.alias(alias)?))
+            }
+            _ => self.name(expression),
+        }
+    }
+
+    // A name for something selected or joined, which has no table of its own.
+    pub(crate) fn alias(self, alias: &str) -> Result<String> {
+        match alias.contains('.') {
+            true => Err(Error::internal(format!("\"{alias}\" is not a valid alias"))),
+            false => self.name(alias),
+        }
+    }
+
     // Everything after some rows, with no limit.
     pub(crate) fn offset_only(self, offset: u64) -> String {
         match self {

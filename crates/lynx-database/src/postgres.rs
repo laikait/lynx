@@ -4,9 +4,12 @@ use std::sync::Arc;
 use lynx_core::{BoxFuture, Error, Invalid, Result};
 use sqlx::error::BoxDynError;
 use sqlx::postgres::types::Oid;
-use sqlx::postgres::{PgArgumentBuffer, PgArguments, PgConnectOptions, PgPoolOptions, PgRow, PgTypeInfo};
+use sqlx::postgres::{
+    PgArgumentBuffer, PgArguments, PgConnectOptions, PgPoolOptions, PgRow, PgTypeInfo, PgValueFormat,
+};
 use sqlx::{AssertSqlSafe, Column as _, Row as _, TypeInfo as _, ValueRef as _};
 
+use crate::value::decimal;
 use crate::{Dialect, Driver, DriverTransaction, Executor, Guard, Row, Transaction, Value, returned, returning};
 
 pub(crate) struct Postgres {
@@ -201,6 +204,14 @@ fn value(row: &PgRow, index: usize, column: &str) -> Result<Value> {
         "FLOAT4" => row.try_get::<f32, _>(index).map(|v| Value::Float(v.into())),
         "FLOAT8" => row.try_get(index).map(Value::Float),
         "BYTEA" => row.try_get(index).map(Value::Bytes),
+        "NUMERIC" => {
+            let unread = || Error::internal(format!("column \"{column}\" is a numeric that cannot be read"));
+            let text = match raw.format() {
+                PgValueFormat::Binary => numeric(raw.as_bytes().map_err(Error::internal)?),
+                PgValueFormat::Text => raw.as_str().ok().map(str::to_owned),
+            };
+            return text.map(decimal).ok_or_else(unread);
+        }
         "TEXT" | "VARCHAR" | "CHAR" | "NAME" | "UNKNOWN" => row.try_get_unchecked(index).map(Value::Text),
         // What a function that returns nothing returns.
         "VOID" => Ok(Value::Null),
@@ -211,6 +222,49 @@ fn value(row: &PgRow, index: usize, column: &str) -> Result<Value> {
         }
     };
     value.map_err(Error::internal)
+}
+
+// A `numeric` as PostgreSQL sends it, written out in full: the number of digits
+// of base 10000, the power of the first, the sign, the decimal places, and then
+// the digits.
+fn numeric(bytes: &[u8]) -> Option<String> {
+    let mut words = bytes.as_chunks::<2>().0.iter().map(|word| u16::from_be_bytes(*word));
+    let count = words.next()?;
+    let weight = i32::from(words.next()?.cast_signed());
+    let sign = words.next()?;
+    let places = usize::from(words.next()?);
+    let digits: Vec<u16> = words.take(usize::from(count)).collect();
+    if digits.len() != usize::from(count) {
+        return None;
+    }
+    let mut text = match sign {
+        0x0000 => String::new(),
+        0x4000 => "-".to_owned(),
+        0xC000 => return Some("NaN".to_owned()),
+        0xD000 => return Some("Infinity".to_owned()),
+        0xF000 => return Some("-Infinity".to_owned()),
+        _ => return None,
+    };
+    // Digits not sent are zeros.
+    let digit = |power: i32| {
+        let at = usize::try_from(weight - power).ok();
+        at.and_then(|at| digits.get(at)).copied().unwrap_or(0)
+    };
+    text.push_str(&digit(weight.max(0)).to_string());
+    for power in (0..weight.max(0)).rev() {
+        text.push_str(&format!("{:04}", digit(power)));
+    }
+    if places > 0 {
+        let mut fraction = String::new();
+        let mut power = -1;
+        while fraction.len() < places {
+            fraction.push_str(&format!("{:04}", digit(power)));
+            power -= 1;
+        }
+        text.push('.');
+        text.push_str(&fraction[..places]);
+    }
+    Some(text)
 }
 
 impl Driver for Postgres {

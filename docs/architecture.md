@@ -368,7 +368,7 @@ Migration runs on a server that start together take turns, as in LPHP: a lock is
 
 On both kinds of server, unlike SQLite:
 
-- Only booleans, integers, floats, text and binary columns can be read. Cast anything else in the query, such as a timestamp or JSON to text, or the decimal that `sum` returns.
+- Only booleans, integers, floats, decimals, text and binary columns can be read. Cast anything else in the query, such as a timestamp or JSON to text. A decimal is read exactly: a whole number that fits as an integer, any other as text.
 - `like` minds the case of letters.
 - A raw statement holds one statement, not several.
 
@@ -420,6 +420,37 @@ tables.alter("notes", |t| {
 - Renaming a column needs MySQL 8.0 or MariaDB 10.5.2. An older server is refused before the migration runs anything.
 
 Queries go on working while another process changes a table. For that, a statement with a `*` in it, as a query builder read with no `select` has, is not kept prepared on SQLite or PostgreSQL. **Name the columns of reads that run often.** A one-row read with `*` took about 1.8 times as long as a named one on PostgreSQL 18 and 1.5 times on SQLite (324 against 178 and 122 against 81 microseconds, on one Windows machine with the server local); across a network, PostgreSQL's second round trip costs more. Models say theirs in `Model::COLUMNS`, and sessions, accounts, `count` and `exists` use no `*`. On SQLite the schema is read first in the same call; a change that lands in the moment between the two can still fail that one request.
+
+### Joins, grouping and aggregates
+
+As LPHP's query builder has them:
+
+```rust
+let revenue = Query::table("customers AS c")
+    .select(&["c.region"])
+    .aggregate(Aggregate::count(), "orders")
+    .aggregate(Aggregate::sum("o.total"), "revenue")
+    .join("orders AS o", "o.customer_id", "=", "c.id")
+    .left_join_with("refunds AS r", |j| j.on("r.order_id", "=", "o.id").filter("r.status", "=", "settled"))
+    .filter_null("r.id")
+    .group_by(&["c.region"])
+    .having(Aggregate::sum("o.total"), ">", 10000)
+    .order_by_desc("revenue");
+
+let total = Query::table("orders").filter("status", "=", "paid").sum(&mut db, "total").await?;
+```
+
+- `join` and `left_join` compare two columns; `join_with` and `left_join_with` take more, and values. A join with no condition is refused. `filter_column` compares two columns anywhere else.
+- `select` takes `table.column`, `table.*` and `name AS other`. With a join, name what you want: `*` returns both tables' `id`, which `Row::read` refuses.
+- `count`, `exists` and `page` of a grouped query count its groups. `sum`, `avg`, `min` and `max` are refused on one; select those with `aggregate`. They give `None` where nothing matches.
+- `having` takes an aggregate, not a selected name. Select only grouped columns and aggregates: PostgreSQL refuses others, and SQLite and MariaDB take any row's.
+- `update`, `delete` and `insert` refuse joins and groups, and so does `cursor`, which could not be sure of a unique key. Do not order a cursor by a decimal column either.
+- **What a total comes back as differs.** `SUM` of integers is an integer. `AVG` is a float on SQLite and a decimal, so text, on the servers; an `f64` field reads either. For money, read the text.
+
+Differences from LPHP:
+
+- No `right_join`: swap the tables of a left join.
+- No `OR`, `between`, raw expression, upsert or row lock yet. Use a raw statement.
 
 ### Repositories and pagination
 
@@ -529,7 +560,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Area | Missing |
 |---|---|
 | Security | Database-managed roles, guest roles, API tokens, password reset, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
-| Database | SQL Server; savepoints, isolation levels, retries; joins, grouping, aggregates other than a count, upsert; changing column types and renaming tables in the schema builder; capability table |
+| Database | SQL Server; savepoints, isolation levels, retries; `OR` and `between` conditions, raw expressions, right joins, upsert, row locks; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, base path, file uploads, multipart, streaming and byte ranges, maintenance mode, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |

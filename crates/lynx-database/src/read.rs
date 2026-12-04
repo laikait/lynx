@@ -1,5 +1,6 @@
 //! Rows into types of your own, with `serde`. A 0 or 1 may be read as a `bool`,
-//! which is how SQLite stores one.
+//! which is how SQLite stores one, and text that is a number as a float, which
+//! is how a server's decimal arrives.
 
 use lynx_core::{Error, Result};
 use serde::de::value::{Error as Mismatch, MapAccessDeserializer, SeqDeserializer, StrDeserializer};
@@ -66,6 +67,20 @@ impl<'de> Deserializer<'de> for Cell<'_> {
         }
     }
 
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Mismatch> {
+        match self.0 {
+            Value::Text(text) => match text.parse() {
+                Ok(number) => visitor.visit_f64(number),
+                Err(_) => self.deserialize_any(visitor),
+            },
+            _ => self.deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Mismatch> {
+        self.deserialize_f64(visitor)
+    }
+
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Mismatch> {
         match self.0 {
             Value::Null => visitor.visit_none(),
@@ -91,7 +106,7 @@ impl<'de> Deserializer<'de> for Cell<'_> {
     }
 
     forward_to_deserialize_any! {
-        i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf unit unit_struct
+        i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 char str string bytes byte_buf unit unit_struct
         seq tuple tuple_struct map struct identifier ignored_any
     }
 }

@@ -7,6 +7,7 @@ use lynx_core::{BoxFuture, Error, Invalid, Result};
 use sqlx::mysql::{MySqlArguments, MySqlConnectOptions, MySqlDatabaseError, MySqlPoolOptions, MySqlRow};
 use sqlx::{AssertSqlSafe, Column as _, Executor as _, Row as _, TypeInfo as _, ValueRef as _};
 
+use crate::value::decimal;
 use crate::{Dialect, Driver, DriverTransaction, Executor, Guard, Row, Transaction, Value};
 
 // So that statements mean here what they mean on the other databases: "double
@@ -123,6 +124,7 @@ fn value(row: &MySqlRow, index: usize, column: &str) -> Result<Value> {
         }
         "FLOAT" => row.try_get::<f32, _>(index).map(|v| Value::Float(v.into())),
         "DOUBLE" => row.try_get(index).map(Value::Float),
+        "DECIMAL" => row.try_get_unchecked(index).map(decimal),
         _ if text => row.try_get_unchecked(index).map(Value::Text),
         "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" => {
             row.try_get_unchecked(index).map(Value::Bytes)

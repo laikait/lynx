@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lynx::{
-    Booted, Config, Connections, Database, Engine, Error, Executor, ForeignAction, Method, Migration, Migrator, Owned,
-    Query, Request, StatusCode, Tables, Value, header, seed,
+    Aggregate, Booted, Config, Connections, Database, Engine, Error, Executor, ForeignAction, Method, Migration,
+    Migrator, Owned, Query, Request, StatusCode, Tables, Value, header, seed,
 };
 use module_accounts::Accounts;
 
@@ -648,4 +648,156 @@ async fn queries_go_on_after_another_connection_changes_the_table() {
         }
     }
     let _ = std::fs::remove_file(&file);
+}
+
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct Region {
+    region: String,
+    orders: i64,
+    total: i64,
+    mean: f64,
+}
+
+#[tokio::test]
+async fn tables_are_joined_grouped_and_added_up() {
+    fn up(tables: &mut Tables) {
+        tables.create("customers", |t| {
+            t.id();
+            t.string("region");
+        });
+        tables.create("orders", |t| {
+            t.id();
+            t.big_integer("customer_id");
+            t.string("status");
+            t.big_integer("total");
+        });
+    }
+    for url in databases("joins").await {
+        let mut db = Database::open(&url, 1).unwrap();
+        let step = [migration("2026_12_04_000010_orders", Migration::new(up))];
+        Migrator::new(db.clone(), &step).migrate().await.unwrap();
+        for region in ["north", "south", "east"] {
+            let row = vec![("region", region.into())];
+            Query::table("customers").insert(&mut db, row).await.unwrap();
+        }
+        // Nobody in the east has ordered.
+        for (customer, status, total) in [(1, "paid", 10), (1, "paid", 25), (1, "open", 7), (2, "paid", 4)] {
+            let row = vec![
+                ("customer_id", customer.into()),
+                ("status", status.into()),
+                ("total", total.into()),
+            ];
+            Query::table("orders").insert(&mut db, row).await.unwrap();
+        }
+
+        let paid = || {
+            Query::table("customers AS c")
+                .select(&["c.region"])
+                .aggregate(Aggregate::count(), "orders")
+                .aggregate(Aggregate::sum("o.total"), "total")
+                .aggregate(Aggregate::avg("o.total"), "mean")
+                .join_with("orders AS o", |join| {
+                    join.on("o.customer_id", "=", "c.id").filter("o.status", "=", "paid")
+                })
+                .group_by(&["c.region"])
+                .order_by_desc("total")
+        };
+        let region = |region: &str, orders, total, mean| Region {
+            region: region.to_owned(),
+            orders,
+            total,
+            mean,
+        };
+        let found: Vec<Region> = paid().get_as(&mut db).await.unwrap();
+        let expected = [region("north", 2, 35, 17.5), region("south", 1, 4, 4.0)];
+        assert_eq!(found, expected, "{url}");
+
+        let large = paid().having(Aggregate::sum("o.total"), ">", 10);
+        assert_eq!(large.count(&mut db).await.unwrap(), 1, "{url}");
+        assert!(large.exists(&mut db).await.unwrap());
+        let none = paid().having(Aggregate::count(), ">", 5);
+        assert_eq!(none.count(&mut db).await.unwrap(), 0, "{url}");
+        assert!(!none.exists(&mut db).await.unwrap());
+        let second = paid().page(&mut db, 2, 1).await.unwrap();
+        assert_eq!((second.total, second.pages), (2, 2), "{url}");
+        assert_eq!(second.items[0].text("region").unwrap(), "south");
+
+        // Every customer, with or without an order.
+        let all = Query::table("customers")
+            .select(&["customers.region AS name", "orders.total"])
+            .left_join("orders", "orders.customer_id", "=", "customers.id");
+        assert_eq!(all.count(&mut db).await.unwrap(), 5, "{url}");
+        let without = all.clone().filter_null("orders.id").get(&mut db).await.unwrap();
+        assert_eq!(without.len(), 1);
+        assert_eq!(without[0].text("name").unwrap(), "east");
+        assert_eq!(without[0].get("total").unwrap(), &Value::Null);
+        let whole = Query::table("orders AS o")
+            .select(&["o.*"])
+            .join("customers AS c", "c.id", "=", "o.customer_id")
+            .filter("c.region", "=", "south")
+            .first(&mut db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(whole.int("total").unwrap(), 4);
+
+        let orders = || Query::table("orders");
+        let sum = orders().sum(&mut db, "total").await.unwrap();
+        assert_eq!(sum, Some(Value::Int(46)), "{url}");
+        assert_eq!(orders().min(&mut db, "total").await.unwrap(), Some(Value::Int(4)));
+        assert_eq!(orders().max(&mut db, "total").await.unwrap(), Some(Value::Int(25)));
+        let latest = orders().max(&mut db, "status").await.unwrap();
+        assert_eq!(latest, Some(Value::Text("paid".to_owned())), "{url}");
+        assert!(orders().avg(&mut db, "total").await.unwrap().is_some());
+        let missing = orders().filter("id", ">", 100);
+        assert_eq!(missing.sum(&mut db, "total").await.unwrap(), None, "{url}");
+
+        // One row of aggregates, whatever matches.
+        let counted = orders().aggregate(Aggregate::count_of("id"), "n");
+        assert_eq!(counted.count(&mut db).await.unwrap(), 1, "{url}");
+        let empty = counted.clone().filter("id", ">", 100);
+        assert_eq!(empty.first(&mut db).await.unwrap().unwrap().int("n").unwrap(), 0);
+        assert!(empty.exists(&mut db).await.unwrap());
+
+        let bigger = orders().filter_column("total", ">", "customer_id");
+        assert_eq!(bigger.count(&mut db).await.unwrap(), 4, "{url}");
+
+        // What only reads is refused by writes, and joins by a cursor.
+        let joined = orders()
+            .join("customers", "customers.id", "=", "orders.customer_id")
+            .filter("orders.id", "=", 1);
+        assert!(joined.delete(&mut db).await.is_err());
+        assert!(joined.cursor(&mut db, 10, None).await.is_err());
+        assert!(paid().sum(&mut db, "o.total").await.is_err());
+        let grouped = orders().group_by(&["status"]).filter("id", "=", 1);
+        assert!(grouped.update(&mut db, vec![("total", 1.into())]).await.is_err());
+        assert_eq!(orders().count(&mut db).await.unwrap(), 4);
+    }
+}
+
+// What the servers add up in decimals loses no digit.
+#[tokio::test]
+async fn decimals_of_the_servers_are_read_exactly() {
+    for url in databases("decimals").await {
+        if url.starts_with("sqlite") {
+            continue;
+        }
+        let mut db = Database::open(&url, 1).unwrap();
+        let text = |v: &str| Value::Text(v.to_owned());
+        for (written, expected) in [
+            ("0", Value::Int(0)),
+            ("-42", Value::Int(-42)),
+            ("100000000", Value::Int(100_000_000)),
+            ("9223372036854775807", Value::Int(i64::MAX)),
+            ("92233720368547758070000", text("92233720368547758070000")),
+            ("10.50", text("10.50")),
+            ("-0.000012345", text("-0.000012345")),
+            ("12345678901.000100", text("12345678901.000100")),
+        ] {
+            let places = written.split_once('.').map_or(0, |(_, fraction)| fraction.len());
+            let sql = format!("SELECT CAST('{written}' AS DECIMAL(40, {places})) AS \"n\"");
+            let rows = db.fetch(&sql, Vec::new()).await.unwrap();
+            assert_eq!(rows[0].get("n").unwrap(), &expected, "{written} on {url}");
+        }
+    }
 }
