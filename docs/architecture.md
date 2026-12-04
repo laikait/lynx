@@ -326,8 +326,9 @@ Differences from LPHP:
 - The password is a plain string; there is no `Secret` type.
 - A browser asking for a page it must be logged in for (a GET accepting `text/html`, refused with 401) is sent to `/login?next=..`, and after logging in to that page; without one, to `/account`. `Accounts` does this with an `error.response` filter, reading the `PageRequest` the HTTP layer leaves in the context of a failed page request. `next` comes from outside, so only a path of this site is followed, and it is checked both when the form is shown and when it is sent. Everything else still gets the 401.
 - Accounts passwords need 8 characters. There is no `auth:hash` command, since `accounts:create` stores the account itself.
+- A password is changed on `/account`, by a form where LPHP has a JSON endpoint. As there, the current one is asked for, every session ends, this one included, and the change is refused if the account has changed since it was checked. The current password is counted under the login limits, and the route takes 10 requests a minute.
 
-Not yet: API tokens, password reset, email verification, two-factor and social login.
+Not yet: API tokens, password reset by email (an administrator sets one with `accounts:password`), email verification, two-factor and social login.
 
 ### Capabilities and roles
 

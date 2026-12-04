@@ -3,6 +3,15 @@
 {% block content %}
 <h1>Your account</h1>
 <p>Signed in as {{ name }}.</p>
+{% if status %}<p role="status">{{ status }}</p>{% endif %}
+<h2>Change your password</h2>
+<form method="post" action="{{ url("account.password") }}">
+{{ csrf_field() }}
+<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+<label>New password <input name="password" type="password" autocomplete="new-password" minlength="{{ minimum }}" required></label>
+<label>New password again <input name="password_confirmation" type="password" autocomplete="new-password" minlength="{{ minimum }}" required></label>
+<button>Change password</button>
+</form>
 <form method="post" action="{{ url("logout") }}">
 {{ csrf_field() }}
 <button>Log out</button>

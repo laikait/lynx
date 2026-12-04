@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use lynx::{
     Auth, Booted, Config, Connections, Engine, Method, Migrator, ModuleContext, Query, Request, Response, Result,
-    Sessions, StatusCode, header,
+    Sessions, StatusCode, UserProvider, header,
 };
 use module_accounts::Accounts;
 
@@ -30,8 +30,15 @@ async fn who(request: Request, auth: Arc<Auth>) -> Result<Response> {
 }
 
 async fn boot() -> Booted {
+    boot_with(&[]).await
+}
+
+async fn boot_with(settings: &[(&str, &str)]) -> Booted {
     let mut config = Config::default();
     config.set("database.connections.default.url", "sqlite::memory:");
+    for (key, value) in settings {
+        config.set(key, *value);
+    }
     let templates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../templates");
     let booted = app::install(Engine::new(config, templates))
         .module("Probe", probe)
@@ -395,4 +402,93 @@ async fn notes_are_read_by_anyone_and_added_only_after_logging_in() {
     let added = browser.post(&booted, "/notes", "title=Invited").await;
     assert_eq!(added.status, StatusCode::SEE_OTHER);
     assert!(body(&browser.get(&booted, "/notes").await).contains("Invited"));
+}
+
+// The change form as sent, and the page it leads to with what that page says.
+async fn change(browser: &mut Browser, booted: &Booted, current: &str, new: &str, again: &str) -> (String, String) {
+    let encoded = |text: &str| text.replace(' ', "+");
+    let form = format!(
+        "current_password={}&password={}&password_confirmation={}",
+        encoded(current),
+        encoded(new),
+        encoded(again)
+    );
+    let response = browser.post(booted, "/account/password", &form).await;
+    assert_eq!(response.status, StatusCode::SEE_OTHER, "{}", body(&response));
+    let to = response.headers[header::LOCATION].to_str().unwrap().to_owned();
+    let page = body(&browser.get(booted, &to).await);
+    (to, page)
+}
+
+#[tokio::test]
+async fn a_password_is_changed_only_with_the_current_one_and_ends_every_session() {
+    const NEW: &str = "staple battery horse";
+    let booted = boot().await;
+    let (mut here, mut elsewhere) = (Browser::default(), Browser::default());
+    here.log_in(&booted, "ada@example.test", PASSWORD).await;
+    elsewhere.log_in(&booted, "ada@example.test", PASSWORD).await;
+
+    for (current, new, again, said) in [
+        ("not the password", NEW, NEW, "current password is not right"),
+        (PASSWORD, "short", "short", "at least 8 characters"),
+        (PASSWORD, NEW, "something else", "not the same"),
+    ] {
+        let (to, page) = change(&mut here, &booted, current, new, again).await;
+        assert_eq!(to, "/account");
+        assert!(page.contains(said), "{page}");
+    }
+    assert!(elsewhere.signed_in(&booted).await, "nothing has changed yet");
+
+    let (to, page) = change(&mut here, &booted, PASSWORD, NEW, NEW).await;
+    assert_eq!(to, "/login");
+    assert!(page.contains("has been changed"), "{page}");
+    assert!(!here.signed_in(&booted).await);
+    assert!(!elsewhere.signed_in(&booted).await);
+    let old = Browser::default().log_in(&booted, "ada@example.test", PASSWORD).await;
+    assert_eq!(old, "/login");
+    let new = Browser::default().log_in(&booted, "ada@example.test", NEW).await;
+    assert_eq!(new, "/account");
+
+    // Somebody not logged in has no password to change.
+    let mut stranger = Browser::default();
+    stranger.get(&booted, "/login").await;
+    let refused = stranger.post(&booted, "/account/password", "password=x").await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn guessing_the_current_password_is_limited_like_a_login() {
+    let booted = boot_with(&[("auth.throttle.per_login", "2/1h")]).await;
+    let mut browser = Browser::default();
+    browser.log_in(&booted, "ada@example.test", PASSWORD).await;
+    for _ in 0..2 {
+        change(
+            &mut browser,
+            &booted,
+            "a guess at it",
+            "another password",
+            "another password",
+        )
+        .await;
+    }
+    let form = "current_password=one+more&password=another+password&password_confirmation=another+password";
+    let refused = browser.post(&booted, "/account/password", form).await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_change_does_not_undo_a_reset_made_meanwhile() {
+    let booted = boot().await;
+    let accounts = accounts(&booted);
+    let read = accounts.by_login("ada@example.test").await.unwrap().unwrap();
+    accounts
+        .set_password("ada@example.test", "set by an administrator")
+        .await
+        .unwrap();
+
+    assert!(!accounts.change_password(&read, "chosen too late").await.unwrap());
+    let after = Browser::default()
+        .log_in(&booted, "ada@example.test", "set by an administrator")
+        .await;
+    assert_eq!(after, "/account");
 }

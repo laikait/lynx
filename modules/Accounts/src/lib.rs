@@ -1,5 +1,6 @@
-//! Accounts kept in the database, with pages to log in and out. The engine knows
-//! nothing about them beyond the `UserProvider` implemented here. Which roles
+//! Accounts kept in the database, with pages to log in and out and to change a
+//! password. The engine knows nothing about them beyond the `UserProvider`
+//! implemented here. Which roles
 //! exist is declared by modules; which of them an account holds is stored here.
 
 use std::collections::HashMap;
@@ -142,6 +143,10 @@ fn is_local(target: &str) -> bool {
         && bytes.iter().all(|b| b.is_ascii_graphic() && *b != b'\\')
 }
 
+fn long_enough(password: &str) -> bool {
+    password.chars().count() >= MINIMUM_PASSWORD
+}
+
 fn id_of(account: &Account) -> Result<i64> {
     account.identity.id.parse().map_err(Error::internal)
 }
@@ -228,7 +233,7 @@ impl Accounts {
     }
 
     async fn hashed(&self, password: &str) -> Result<String> {
-        if password.chars().count() < MINIMUM_PASSWORD {
+        if !long_enough(password) {
             return Err(Error::internal(format!(
                 "a password needs at least {MINIMUM_PASSWORD} characters"
             )));
@@ -267,6 +272,34 @@ impl Accounts {
             ("revision", revision()?.into()),
         ];
         self.change(email, changes).await
+    }
+
+    /// A new password for an account as it was just read, which also logs it out
+    /// everywhere. `false`, and nothing changed, if it has since been suspended
+    /// or had its password set: whoever did that meant it to stand.
+    pub async fn change_password(&self, account: &Account, password: &str) -> Result<bool> {
+        let Some(read) = account.revision.as_deref() else {
+            return Ok(false);
+        };
+        let changes = vec![
+            ("password_hash", self.hashed(password).await?.into()),
+            ("revision", revision()?.into()),
+        ];
+        let unchanged = Query::table(TABLE)
+            .filter("id", "=", id_of(account)?)
+            .filter("revision", "=", read)
+            .filter("active", "=", true);
+        Ok(unchanged.update(&mut self.db()?, changes).await? > 0)
+    }
+
+    // What the account of that id logs in with.
+    async fn email_of(&self, id: &str) -> Result<String> {
+        let id: i64 = id.parse().map_err(Error::internal)?;
+        let query = Query::table(TABLE).filter("id", "=", id);
+        match query.value(&mut self.db()?, "email").await? {
+            Some(Value::Text(email)) => Ok(email),
+            _ => Err(Error::not_found()),
+        }
     }
 
     /// A suspended account cannot log in and loses the sessions it has.
@@ -334,6 +367,10 @@ pub fn module(m: &mut ModuleContext) {
         r.post(LOGIN_PATH, log_in);
         r.post("/logout", log_out).name("logout");
         r.get("/account", home).name("account").auth();
+        r.post("/account/password", change_own_password)
+            .name("account.password")
+            .auth()
+            .rate_limit("10/1m");
     });
 
     // A browser asking for a page it must be logged in for is shown the way.
@@ -409,11 +446,54 @@ async fn log_out(request: Request, auth: Arc<Auth>, urls: Arc<Urls>) -> Result<R
     Response::redirect(&urls.to("login", &[])?)
 }
 
-async fn home(request: Request, auth: Arc<Auth>, views: Arc<Views>) -> Result<Response> {
+async fn home(request: Request, auth: Arc<Auth>, views: Arc<Views>, sessions: Arc<Sessions>) -> Result<Response> {
     let user = auth.identity(&request.ctx).await?;
-    let data = serde_json::json!({ "name": user.name });
+    let status = sessions.open(&request.ctx).await?.get::<String>("status");
+    let data = serde_json::json!({ "name": user.name, "status": status, "minimum": MINIMUM_PASSWORD });
     let page = views.render(&request.ctx, "@Accounts/account", data).await?;
     Ok(Response::html(page))
+}
+
+// The current password is asked for again: a browser left logged in, or a
+// stolen session, is not enough to take the account over.
+async fn change_own_password(
+    request: Request,
+    accounts: Arc<Accounts>,
+    auth: Arc<Auth>,
+    sessions: Arc<Sessions>,
+    urls: Arc<Urls>,
+) -> Result<Response> {
+    let identity = auth.identity(&request.ctx).await?;
+    let typed = |name: &str| request.input(name).unwrap_or_default();
+    let new = typed("password");
+
+    // Said before the current one is looked at.
+    let mut problem = if !long_enough(&new) {
+        Some(format!("A new password needs at least {MINIMUM_PASSWORD} characters."))
+    } else if new != typed("password_confirmation") {
+        Some("The two new passwords are not the same.".to_owned())
+    } else {
+        None
+    };
+    if problem.is_none() {
+        let email = accounts.email_of(&identity.id).await?;
+        // Counted as a login is, so that guessing here is limited too.
+        match auth.verify(&request.ctx, &email, &typed("current_password")).await? {
+            Some(account) if accounts.change_password(&account, &new).await? => {}
+            Some(_) => return Err(Error::http(409, "The account has just changed. Log in again.")),
+            None => problem = Some("The current password is not right.".to_owned()),
+        }
+    }
+    if let Some(problem) = problem {
+        sessions.open(&request.ctx).await?.flash("status", problem)?;
+        return Response::redirect(&urls.to("account", &[])?);
+    }
+
+    // As LPHP does, this browser logs in again too.
+    auth.logout(&request.ctx).await?;
+    let session = sessions.open(&request.ctx).await?;
+    session.flash("status", "Your password has been changed. Log in with the new one.")?;
+    Response::redirect(&urls.to("login", &[])?)
 }
 
 async fn sidebar(ctx: RequestContext, auth: Arc<Auth>) -> Result<serde_json::Value> {
