@@ -134,7 +134,10 @@ impl Tables {
                             let default = literal(dialect, default)?;
                             // MySQL takes a default for long text only as an expression.
                             match (dialect, &column.kind) {
-                                (Dialect::Mysql, Kind::Text) => sql.push_str(&format!(" DEFAULT ({default})")),
+                                (Dialect::Mysql, Kind::Text) => {
+                                    let default = expression(column.default.as_ref(), default);
+                                    sql.push_str(&format!(" DEFAULT ({default})"));
+                                }
                                 _ => sql.push_str(&format!(" DEFAULT {default}")),
                             }
                         }
@@ -167,6 +170,20 @@ impl Tables {
             }
         }
         Ok(statements)
+    }
+}
+
+// MySQL 8 keeps an expression as SQL it writes itself, with backslash escapes,
+// and reads that back under `NO_BACKSLASH_ESCAPES`: a quoted string with a
+// quote, backslash or line break in it breaks or changes. Bytes written in hex
+// have nothing to escape.
+fn expression(value: Option<&Value>, literal: String) -> String {
+    match value {
+        Some(Value::Text(text)) if !text.is_empty() => {
+            let hex: String = text.bytes().map(|byte| format!("{byte:02X}")).collect();
+            format!("CONVERT(X'{hex}' USING utf8mb4)")
+        }
+        _ => literal,
     }
 }
 

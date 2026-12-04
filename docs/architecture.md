@@ -388,6 +388,7 @@ On both kinds of server, unlike SQLite:
 - After a deadlock or a lock wait timeout the transaction refuses everything more, and `commit` returns an error.
 - Each connection adds `ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES` and `STRICT_ALL_TABLES` to the server's `sql_mode`, and uses `READ COMMITTED`. A server with its binary log in `STATEMENT` format refuses writes at that level: use `MIXED` or `ROW`.
 - MySQL's default way of checking a password needs an encrypted connection.
+- In your own `CREATE` or `ALTER` statements, MySQL 8 can refuse or change a quoted string inside an expression default if it has a quote, backslash or line break, because of `NO_BACKSLASH_ESCAPES`. `t.text(..).default_value(..)` writes it in hex to avoid this.
 - A table or column name may be 64 bytes.
 
 ### Repositories and pagination

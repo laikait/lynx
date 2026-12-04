@@ -361,11 +361,14 @@ async fn text_too_long_for_a_mysql_string_is_the_senders_mistake() {
             "nothing cut short"
         );
 
-        // A default on long text, which MySQL takes only as an expression.
+        // A default on long text, which MySQL takes only as an expression, and
+        // one on a string, both with what SQL might want escaped.
         fn up(tables: &mut Tables) {
             tables.create("defaults", |t| {
                 t.id();
-                t.text("body").default_value(r"a \ ' b");
+                t.text("body").default_value("a \\ ' b\n\té");
+                t.string("title").default_value("a \\ ' b\n\té");
+                t.text("empty").default_value("");
             });
         }
         let migration = [Owned {
@@ -378,6 +381,8 @@ async fn text_too_long_for_a_mysql_string_is_the_senders_mistake() {
             .await
             .unwrap();
         let row = Query::table("defaults").first(&mut db).await.unwrap().unwrap();
-        assert_eq!(row.text("body").unwrap(), r"a \ ' b");
+        assert_eq!(row.text("body").unwrap(), "a \\ ' b\n\té");
+        assert_eq!(row.text("title").unwrap(), "a \\ ' b\n\té");
+        assert_eq!(row.text("empty").unwrap(), "");
     }
 }
