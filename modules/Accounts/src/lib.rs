@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lynx::{
     Account, Auth, Authorizer, BoxFuture, Config, Connections, Database, ERROR_RESPONSE, Encrypter, Error, Field,
-    Identity, Input, Limit, Mailer, ModuleContext, PageRequest, Passwords, Query, RateLimiter, Request, RequestContext,
-    Response, Result, Schema, Sessions, StatusCode, Urls, UserProvider, Value, Views, header,
+    Identity, Input, Limit, Mailer, ModuleContext, PageRequest, Passwords, Query, Queue, RateLimiter, Request,
+    RequestContext, Response, Result, Schema, Sessions, StatusCode, Urls, UserProvider, Value, Views, header,
 };
 use serde::{Deserialize, Serialize};
 
@@ -375,11 +375,19 @@ pub fn module(m: &mut ModuleContext) {
                 b.get::<Encrypter>()?,
                 b.get::<Mailer>()?,
                 b.get::<Urls>()?,
+                b.get::<Queue>()?,
                 b.get::<Config>()?.u64("Accounts.reset_minutes", 60),
             ))
         });
     });
     m.user_provider::<Accounts>();
+    m.job(|job: reset::ResetMail, reset: Arc<PasswordReset>| async move { reset.send(&job.email).await.map(drop) });
+    // Only the rows that have run out; needs `schedule:run` to be called.
+    m.schedules(|s| {
+        s.command("session:gc", &[])
+            .daily_at("03:00")
+            .describe("Delete expired sessions");
+    });
     // Everything any module declares. Given only on purpose, with accounts:grant.
     m.role("admin", &["*"], &[]);
 
@@ -533,7 +541,7 @@ async fn forgot(
         return Response::redirect(&urls.to("password.forgot", &[])?);
     }
     limiter.attempt(&format!("password-reset:{email}"), RESETS_PER_EMAIL)?;
-    reset.send_later(email);
+    reset.send_later(&request.ctx, email).await?;
     session.flash(
         "status",
         "If that address has an account, a link to reset its password is on its way.",

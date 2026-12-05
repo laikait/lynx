@@ -207,6 +207,17 @@ impl Commands {
         Ok(())
     }
 
+    /// Whether `args` names a command and is understood by it. Nothing runs.
+    pub fn accepts(&self, args: &[String]) -> Result<()> {
+        let Some((name, rest)) = args.split_first() else {
+            return Err(Error::boot("no command was named"));
+        };
+        let command = self.commands.get(name);
+        let command = command.ok_or_else(|| Error::boot(format!("there is no command \"{name}\"")))?;
+        let parsed = command.parse(rest);
+        parsed.map(drop).map_err(|e| Error::boot(format!("{name}: {e}")))
+    }
+
     /// Runs `args[0]` and returns the exit code.
     pub async fn dispatch(&self, args: &[String], services: Services) -> i32 {
         let Some((name, rest)) = args.split_first() else {
@@ -293,5 +304,10 @@ mod tests {
         assert_eq!(run("sync").await, OK);
         assert_eq!(run("sync --nope").await, USAGE);
         assert_eq!(run("synk").await, NOT_FOUND);
+
+        let line = |line: &str| line.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert!(commands.accepts(&line("sync --limit 5")).is_ok());
+        assert!(commands.accepts(&line("sync --nope")).is_err());
+        assert!(commands.accepts(&line("synk")).is_err());
     }
 }

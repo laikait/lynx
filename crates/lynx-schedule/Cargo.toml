@@ -1,0 +1,17 @@
+[package]
+name = "lynx-schedule"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lynx-core.workspace = true
+lynx-database.workspace = true
+lynx-migration.workspace = true
+lynx-queue.workspace = true
+getrandom.workspace = true
+jiff.workspace = true
+tokio.workspace = true
+tracing.workspace = true

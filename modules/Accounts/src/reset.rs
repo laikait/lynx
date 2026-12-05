@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use lynx::{Account, Encrypter, Error, Mail, Mailer, RequestContext, Result, Urls, UserProvider};
+use lynx::{Account, Encrypter, Error, Job, Mail, Mailer, Queue, RequestContext, Result, Urls, UserProvider};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::{Accounts, normalised, now};
@@ -13,11 +14,23 @@ const PURPOSE: &str = "accounts.password-reset";
 // for, so that a slow mail server cannot pile up work without end.
 const AT_ONCE: u32 = 32;
 
+// What waits on the queue is the address and not the link: that is made, and
+// the account looked up, when the mail is sent.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ResetMail {
+    pub(crate) email: String,
+}
+
+impl Job for ResetMail {
+    const NAME: &'static str = "accounts.password-reset";
+}
+
 pub struct PasswordReset {
     accounts: Arc<Accounts>,
     encrypter: Arc<Encrypter>,
     mailer: Arc<Mailer>,
     urls: Arc<Urls>,
+    queue: Arc<Queue>,
     minutes: u64,
     sending: Arc<Semaphore>,
 }
@@ -28,6 +41,7 @@ impl PasswordReset {
         encrypter: Arc<Encrypter>,
         mailer: Arc<Mailer>,
         urls: Arc<Urls>,
+        queue: Arc<Queue>,
         minutes: u64,
     ) -> Self {
         Self {
@@ -35,6 +49,7 @@ impl PasswordReset {
             encrypter,
             mailer,
             urls,
+            queue,
             minutes,
             sending: Arc::new(Semaphore::new(AT_ONCE as usize)),
         }
@@ -112,12 +127,18 @@ impl PasswordReset {
         Ok(true)
     }
 
-    /// [`PasswordReset::send`] in the background. A failure is logged. A mail
-    /// still being sent when the application stops is lost.
-    pub fn send_later(self: &Arc<Self>, email: String) {
+    /// [`PasswordReset::send`] without waiting for it, and in the same time
+    /// whether or not the address has an account. With a queue the job waits
+    /// there. Under `sync` it is sent from a task of this process: a failure is
+    /// only logged, and a mail still on its way when the application stops is
+    /// lost.
+    pub async fn send_later(self: &Arc<Self>, ctx: &RequestContext, email: String) -> Result<()> {
+        if self.queue.deferred() {
+            return self.queue.push(ctx, &ResetMail { email }).await;
+        }
         let Ok(permit) = self.sending.clone().try_acquire_owned() else {
             tracing::warn!("too many password reset mails at once: one was not sent");
-            return;
+            return Ok(());
         };
         let reset = self.clone();
         tokio::spawn(async move {
@@ -126,9 +147,10 @@ impl PasswordReset {
             }
             drop(permit);
         });
+        Ok(())
     }
 
-    /// Waits until nothing is being sent in the background.
+    /// Waits until no task of this process is still sending.
     pub async fn settled(&self) {
         // It fails only on a closed semaphore, and this one is never closed.
         let _all = self.sending.acquire_many(AT_ONCE).await;

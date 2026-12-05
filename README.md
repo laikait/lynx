@@ -91,7 +91,7 @@ A module's files are compiled into the application, so build again after changin
 
 To put a block on every page that uses the layout, use `m.slot_with("layout.sidebar", "@Notes/sidebar", 20, sidebar)`, where `sidebar` returns the partial's data. Templates print a slot with `{{ slot("layout.sidebar") }}`; they cannot filter or test what it returns.
 
-For sessions, take `sessions: Arc<Sessions>` and call `let session = sessions.open(&request.ctx).await?`, then `get`, `set`, `flash` or `invalidate`. Run `migrate` first. Run `session:gc` periodically to delete expired sessions. A session ends after two hours without a request, and seven days after it began or was last logged in to; change these with `idle` and `absolute` (in seconds, 0 for no maximum age) in `config/session.toml`.
+For sessions, take `sessions: Arc<Sessions>` and call `let session = sessions.open(&request.ctx).await?`, then `get`, `set`, `flash` or `invalidate`. Run `migrate` first. Expired sessions are deleted by `session:gc`, which `Accounts` schedules nightly. A session ends after two hours without a request, and seven days after it began or was last logged in to; change these with `idle` and `absolute` (in seconds, 0 for no maximum age) in `config/session.toml`.
 
 To check what arrives, declare a schema and read the body into a type of your own:
 
@@ -179,6 +179,10 @@ A request body may be 1 MiB, and all the bodies in progress 128 MiB together; pa
 Files sent by a form with `enctype="multipart/form-data"` are read with `request.file(name)`, and checked and stored with `UploadPolicy`; a whole upload must fit `max_body_bytes`. See [File uploads](docs/architecture.md#file-uploads).
 
 Mail is built with `Mail` and sent with the `Mailer` service. It is only logged until `config/mail.toml` says `transport = "smtp"`; give the password in `MAIL_PASSWORD` and check with `mail:test you@example.com`. See [Mail](docs/architecture.md#mail).
+
+Work that should not make a visitor wait is a job: a type holding its data, run by a handler a module declares with `m.job(..)` and pushed with `queue.push(&request.ctx, &job)`. A `Mail` is a job too. By default it runs at once; with `store = "database"` in `config/queue.toml`, run `migrate` and keep `queue:work` running. A failed job is tried again, then listed by `queue:failed`. See [Queue](docs/architecture.md#queue).
+
+Work that runs at set times is declared with `m.schedules(..)`, as a command, a job or a function with a cron expression or `daily_at("03:00")` and the like. Have one cron line or timer call `schedule:run` every minute, and see `schedule:list` for what is due when. See [Scheduler](docs/architecture.md#scheduler).
 
 A client slow to read a response is disconnected. It has `write_timeout` seconds (30) from when the server first has to wait, plus the time the response takes at `min_write_rate` bytes a second (8192).
 

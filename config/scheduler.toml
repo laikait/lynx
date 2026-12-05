@@ -1,0 +1,8 @@
+# Scheduled tasks are declared by modules and run by `schedule:run`, which one
+# cron line or systemd timer calls every minute. See `schedule:list`.
+
+# The clock their times are read on, such as "Asia/Dhaka".
+timezone = "UTC"
+
+# The database connection that holds the schedule locks, if not the default one.
+# connection = "default"

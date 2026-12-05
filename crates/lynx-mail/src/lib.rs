@@ -142,7 +142,8 @@ fn smtp(config: &Config) -> Result<Transport> {
     })
 }
 
-/// Sends email. There is no queue: [`Mailer::send`] waits for the mail server.
+/// Sends email. [`Mailer::send`] waits for the mail server; to send later, push
+/// the [`Mail`] to the queue.
 pub struct Mailer {
     settings: MailSettings,
     views: Arc<Views>,

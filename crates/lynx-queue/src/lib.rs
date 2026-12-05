@@ -1,0 +1,437 @@
+//! Work put off until later. `queue.store` decides where it waits, not the code
+//! that pushes it: `sync` (the default) runs a job there and then, `database`
+//! keeps it in the `jobs` table until `queue:work` takes it.
+
+mod job;
+mod store;
+
+use std::any::TypeId;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use lynx_core::{Cipher, Config, Error, HookKey, Hooks, RequestContext, Result, Services};
+use lynx_database::{Connections, Database};
+
+pub use job::{Handler, Job};
+pub use store::{Count, Failed, MIGRATION, MIGRATION_NAME};
+
+use job::Run;
+use store::Claimed;
+
+/// After a job was pushed.
+pub const JOB_QUEUED: HookKey<JobEvent> = HookKey::new("job.queued");
+/// Before a job runs.
+pub const JOB_STARTED: HookKey<JobEvent> = HookKey::new("job.started");
+/// After a job ran without error.
+pub const JOB_FINISHED: HookKey<JobEvent> = HookKey::new("job.finished");
+/// After a job returned an error, panicked or ran out of time.
+pub const JOB_FAILED: HookKey<JobEvent> = HookKey::new("job.failed");
+
+// The longest wait before a job is tried again, and the first.
+const LONGEST_BACKOFF: Duration = Duration::from_secs(600);
+const FIRST_BACKOFF: u64 = 5;
+// How much longer than `queue.timeout` a claim lasts, so that a job is stopped
+// well before another worker may take it.
+const GRACE: Duration = Duration::from_secs(30);
+
+/// What a hook is told. It does not carry the job's data.
+#[derive(Debug, Clone)]
+pub struct JobEvent {
+    pub name: String,
+    pub queue: String,
+    /// The row in `jobs`. None under `sync`.
+    pub id: Option<i64>,
+    /// 0 when queued, then 1 for the first run.
+    pub attempt: u32,
+    /// For [`JOB_FAILED`].
+    pub error: Option<String>,
+    /// For [`JOB_FAILED`]: whether it will be tried again.
+    pub retrying: bool,
+}
+
+/// What became of the job a worker took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    Retrying,
+    /// Out of attempts: in the failed list.
+    GaveUp,
+}
+
+/// How long [`Queue::work`] goes on, besides until told to stop.
+#[derive(Debug, Clone)]
+pub struct WorkOptions {
+    pub queue: String,
+    /// 0 is no limit.
+    pub max_jobs: u64,
+    /// Checked between jobs. Zero is no limit.
+    pub max_time: Duration,
+    /// How long to wait before looking again at an empty queue.
+    pub sleep: Duration,
+    pub until_empty: bool,
+}
+
+impl Default for WorkOptions {
+    fn default() -> Self {
+        Self {
+            queue: "default".to_owned(),
+            max_jobs: 0,
+            max_time: Duration::ZERO,
+            sleep: Duration::from_secs(1),
+            until_empty: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Worked {
+    pub done: u64,
+    pub retrying: u64,
+    pub gave_up: u64,
+}
+
+/// What `config/queue.toml` says.
+#[derive(Debug, Clone)]
+pub struct QueueSettings {
+    deferred: bool,
+    connection: Option<String>,
+    tries: u32,
+    timeout: Duration,
+}
+
+impl QueueSettings {
+    pub fn from_config(config: &Config) -> Result<Self> {
+        let deferred = match config.str("queue.store").unwrap_or("sync") {
+            "sync" => false,
+            "database" => true,
+            other => {
+                return Err(Error::boot(format!(
+                    "queue.store is \"{other}\": it can be sync or database"
+                )));
+            }
+        };
+        Ok(Self {
+            deferred,
+            connection: config
+                .str("queue.connection")
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned),
+            tries: u32::try_from(config.u64("queue.tries", 3).clamp(1, 1000)).unwrap_or(3),
+            timeout: Duration::from_secs(config.u64("queue.timeout", 60).clamp(1, 86_400)),
+        })
+    }
+}
+
+struct Registered {
+    kind: TypeId,
+    module: &'static str,
+    run: Run,
+}
+
+/// The queue an application is handed.
+pub struct Queue {
+    settings: QueueSettings,
+    connections: Arc<Connections>,
+    hooks: Arc<Hooks>,
+    // Without an application key the data is stored as it is.
+    cipher: Option<Arc<dyn Cipher>>,
+    handlers: OnceLock<HashMap<&'static str, Registered>>,
+}
+
+// Data sealed for one job opens as no other.
+fn purpose(name: &str) -> String {
+    format!("queue:{name}")
+}
+
+fn backoff(attempt: u32) -> Duration {
+    let seconds = FIRST_BACKOFF.saturating_mul(1 << attempt.saturating_sub(1).min(20));
+    Duration::from_secs(seconds).min(LONGEST_BACKOFF)
+}
+
+fn event(name: &str, queue: &str, id: Option<i64>, attempt: u32) -> JobEvent {
+    JobEvent {
+        name: name.to_owned(),
+        queue: queue.to_owned(),
+        id,
+        attempt,
+        error: None,
+        retrying: false,
+    }
+}
+
+impl Queue {
+    pub fn new(
+        settings: QueueSettings,
+        connections: Arc<Connections>,
+        hooks: Arc<Hooks>,
+        cipher: Option<Arc<dyn Cipher>>,
+    ) -> Self {
+        Self {
+            settings,
+            connections,
+            hooks,
+            cipher,
+            handlers: OnceLock::new(),
+        }
+    }
+
+    /// For the engine, once: handlers may use the queue, so it exists first.
+    pub fn register(&self, handlers: Vec<Handler>, services: &Services) -> Result<()> {
+        let mut registered: HashMap<&'static str, Registered> = HashMap::new();
+        for handler in handlers {
+            let (name, module) = (handler.name, handler.module);
+            if name.is_empty() || handler.queue.is_empty() {
+                return Err(Error::boot(format!("module {module} has a job with an empty name")));
+            }
+            if let Some(other) = registered.get(name) {
+                return Err(Error::boot(format!(
+                    "both {} and {module} declare the job \"{name}\"",
+                    other.module
+                )));
+            }
+            let run =
+                (handler.bind)(services).map_err(|e| Error::boot(format!("job {name} (module {module}): {e}")))?;
+            let kind = handler.kind;
+            registered.insert(name, Registered { kind, module, run });
+        }
+        self.handlers
+            .set(registered)
+            .map_err(|_| Error::boot("jobs were registered twice"))
+    }
+
+    /// Whether a pushed job waits for a worker. False under `sync`.
+    pub fn deferred(&self) -> bool {
+        self.settings.deferred
+    }
+
+    pub fn describe(&self) -> &'static str {
+        match self.settings.deferred {
+            true => "database (jobs wait for queue:work)",
+            false => "sync (jobs run immediately, where they are pushed)",
+        }
+    }
+
+    /// Whether [`Queue::push`] would take this job.
+    pub fn accepts<J: Job>(&self, job: &J) -> Result<()> {
+        self.accepted(job).map(drop)
+    }
+
+    fn accepted<J: Job>(&self, job: &J) -> Result<&Registered> {
+        let registered = self.handlers.get().and_then(|handlers| handlers.get(J::NAME));
+        let Some(registered) = registered.filter(|r| r.kind == TypeId::of::<J>()) else {
+            return Err(Error::internal(format!(
+                "no module declares the job \"{}\" with this type",
+                J::NAME
+            )));
+        };
+        job.check()?;
+        Ok(registered)
+    }
+
+    fn database(&self) -> Result<Database> {
+        self.connections.get(self.settings.connection.as_deref())
+    }
+
+    /// Queues a job to run as soon as it can. Under `sync` it runs now, and its
+    /// error is the caller's.
+    pub async fn push<J: Job>(&self, ctx: &RequestContext, job: &J) -> Result<()> {
+        self.later(ctx, Duration::ZERO, job).await
+    }
+
+    /// [`Queue::push`], not before `delay` has passed. `sync` cannot wait, and
+    /// runs it now.
+    pub async fn later<J: Job>(&self, ctx: &RequestContext, delay: Duration, job: &J) -> Result<()> {
+        // Refused here, where the mistake is, and not by a worker later on.
+        let registered = self.accepted(job)?;
+        let data = serde_json::to_string(job)
+            .map_err(|_| Error::internal(format!("the job \"{}\" cannot be written", J::NAME)))?;
+        if !self.settings.deferred {
+            return self.run_here(ctx, J::NAME, J::QUEUE, registered, data).await;
+        }
+        let data = match &self.cipher {
+            Some(cipher) => cipher.seal(&data, &purpose(J::NAME))?,
+            None => data,
+        };
+        let id = store::insert(&mut self.database()?, J::QUEUE, J::NAME, data, delay).await?;
+        self.announce(JOB_QUEUED, ctx, &event(J::NAME, J::QUEUE, Some(id), 0))
+            .await;
+        Ok(())
+    }
+
+    // What is read back is what a worker would be given.
+    async fn run_here(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+        queue: &str,
+        registered: &Registered,
+        data: String,
+    ) -> Result<()> {
+        let mut told = event(name, queue, None, 0);
+        self.announce(JOB_QUEUED, ctx, &told).await;
+        told.attempt = 1;
+        self.announce(JOB_STARTED, ctx, &told).await;
+        let outcome = (registered.run)(data).await;
+        match &outcome {
+            Ok(()) => self.announce(JOB_FINISHED, ctx, &told).await,
+            Err(error) => {
+                told.error = Some(error.to_string());
+                self.announce(JOB_FAILED, ctx, &told).await;
+            }
+        }
+        outcome
+    }
+
+    // A listener that fails changes nothing about what became of the job.
+    async fn announce(&self, key: HookKey<JobEvent>, ctx: &RequestContext, told: &JobEvent) {
+        if let Err(error) = self.hooks.fire(key, ctx, told).await {
+            tracing::error!(%error, hook = key.name(), job = %told.name, "a job listener failed");
+        }
+    }
+
+    /// Takes the next due job of a queue and runs it. `None` if there is none.
+    pub async fn run_next(&self, queue: &str) -> Result<Option<Outcome>> {
+        let mut database = self.database()?;
+        let hold = self.settings.timeout + GRACE;
+        let Some(job) = store::claim(&mut database, queue, hold).await? else {
+            return Ok(None);
+        };
+        let ctx = RequestContext::new();
+        let started = u32::try_from(job.attempts).unwrap_or(u32::MAX);
+        let mut told = event(&job.name, queue, Some(job.id), started.saturating_add(1));
+
+        // Every attempt was started and none ended: running it again could take
+        // down this worker too.
+        let result = if started >= self.settings.tries {
+            Err(format!("it was started {started} times and never finished"))
+        } else {
+            self.announce(JOB_STARTED, &ctx, &told).await;
+            self.run_stored(&job).await
+        };
+
+        let outcome = match result {
+            Ok(()) => {
+                store::delete(&mut database, &job).await?;
+                self.announce(JOB_FINISHED, &ctx, &told).await;
+                tracing::info!(job = %job.name, id = job.id, "job done");
+                Outcome::Done
+            }
+            Err(error) => {
+                told.retrying = told.attempt < self.settings.tries;
+                let outcome = if told.retrying {
+                    store::release(&mut database, &job, backoff(told.attempt), &error).await?;
+                    tracing::warn!(job = %job.name, id = job.id, %error, "job failed, will be tried again");
+                    Outcome::Retrying
+                } else {
+                    store::fail(&mut database, &job, &error).await?;
+                    tracing::error!(job = %job.name, id = job.id, %error, "job given up on");
+                    Outcome::GaveUp
+                };
+                told.error = Some(error);
+                self.announce(JOB_FAILED, &ctx, &told).await;
+                outcome
+            }
+        };
+        Ok(Some(outcome))
+    }
+
+    // As a task of its own, so that a panic ends the job and not the worker, and
+    // so that it can be stopped when its time is up.
+    async fn run_stored(&self, job: &Claimed) -> Result<(), String> {
+        let handlers = self.handlers.get();
+        let Some(registered) = handlers.and_then(|handlers| handlers.get(job.name.as_str())) else {
+            return Err("no module declares this job".to_owned());
+        };
+        let data = match &self.cipher {
+            Some(cipher) => cipher
+                .open(&job.payload, &purpose(&job.name))
+                .ok_or("its data was not written with this application's key")?,
+            None => job.payload.clone(),
+        };
+        let run = registered.run.clone();
+        let mut task = tokio::spawn(async move { run(data).await });
+        match tokio::time::timeout(self.settings.timeout, &mut task).await {
+            Ok(Ok(outcome)) => outcome.map_err(|e| e.to_string()),
+            Ok(Err(_)) => Err("it panicked".to_owned()),
+            Err(_) => {
+                task.abort();
+                let _ = task.await;
+                Err(format!("it took longer than {}s", self.settings.timeout.as_secs()))
+            }
+        }
+    }
+
+    /// Runs jobs one at a time until `stop` resolves, or `options` say enough.
+    /// A job that is running when `stop` resolves is finished first.
+    pub async fn work(&self, options: &WorkOptions, stop: impl Future<Output = ()>) -> Result<Worked> {
+        if !self.settings.deferred {
+            return Err(Error::internal(
+                "queue.store is sync: jobs run where they are pushed, and none wait for a worker",
+            ));
+        }
+        let mut stop = std::pin::pin!(stop);
+        let began = tokio::time::Instant::now();
+        let mut worked = Worked::default();
+        loop {
+            let ran = worked.done + worked.retrying + worked.gave_up;
+            let enough = (options.max_jobs > 0 && ran >= options.max_jobs)
+                || (!options.max_time.is_zero() && began.elapsed() >= options.max_time);
+            if enough {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = &mut stop => break,
+                () = std::future::ready(()) => {}
+            }
+            match self.run_next(&options.queue).await? {
+                Some(Outcome::Done) => worked.done += 1,
+                Some(Outcome::Retrying) => worked.retrying += 1,
+                Some(Outcome::GaveUp) => worked.gave_up += 1,
+                None if options.until_empty => break,
+                None => tokio::select! {
+                    () = &mut stop => break,
+                    () = tokio::time::sleep(options.sleep) => {}
+                },
+            }
+        }
+        Ok(worked)
+    }
+
+    /// How many jobs each queue holds. A queue with none is not listed.
+    pub async fn counts(&self) -> Result<Vec<Count>> {
+        store::counts(&mut self.database()?).await
+    }
+
+    /// The latest jobs given up on, newest first.
+    pub async fn failed(&self, limit: u64) -> Result<Vec<Failed>> {
+        store::failed(&mut self.database()?, limit).await
+    }
+
+    /// Queues a failed job again with its attempts reset, or with `None` every
+    /// one. Returns how many.
+    pub async fn retry(&self, id: Option<i64>) -> Result<u64> {
+        store::retry(&mut self.database()?, id).await
+    }
+
+    /// Deletes a failed job.
+    pub async fn forget(&self, id: i64) -> Result<bool> {
+        store::forget(&mut self.database()?, id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_doubles_up_to_ten_minutes() {
+        let seconds: Vec<u64> = [1, 2, 3, 8, 9, u32::MAX]
+            .map(|attempt| backoff(attempt).as_secs())
+            .into();
+
+        assert_eq!(seconds, [5, 10, 20, 600, 600, 600]);
+    }
+}

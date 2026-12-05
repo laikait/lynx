@@ -150,6 +150,89 @@ curl http://127.0.0.1:8080/health
 
 On `systemctl stop` or `restart`, open requests get up to 10 seconds to finish.
 
+### A worker for queued jobs (optional)
+
+By default a job runs inside the request that pushes it. To have mail and other jobs wait in the database, be tried again when they fail and not delay anybody, set `/opt/lynx/config/queue.toml`:
+
+```toml
+store = "database"
+```
+
+`migrate` (step 5) makes the table. The worker needs the same settings and key as the web service. `/etc/systemd/system/lynx-worker.service`:
+
+```ini
+[Unit]
+Description=LYNX queue worker
+After=network.target
+
+[Service]
+User=lynx
+WorkingDirectory=/opt/lynx
+EnvironmentFile=/etc/lynx/env
+ExecStart=/opt/lynx/app queue:work
+Restart=always
+RestartSec=5
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/lynx/system
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now lynx-worker
+```
+
+On `stop` it finishes the job in hand first. `sudo -u lynx ./app queue:status` counts what is waiting, so a number that only grows means no worker is taking it. If any job names a queue of its own, run a worker with `--queue` for it too.
+
+### Scheduled tasks
+
+Modules declare work that runs at set times; `sudo -u lynx ./app schedule:list` shows it. Nothing runs it until something calls `schedule:run` every minute. A systemd timer does that with the same settings and key as the web service, which a crontab line would not read. `/etc/systemd/system/lynx-schedule.service`:
+
+```ini
+[Unit]
+Description=LYNX scheduled tasks
+
+[Service]
+Type=oneshot
+User=lynx
+WorkingDirectory=/opt/lynx
+EnvironmentFile=/etc/lynx/env
+ExecStart=/opt/lynx/app schedule:run
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/lynx/system
+```
+
+`/etc/systemd/system/lynx-schedule.timer`:
+
+```ini
+[Unit]
+Description=LYNX scheduled tasks, every minute
+
+[Timer]
+OnCalendar=*:0/1
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now lynx-schedule.timer
+```
+
+`migrate` (step 5) makes the table for the locks. Times are read in UTC unless `config/scheduler.toml` says otherwise. Run the timer on one machine or several: a task's scheduled minute is run once. While a run is still going, systemd starts no other, so tasks due meanwhile are missed.
+
 Logs go to the journal (`journalctl -u lynx`). LYNX writes no access log; keep that at the proxy.
 
 ## 7. The proxy
@@ -198,11 +281,9 @@ Do not open port 8080 to the network.
 
 ## 8. Upkeep
 
-**Expired sessions** are removed only on request. In `sudo crontab -u lynx -e`:
+**Failed jobs** stay until somebody looks: `queue:failed` lists them and `queue:failed --retry-all` queues them again.
 
-```cron
-17 3 * * * cd /opt/lynx && ./app session:gc
-```
+**Scheduled tasks** that fail are in `journalctl -u lynx-schedule`. Expired sessions are removed by one of them, `session:gc`, nightly: without the timer of step 6, run that command yourself now and then.
 
 **Backups.** With PostgreSQL use `pg_dump`, and with MySQL or MariaDB `mysqldump --single-transaction`. With SQLite, copy the database with its own backup, which is safe while the application runs, and store it elsewhere:
 
@@ -213,13 +294,13 @@ sudo -u lynx sqlite3 /opt/lynx/system/app.db ".backup /opt/lynx/system/backup.db
 **Upgrades:**
 
 ```bash
-sudo systemctl stop lynx
+sudo systemctl stop lynx lynx-worker lynx-schedule.timer   # leave out what you did not set up
 # back up the database, then replace app, templates/, public/ and any changed settings
 cd /opt/lynx && sudo -u lynx ./app migrate
-sudo systemctl start lynx
+sudo systemctl start lynx lynx-worker lynx-schedule.timer
 ```
 
 ## Limits to plan around
 
 - Run **one instance**. Login and route limits are counted in memory, so they are per process and reset on restart, and a SQLite database is a local file. A database server does not change this.
-- LYNX cannot send email, so there is no password reset by the user. Use `accounts:password`.
+- Users can reset a forgotten password only once mail is set up (step 3). Until then, use `accounts:password`.

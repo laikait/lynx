@@ -8,7 +8,9 @@ publish.workspace = true
 
 [dependencies]
 lynx-core.workspace = true
+lynx-queue.workspace = true
 lynx-template.workspace = true
+base64.workspace = true
 getrandom.workspace = true
 lettre.workspace = true
 serde.workspace = true

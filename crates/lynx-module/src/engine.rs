@@ -5,12 +5,14 @@ use std::sync::Arc;
 use lynx_asset::Assets;
 use lynx_auth::{Access, Auth, Authorizer, NoUsers, Passwords, Role, Throttle};
 use lynx_console::Commands;
-use lynx_core::{Config, Error, Filters, Hooks, RequestContext, Result, ServiceBuilder, Services};
+use lynx_core::{Cipher, Config, Error, Filters, Hooks, RequestContext, Result, ServiceBuilder, Services};
 use lynx_database::Connections;
 use lynx_http::{ASSET_PREFIX, HttpApp, RESPONSE_INSTANCE, Response, SecurityHeaders, TrustedProxies};
-use lynx_mail::{MailSettings, Mailer};
+use lynx_mail::{Mail, MailSettings, Mailer};
 use lynx_migration::{Migration, Owned, Seeder};
+use lynx_queue::{Handler, Queue, QueueSettings};
 use lynx_routing::{Router, Urls};
+use lynx_schedule::{ScheduleCollector, ScheduleSettings, Scheduler};
 use lynx_security::{Csrf, CsrfExempt, Encrypter, KnownDevices, RateLimiter, client_key};
 use lynx_session::Sessions;
 use lynx_template::{Slots, Views};
@@ -119,11 +121,23 @@ impl Engine {
         }
 
         let mut embedded_templates = HashMap::new();
-        let mut migrations = vec![Owned {
-            module: ENGINE,
-            name: lynx_session::MIGRATION_NAME,
-            item: lynx_session::MIGRATION,
-        }];
+        let mut migrations = vec![
+            Owned {
+                module: ENGINE,
+                name: lynx_session::MIGRATION_NAME,
+                item: lynx_session::MIGRATION,
+            },
+            Owned {
+                module: ENGINE,
+                name: lynx_queue::MIGRATION_NAME,
+                item: lynx_queue::MIGRATION,
+            },
+            Owned {
+                module: ENGINE,
+                name: lynx_schedule::MIGRATION_NAME,
+                item: lynx_schedule::MIGRATION,
+            },
+        ];
         let mut seeders = Vec::new();
         let mut assets = Vec::new();
         for context in &mut contexts {
@@ -154,7 +168,16 @@ impl Engine {
         builder.instance(config.clone());
         let encrypter = Arc::new(Encrypter::from_config(&config)?);
         builder.shared(encrypter.clone());
+        // A queued job's data is encrypted whenever there is a key to do it with.
+        let sealer = encrypter.is_configured().then(|| encrypter.clone() as Arc<dyn Cipher>);
         builder.instance(Connections::from_config(&config).with_cipher(encrypter));
+        let queue = QueueSettings::from_config(&config)?;
+        builder.singleton(move |b| Ok(Queue::new(queue, b.get::<Connections>()?, b.get::<Hooks>()?, sealer)));
+        let schedule = ScheduleSettings::from_config(&config)?;
+        builder.singleton(move |b| {
+            let (connections, queue) = (b.get::<Connections>()?, b.get::<Queue>()?);
+            Ok(Scheduler::new(schedule, connections, queue, b.get::<Hooks>()?))
+        });
         let sessions = Arc::new(Sessions::from_config(&config, builder.get::<Connections>()?)?);
         builder.shared(sessions.clone());
         let csrf = Arc::new(Csrf::from_config(&config)?);
@@ -266,6 +289,22 @@ impl Engine {
             }
         }
 
+        // The engine's own job: a mail pushed to the queue is sent by the worker.
+        let mut jobs = vec![Handler::new(ENGINE, |mail: Mail, mailer: Arc<Mailer>| async move {
+            mailer.send(&RequestContext::new(), mail).await.map(drop)
+        })];
+        for context in &mut contexts {
+            jobs.append(&mut context.jobs);
+        }
+
+        let mut schedules = Vec::new();
+        for context in &mut contexts {
+            let mut collector = ScheduleCollector::new(context.id, &mut schedules);
+            for declare in context.schedules.drain(..) {
+                declare(&mut collector);
+            }
+        }
+
         let mut hooks = Hooks::default();
         for context in &mut contexts {
             let mut collector = HookCollector {
@@ -345,6 +384,8 @@ impl Engine {
             .collect::<Result<Vec<_>>>()?;
         let router = Router::compile(routes)?;
         views.bind(&services)?;
+        services.get::<Queue>()?.register(jobs, &services)?;
+        services.get::<Scheduler>()?.register(schedules, &services)?;
         commands.check(&services)?;
 
         for context in &mut contexts {

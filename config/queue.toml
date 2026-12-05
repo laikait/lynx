@@ -1,0 +1,12 @@
+# Where work put off until later waits. "sync" runs it at once, where it is
+# pushed, and needs nothing else. "database" keeps it in the jobs table until
+# a worker takes it: run `migrate`, then keep `queue:work` running.
+# QUEUE_STORE overrides this.
+store = "sync"
+
+# For "database". How often a job is tried before it is given up on, and how many
+# seconds one try may take.
+# tries = 3
+# timeout = 60
+# The database connection that holds the jobs table, if not the default one.
+# connection = "default"

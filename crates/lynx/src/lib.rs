@@ -25,7 +25,15 @@ pub use lynx_http::{
 pub use lynx_mail::{MAIL_MESSAGE, MAIL_SENT, Mail, Mailer, Outgoing, Sent};
 pub use lynx_migration::{Migration, Migrator, Owned, Seeder, seed};
 pub use lynx_module::{Booted, Embedded, Engine, ModuleContext};
+pub use lynx_queue::{
+    Count, Failed, JOB_FAILED, JOB_FINISHED, JOB_QUEUED, JOB_STARTED, Job, JobEvent, Outcome, Queue, WorkOptions,
+    Worked,
+};
 pub use lynx_routing::Urls;
+pub use lynx_schedule::{
+    CommandRunner, SCHEDULE_FAILED, SCHEDULE_FINISHED, SCHEDULE_STARTED, Schedule, ScheduleCollector, ScheduleOutcome,
+    ScheduleRun, Scheduler, Task,
+};
 pub use lynx_schema::{Boolean, Field, Float, Integer, List, Object, Schema, Text};
 pub use lynx_security::{
     CSRF_FIELD, Csrf, CsrfExempt, Encrypter, KnownDevices, Limit, RateLimiter, UploadPolicy, generate_key,

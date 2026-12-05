@@ -6,7 +6,8 @@ use lettre::Address;
 use lettre::message::header::{ContentType, HeaderName, HeaderValue};
 use lettre::message::{Attachment, Mailbox, Message, MultiPart, SinglePart};
 use lynx_core::{Error, Result};
-use serde::Serialize;
+use lynx_queue::Job;
+use serde::{Deserialize, Serialize};
 
 // The addresses, the subject and the structure have methods of their own, which
 // check what goes in them. `header` does not, so it may not touch them.
@@ -24,17 +25,34 @@ const RESERVED: &[&str] = &[
     "return-path",
 ];
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Contact {
     address: String,
     name: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct File {
     name: String,
     media_type: String,
+    #[serde(with = "encoded")]
     content: Vec<u8>,
+}
+
+// As text, where a list of numbers would be several times the size.
+mod encoded {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD.decode(String::deserialize(from)?).map_err(D::Error::custom)
+    }
 }
 
 /// An email. Nothing is checked until it is sent.
@@ -46,7 +64,9 @@ struct File {
 ///     .view("@Shop/emails/receipt", &receipt);
 /// mailer.send(&ctx, mail).await?;
 /// ```
-#[derive(Clone, Default)]
+///
+/// A mail is also a [`Job`]: `queue.push(&ctx, &mail)` sends it later.
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[must_use]
 pub struct Mail {
     pub(crate) from: Option<Contact>,
@@ -63,6 +83,17 @@ pub struct Mail {
     headers: Vec<(String, String)>,
     // The first mistake made while building.
     invalid: Option<String>,
+}
+
+impl Job for Mail {
+    const NAME: &'static str = "mail.send";
+
+    fn check(&self) -> Result<()> {
+        match &self.invalid {
+            Some(problem) => Err(refused(problem)),
+            None => Ok(()),
+        }
+    }
 }
 
 // Who it is for and what it says do not belong in a log by accident.

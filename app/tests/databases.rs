@@ -4,13 +4,16 @@
 //! and uses a schema, or there a database, of its own: one run at a time.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use lynx::{
-    Aggregate, Booted, Config, Connections, Database, Engine, Error, Executor, ForeignAction, Method, Migration,
-    Migrator, Owned, Query, Request, StatusCode, Tables, Value, header, seed,
+    Aggregate, Booted, CommandRunner, Config, Connections, Count, Database, Engine, Error, Executor, ForeignAction,
+    Job, Method, Migration, Migrator, ModuleContext, Outcome, Owned, Query, Queue, Request, RequestContext,
+    ScheduleOutcome, Scheduler, StatusCode, Tables, Value, header, seed,
 };
 use module_accounts::Accounts;
+use serde::{Deserialize, Serialize};
 
 const PASSWORD: &str = "correct horse battery";
 
@@ -857,5 +860,195 @@ async fn decimals_of_the_servers_are_read_exactly() {
             let rows = db.fetch(&sql, Vec::new()).await.unwrap();
             assert_eq!(rows[0].get("n").unwrap(), &expected, "{written} on {url}");
         }
+    }
+}
+
+// What the jobs of the probe module were given, in the order they ran.
+#[derive(Default)]
+struct Ran(Mutex<Vec<i64>>);
+
+#[derive(Serialize, Deserialize)]
+struct Count1 {
+    number: i64,
+    fails: bool,
+}
+
+impl Job for Count1 {
+    const NAME: &'static str = "probe.count";
+}
+
+fn probe(m: &mut ModuleContext) {
+    m.services(|s| s.singleton(|_| Ok(Ran::default())));
+    m.job(|job: Count1, ran: Arc<Ran>| async move {
+        ran.0.lock().unwrap().push(job.number);
+        match job.fails {
+            true => Err(Error::internal(format!("number {} is unlucky", job.number))),
+            false => Ok(()),
+        }
+    });
+}
+
+// Makes every waiting job due, and every claim lapse.
+async fn hurry(database: &mut Database) {
+    let changes = vec![("available_at", 0.into()), ("reserved_until", Value::Null)];
+    Query::table("jobs")
+        .filter_not_null("id")
+        .update(database, changes)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_queue_gives_each_job_to_one_worker_and_keeps_what_fails() {
+    for url in databases("queue").await {
+        let mut config = Config::default();
+        config.set("database.connections.default.url", url.as_str());
+        config.set("queue.store", "database");
+        config.set("queue.tries", 2);
+        let booted = Engine::new(config, "no-such-directory")
+            .module("Probe", probe)
+            .boot()
+            .unwrap();
+        let mut database = connection(&booted);
+        Migrator::new(database.clone(), &booted.migrations)
+            .migrate()
+            .await
+            .unwrap();
+        let queue = booted.services.get::<Queue>().unwrap();
+        let ran = booted.services.get::<Ran>().unwrap();
+        let ctx = RequestContext::new();
+        let job = |number, fails| Count1 { number, fails };
+        let given = || std::mem::take(&mut *ran.0.lock().unwrap());
+        let only = |waiting, running, failed| {
+            vec![Count {
+                queue: "default".to_owned(),
+                waiting,
+                running,
+                failed,
+            }]
+        };
+
+        // Waiting until a worker takes it, and gone once done.
+        queue.push(&ctx, &job(1, false)).await.unwrap();
+        queue
+            .later(&ctx, Duration::from_secs(3600), &job(2, false))
+            .await
+            .unwrap();
+        assert!(given().is_empty(), "{url}");
+        assert_eq!(queue.counts().await.unwrap(), only(2, 0, 0), "{url}");
+        assert_eq!(queue.run_next("another").await.unwrap(), None);
+        assert_eq!(queue.run_next("default").await.unwrap(), Some(Outcome::Done), "{url}");
+        assert_eq!(queue.run_next("default").await.unwrap(), None, "not due yet: {url}");
+        assert_eq!(given(), [1]);
+        hurry(&mut database).await;
+        assert_eq!(queue.run_next("default").await.unwrap(), Some(Outcome::Done));
+        assert!(queue.counts().await.unwrap().is_empty(), "{url}");
+        given();
+
+        // Twice, then onto the failed list, from which it can be queued again.
+        queue.push(&ctx, &job(3, true)).await.unwrap();
+        assert_eq!(queue.run_next("default").await.unwrap(), Some(Outcome::Retrying));
+        assert_eq!(queue.run_next("default").await.unwrap(), None, "backing off: {url}");
+        hurry(&mut database).await;
+        assert_eq!(queue.run_next("default").await.unwrap(), Some(Outcome::GaveUp));
+        hurry(&mut database).await;
+        assert_eq!(queue.run_next("default").await.unwrap(), None);
+        assert_eq!(queue.counts().await.unwrap(), only(0, 0, 1), "{url}");
+        let failed = queue.failed(10).await.unwrap();
+        assert_eq!(failed[0].name, "probe.count");
+        assert_eq!(failed[0].attempts, 2);
+        assert_eq!(failed[0].error.as_deref(), Some("number 3 is unlucky"));
+        assert_eq!(queue.retry(Some(failed[0].id + 1)).await.unwrap(), 0);
+        assert_eq!(queue.retry(None).await.unwrap(), 1, "{url}");
+        assert_eq!(queue.run_next("default").await.unwrap(), Some(Outcome::Retrying));
+        hurry(&mut database).await;
+        assert_eq!(queue.run_next("default").await.unwrap(), Some(Outcome::GaveUp));
+        let id = queue.failed(10).await.unwrap()[0].id;
+        assert!(queue.forget(id).await.unwrap());
+        assert!(!queue.forget(id).await.unwrap());
+        assert_eq!(given(), [3, 3, 3, 3]);
+
+        // A job whose workers all died is not started again and again.
+        queue.push(&ctx, &job(4, false)).await.unwrap();
+        let died = vec![("attempts", 2.into()), ("reserved_until", 0.into())];
+        Query::table("jobs")
+            .filter_not_null("id")
+            .update(&mut database, died)
+            .await
+            .unwrap();
+        assert_eq!(queue.run_next("default").await.unwrap(), Some(Outcome::GaveUp), "{url}");
+        assert!(given().is_empty());
+        queue.retry(None).await.unwrap();
+        queue.run_next("default").await.unwrap();
+        given();
+
+        // Several workers at once: every job once.
+        for number in 0..20 {
+            queue.push(&ctx, &job(number, false)).await.unwrap();
+        }
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let queue = queue.clone();
+                tokio::spawn(async move { while queue.run_next("default").await.unwrap().is_some() {} })
+            })
+            .collect();
+        for worker in workers {
+            worker.await.unwrap();
+        }
+        let mut numbers = given();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (0..20).collect::<Vec<_>>(), "{url}");
+        assert!(queue.counts().await.unwrap().is_empty(), "{url}");
+    }
+}
+
+fn ticking(m: &mut ModuleContext) {
+    m.schedules(|s| {
+        s.call("probe.tick", |_: RequestContext| async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(())
+        })
+        .every_minute();
+    });
+}
+
+#[tokio::test]
+async fn of_several_runners_one_runs_each_scheduled_minute() {
+    for url in databases("schedule").await {
+        let mut config = Config::default();
+        config.set("database.connections.default.url", url.as_str());
+        let booted = Engine::new(config, "no-such-directory")
+            .module("Probe", ticking)
+            .boot()
+            .unwrap();
+        Migrator::new(connection(&booted), &booted.migrations)
+            .migrate()
+            .await
+            .unwrap();
+        let scheduler = booted.services.get::<Scheduler>().unwrap();
+        let none: CommandRunner = Arc::new(|_| Box::pin(async { 0 }));
+        let now = SystemTime::now();
+
+        // The first round also writes the task's row, which all of them try to.
+        for minute in 0..5 {
+            let at = now + Duration::from_secs(minute * 60);
+            let (one, two, three) = tokio::join!(
+                scheduler.run(at, &none),
+                scheduler.run(at, &none),
+                scheduler.run(at, &none)
+            );
+            let mut outcomes: Vec<_> = [one, two, three]
+                .into_iter()
+                .map(|runs| runs.unwrap().pop().unwrap())
+                .map(|run| (run.outcome.unwrap().name(), run.message))
+                .collect();
+            outcomes.sort();
+            assert_eq!(outcomes[0].0, ScheduleOutcome::Ran.name(), "{url}: {outcomes:?}");
+            for skipped in &outcomes[1..] {
+                assert_eq!(skipped.0, ScheduleOutcome::Skipped.name(), "{url}: {outcomes:?}");
+            }
+            assert!(scheduler.running().await.unwrap().is_empty(), "{url}");
+        }
+        assert!(!scheduler.unlock("probe.tick").await.unwrap(), "{url}");
     }
 }

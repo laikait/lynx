@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, SystemTime};
 
 use lynx_asset::Assets;
 use lynx_auth::Authorizer;
@@ -14,6 +14,8 @@ use lynx_http::{HttpApp, ServerOptions};
 use lynx_mail::{Mail, Mailer};
 use lynx_migration::{Migrator, seed};
 use lynx_module::{Booted, Engine};
+use lynx_queue::{Queue, WorkOptions};
+use lynx_schedule::{CommandRunner, ScheduleOutcome, ScheduleRun, Scheduler};
 use lynx_security::{Csrf, generate_key};
 use lynx_session::Sessions;
 
@@ -24,7 +26,8 @@ const ENGINE: &str = "Engine";
 /// Loads `config/`, boots the modules `install` adds, and runs one command.
 /// `LYNX_DATABASE_URL` overrides the default connection, `APP_ENV` overrides
 /// `app.env`, `APP_URL` `app.url`, `APP_KEY` overrides `security.key`, `APP_PREVIOUS_KEYS` (comma separated)
-/// `security.previous_keys`, and `MAIL_PASSWORD` `mail.smtp.password`.
+/// `security.previous_keys`, `MAIL_PASSWORD` `mail.smtp.password` and `QUEUE_STORE`
+/// `queue.store`.
 pub fn run(base: impl AsRef<Path>, install: impl FnOnce(Engine) -> Engine) -> ExitCode {
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
     let base = base.as_ref().to_owned();
@@ -49,7 +52,7 @@ pub fn run(base: impl AsRef<Path>, install: impl FnOnce(Engine) -> Engine) -> Ex
     ExitCode::from(u8::try_from(status).unwrap_or(1))
 }
 
-fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Commands, Services)> {
+fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Arc<Commands>, Services)> {
     let mut config = Config::load(&base.join("config"))?;
     if let Ok(url) = std::env::var("LYNX_DATABASE_URL") {
         let name = config.str("database.default").unwrap_or("default").to_owned();
@@ -71,11 +74,30 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Command
     if let Ok(password) = std::env::var("MAIL_PASSWORD") {
         config.set("mail.smtp.password", password);
     }
+    if let Ok(store) = std::env::var("QUEUE_STORE") {
+        config.set("queue.store", store);
+    }
     let engine = Engine::new(config, base.join("templates")).public(base.join("public/assets"));
     let booted = install(engine).boot()?;
     let services = booted.services.clone();
-    let commands = with_builtins(booted, base)?;
+    let mut commands = with_builtins(booted, base)?;
+    // `schedule:run` runs commands, this one's siblings, so it is handed them
+    // once they are all there.
+    let all: Arc<OnceLock<Weak<Commands>>> = Arc::default();
+    schedule_commands(&mut commands, all.clone(), services.clone())?;
     commands.check(&services)?;
+    // A task naming a command that is not there stops every command, `serve`
+    // among them: otherwise it would only be noticed when it was due.
+    for task in services.get::<Scheduler>()?.tasks() {
+        if let Some(line) = &task.command {
+            commands
+                .accepts(line)
+                .map_err(|e| Error::boot(format!("schedule \"{}\" (module {}): {e}", task.id, task.module)))?;
+        }
+    }
+    let commands = Arc::new(commands);
+    // Only set here, so it cannot be taken already.
+    let _ = all.set(Arc::downgrade(&commands));
     Ok((commands, services))
 }
 
@@ -285,6 +307,8 @@ fn with_builtins(booted: Booted, base: &Path) -> Result<Commands> {
         .describe("Send a short mail, to check the mail settings.")
         .argument("to", true);
 
+    queue_commands(&mut commands)?;
+
     let authorizer = services.get::<Authorizer>()?;
     commands
         .add("auth:access", ENGINE, move |_: Input| {
@@ -348,6 +372,211 @@ fn with_builtins(booted: Booted, base: &Path) -> Result<Commands> {
         .describe("List modules in registration order.");
 
     Ok(commands)
+}
+
+fn number(input: &Input, name: &str) -> Result<u64> {
+    let given = input.required(name)?.parse();
+    given.map_err(|_| Error::internal(format!("--{name} must be a whole number")))
+}
+
+fn queue_commands(commands: &mut Commands) -> Result<()> {
+    commands
+        .add("queue:work", ENGINE, |input: Input, queue: Arc<Queue>| async move {
+            let options = WorkOptions {
+                queue: input.required("queue")?.to_owned(),
+                max_jobs: number(&input, "max-jobs")?,
+                max_time: Duration::from_secs(number(&input, "max-time")?),
+                sleep: Duration::from_secs(number(&input, "sleep")?.max(1)),
+                until_empty: input.flag("until-empty"),
+            };
+            // Before the first job: a stop sent during it must be seen.
+            let stop = stop_requested();
+            println!("working the queue \"{}\"", options.queue);
+            let worked = queue.work(&options, stop).await?;
+            println!(
+                "{} done, {} to be tried again, {} given up on",
+                worked.done, worked.retrying, worked.gave_up
+            );
+            match worked.gave_up {
+                0 => Ok(()),
+                _ => Err(Error::internal("some jobs were given up on: see queue:failed")),
+            }
+        })?
+        .describe("Run queued jobs until interrupted.")
+        .option("queue", None, Some("default"))
+        .option("max-jobs", None, Some("0"))
+        .option("max-time", None, Some("0"))
+        .option("sleep", None, Some("1"))
+        .flag("until-empty", None);
+
+    commands
+        .add("queue:status", ENGINE, |_: Input, queue: Arc<Queue>| async move {
+            println!("store: {}", queue.describe());
+            let counts = queue.counts().await?;
+            if counts.is_empty() {
+                println!("no jobs");
+            }
+            for count in counts {
+                println!(
+                    "{:<20} {} waiting, {} running, {} failed",
+                    count.queue, count.waiting, count.running, count.failed
+                );
+            }
+            Ok(())
+        })?
+        .describe("Count the jobs in each queue.");
+
+    commands
+        .add("queue:failed", ENGINE, |input: Input, queue: Arc<Queue>| async move {
+            let id = |text: &str| {
+                let id = text.parse::<i64>();
+                id.map_err(|_| Error::internal("a job's id is a number"))
+            };
+            if input.flag("retry-all") {
+                println!("{} job(s) queued again", queue.retry(None).await?);
+            } else if let Some(text) = input.value("retry") {
+                if queue.retry(Some(id(text)?)).await? == 0 {
+                    return Err(Error::internal("no failed job has that id"));
+                }
+                println!("queued again");
+            } else if let Some(text) = input.value("forget") {
+                if !queue.forget(id(text)?).await? {
+                    return Err(Error::internal("no failed job has that id"));
+                }
+                println!("forgotten");
+            } else {
+                for job in queue.failed(100).await? {
+                    let error = printable(&job.error.unwrap_or_default());
+                    println!(
+                        "{:<6} {:<12} {:<28} {} attempt(s): {error}",
+                        job.id, job.queue, job.name, job.attempts
+                    );
+                }
+            }
+            Ok(())
+        })?
+        .describe("List jobs given up on, or retry or forget them.")
+        .option("retry", None, None)
+        .option("forget", None, None)
+        .flag("retry-all", None);
+
+    Ok(())
+}
+
+// What a scheduled command is run with.
+fn runner(all: &OnceLock<Weak<Commands>>, services: Services) -> Result<CommandRunner> {
+    let commands = all.get().and_then(Weak::upgrade);
+    let commands = commands.ok_or_else(|| Error::internal("the commands are not there"))?;
+    Ok(Arc::new(move |line: Vec<String>| {
+        let (commands, services) = (commands.clone(), services.clone());
+        Box::pin(async move { commands.dispatch(&line, services).await })
+    }))
+}
+
+fn report(run: &ScheduleRun) {
+    let outcome = run.outcome.map_or("", ScheduleOutcome::name);
+    println!(
+        "{outcome:<8} {:<32} {:>6}ms {}",
+        run.id,
+        run.took.as_millis(),
+        printable(&run.message)
+    );
+}
+
+// On one line, and nothing in it may steer the terminal.
+fn printable(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+fn schedule_commands(commands: &mut Commands, all: Arc<OnceLock<Weak<Commands>>>, services: Services) -> Result<()> {
+    commands
+        .add(
+            "schedule:list",
+            ENGINE,
+            |_: Input, scheduler: Arc<Scheduler>| async move {
+                let tasks = scheduler.tasks();
+                if tasks.is_empty() {
+                    println!("no schedules");
+                    return Ok(());
+                }
+                let now = SystemTime::now();
+                let running = scheduler.running().await?;
+                for task in tasks {
+                    let next = scheduler.next_run(&task.id, now)?;
+                    let state = match (running.contains(&task.id), task.overlaps) {
+                        (true, _) => "  (running)",
+                        (false, true) => "  (may overlap)",
+                        (false, false) => "",
+                    };
+                    println!(
+                        "{:<32} {:<16} next {} {}  {:<10} {}{state}",
+                        task.id,
+                        task.expression,
+                        next.as_deref().unwrap_or("never"),
+                        task.timezone,
+                        task.module,
+                        task.runs
+                    );
+                }
+                Ok(())
+            },
+        )?
+        .describe("List scheduled tasks and when each is next due.");
+
+    commands
+        .add(
+            "schedule:run",
+            ENGINE,
+            move |input: Input, scheduler: Arc<Scheduler>| {
+                let (all, services) = (all.clone(), services.clone());
+                async move {
+                    let commands = runner(&all, services)?;
+                    let now = SystemTime::now();
+                    let force = input.flag("force");
+                    let done = match input.value("id") {
+                        Some(id) => match scheduler.run_one(id, now, force, &commands).await? {
+                            Some(run) => vec![run],
+                            None => {
+                                println!("{id} is not due: --force runs it anyway");
+                                return Ok(());
+                            }
+                        },
+                        None if force => return Err(Error::internal("--force needs --id")),
+                        None => scheduler.run(now, &commands).await?,
+                    };
+                    if done.is_empty() {
+                        println!("nothing is due");
+                    }
+                    done.iter().for_each(report);
+                    match done.iter().any(|run| run.outcome == Some(ScheduleOutcome::Failed)) {
+                        false => Ok(()),
+                        true => Err(Error::internal("a scheduled task failed")),
+                    }
+                }
+            },
+        )?
+        .describe("Run the tasks that are due this minute.")
+        .option("id", None, None)
+        .flag("force", None);
+
+    commands
+        .add(
+            "schedule:unlock",
+            ENGINE,
+            |input: Input, scheduler: Arc<Scheduler>| async move {
+                let id = input.value("id");
+                let id = id.ok_or_else(|| Error::internal("say which with --id (see schedule:list)"))?;
+                match scheduler.unlock(id).await? {
+                    true => println!("unlocked"),
+                    false => println!("{id} was not locked"),
+                }
+                Ok(())
+            },
+        )?
+        .describe("Remove a task's lock, after a run died.")
+        .option("id", None, None);
+
+    Ok(())
 }
 
 async fn listen(app: Arc<HttpApp>, input: Input, config: Arc<Config>) -> Result<()> {
@@ -435,6 +664,35 @@ mod tests {
         assert!(!check(Some("production"), None));
         assert!(check(Some("development"), None));
         assert!(check(None, Some(generate_key().unwrap())));
+    }
+
+    #[test]
+    fn a_task_naming_no_command_stops_every_command() {
+        fn known(m: &mut lynx_module::ModuleContext) {
+            m.schedules(|s| {
+                s.command("queue:work", &["--until-empty"]);
+            });
+        }
+        fn unknown(m: &mut lynx_module::ModuleContext) {
+            m.schedules(|s| {
+                s.command("no:such", &[]);
+            });
+        }
+        fn misspelt(m: &mut lynx_module::ModuleContext) {
+            m.schedules(|s| {
+                s.command("session:gc", &["--al"]);
+            });
+        }
+        let boot = |declare| {
+            let started = start(Path::new("no-such-directory"), |e| e.module("Probe", declare));
+            started.map(drop).map_err(|e| e.to_string())
+        };
+
+        assert_eq!(boot(known), Ok(()));
+        for wrong in [unknown, misspelt] {
+            let problem = boot(wrong).unwrap_err();
+            assert!(problem.contains("module Probe"), "{problem}");
+        }
     }
 
     // Signals the test process itself: without the handler it would die here.

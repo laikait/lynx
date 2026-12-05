@@ -6,7 +6,9 @@ use lynx_console::{Command, Commands, Input};
 use lynx_core::{Binder, Filters, HookKey, Hooks, Inject, RequestContext, Result, ServiceBuilder, Services, binder};
 use lynx_http::{Request, Response};
 use lynx_migration::{Migration, Seeder};
+use lynx_queue::{Handler, Job};
 use lynx_routing::Route;
+use lynx_schedule::ScheduleCollector;
 use lynx_template::SlotData;
 use serde_json::{Map, Value};
 
@@ -30,6 +32,7 @@ pub(crate) struct SlotDeclaration {
 type Deferred<T> = Vec<Box<dyn FnOnce(&mut T) -> Result<()>>>;
 type Routes = Vec<Box<dyn FnOnce(&mut RouteCollector)>>;
 type CommandDeclarations = Vec<Box<dyn FnOnce(&mut CommandCollector) -> Result<()>>>;
+type ScheduleDeclarations = Vec<Box<dyn FnOnce(&mut ScheduleCollector<'_>)>>;
 type HookDeclarations = Vec<Box<dyn FnOnce(&mut HookCollector) -> Result<()>>>;
 type FilterDeclarations = Vec<Box<dyn FnOnce(&mut FilterCollector) -> Result<()>>>;
 type BootCallbacks = Vec<Box<dyn FnOnce(&Services) -> Result<()>>>;
@@ -56,6 +59,8 @@ pub struct ModuleContext {
     pub(crate) roles: Vec<(String, Vec<String>, Vec<String>)>,
     pub(crate) routes: Routes,
     pub(crate) commands: CommandDeclarations,
+    pub(crate) jobs: Vec<Handler>,
+    pub(crate) schedules: ScheduleDeclarations,
     pub(crate) slots: Vec<SlotDeclaration>,
     pub(crate) hooks: HookDeclarations,
     pub(crate) filters: FilterDeclarations,
@@ -76,6 +81,8 @@ impl ModuleContext {
             roles: Vec::new(),
             routes: Vec::new(),
             commands: Vec::new(),
+            jobs: Vec::new(),
+            schedules: Vec::new(),
             slots: Vec::new(),
             hooks: Vec::new(),
             filters: Vec::new(),
@@ -145,6 +152,19 @@ impl ModuleContext {
 
     pub fn commands(&mut self, declare: impl FnOnce(&mut CommandCollector) -> Result<()> + 'static) -> &mut Self {
         self.commands.push(Box::new(declare));
+        self
+    }
+
+    /// Says what runs a [`Job`] of this module. The handler takes the job, then
+    /// any services as `Arc<Service>`; an error means try again later.
+    pub fn job<J: Job, Args>(&mut self, handler: impl Inject<J, Result<()>, Args>) -> &mut Self {
+        self.jobs.push(Handler::new(self.id, handler));
+        self
+    }
+
+    /// Declares work that runs at set times, when `schedule:run` is called.
+    pub fn schedules(&mut self, declare: impl FnOnce(&mut ScheduleCollector<'_>) + 'static) -> &mut Self {
+        self.schedules.push(Box::new(declare));
         self
     }
 

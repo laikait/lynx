@@ -9,10 +9,10 @@ Nothing from LPHP was executed. Statements about its behaviour come from reading
 
 | Depth | Areas |
 |---|---|
-| Source read | Application and execution context, HTTP kernel, module manager and discovery, router, dispatcher, hooks, filters, callback chain, migrator, seed runner |
+| Source read | Application and execution context, HTTP kernel, module manager and discovery, router, dispatcher, hooks, filters, callback chain, migrator, seed runner, scheduler (cron expressions, declarations, runner, database lock) |
 | Source read in part | Bootstrap (outline and request pipeline), handler resolver, mutable state in session, auth, localization, theme and model services |
-| Documentation read | Modules, hooks and filters, database, templates, performance, stability policy, non-goals; parts of console, data and sessions |
-| File list only | Assets, cache, queue, scheduler, mail, storage, security internals, MCP, OpenAPI, system operations, update, workflow, schema, network, HTTP client, logging, observability |
+| Documentation read | Modules, hooks and filters, database, templates, queue, performance, stability policy, non-goals; parts of console, data and sessions |
+| File list only | Assets, cache, mail, storage, security internals, MCP, OpenAPI, system operations, update, workflow, schema, network, HTTP client, logging, observability |
 
 Subsystems in the last row need a source read before they are ported.
 
@@ -331,7 +331,7 @@ Differences from LPHP:
 - A forgotten password is reset at `/password/forgot`, by a link to `/password/reset`. As in LPHP the answer is the same whether or not the address has an account, an address gets 3 links in 15 minutes and a client 10 requests, the link works once and for an hour (`Accounts.reset_minutes`), and nobody is logged in by using it.
 - LPHP puts this in the engine, behind a `PasswordResettable` provider. Here it is the `PasswordReset` service of `Accounts`, so a provider of your own writes its own.
 - The token is encrypted, where LPHP signs it, and is bound to the account's revision, which every new password changes. It needs `APP_KEY` and `app.url`; without them the pages answer 404 and the login page has no link to them.
-- The mail is sent in the background, so that the time the answer takes says nothing. At most 32 are sent at once and further ones are dropped and logged; one still being sent when the application stops is lost. LPHP queues it.
+- So that the time the answer takes says nothing, the request does not wait for the mail. With a [queue](#queue) it is a job, holding the address only: the worker looks up the account and makes the link. Under `sync` it is sent from a task of the web process: at most 32 at once and further ones are dropped and logged, and one still being sent when the application stops is lost.
 - Resetting does not clear the login limits: after too many wrong passwords the owner still waits them out.
 
 Not yet: API tokens, email verification, two-factor and social login. `accounts:password` also sets a password, for whoever has no mail.
@@ -620,7 +620,7 @@ A command passes `&RequestContext::new()`.
 
 **Nothing is sent until a transport is chosen** with `transport` in `config/mail.toml`. `log`, the default, writes each mail to the log instead, with its text outside production and only recipients and subject in production, where its links would let a reader of the log in. `memory` keeps mail for tests to read with `mailer.kept()`. `smtp` takes `[smtp]` `host`, `port`, `encryption`, `username` and `timeout`, and the password from `MAIL_PASSWORD`. `encryption` is `tls` (STARTTLS, and a server without it is refused), `ssl` (TLS from the first byte) or `none`, which does not take a password for another machine. Certificates are verified. `mail:test <address>` sends a short mail to check all this.
 
-**`send` waits for the mail server**, up to `timeout` (30 s): there is no queue. A page that mails only some visitors would therefore tell by its timing which ones it mailed; `Accounts` sends its reset links in the background for that reason.
+**`send` waits for the mail server**, up to `timeout` (30 s). To send later, push the mail to the [queue](#queue) instead: `queue.push(&request.ctx, &mail)`. The view is then rendered by the worker, and a failed send is tried again. A page that mails only some visitors while they wait would tell by its timing which ones it mailed.
 
 `view` renders the template as HTML, and the one of the same name ending `.txt` as the plain text, if there is one: `Templates/emails/receipt.html` and `receipt.txt` in a module, or under `templates/`. A `.txt` template is not escaped. A view is rendered with no theme and nothing of the current request. `url()` gives a path, which is no use in a mail: make the link with `urls.full("route.name", &[..])` and pass it in the data. It starts with `app.url` (or `APP_URL`), such as `https://example.com`, and never with what a request says its host is.
 
@@ -628,12 +628,95 @@ Addresses, names, the subject and headers with a line break or other control cha
 
 Differences from LPHP:
 
-- There is no `queue`, and no `sendmail` transport.
+- A mail is queued like any job; there is no `mailer.queue`. There is no `sendmail` transport.
 - One filter, `mail.message`, does the work of LPHP's `mail.message` and `mail.allowed`.
 - A message is checked when it is sent, not as each part is set.
 - An attachment is given as bytes, not as a path.
 - There is no `security:check` to warn that production is still on `log`; each unsent mail is logged as a warning.
 - Modules cannot supply a transport of their own.
+
+### Queue
+
+LPHP's queue. A job is a type holding data, and its module says what runs it:
+
+```rust
+#[derive(Serialize, Deserialize)]
+struct Welcome { customer: i64 }
+
+impl Job for Welcome {
+    const NAME: &'static str = "shop.welcome";
+    // const QUEUE: &'static str = "billing";  // "default" unless said
+}
+
+// In the module. The job comes first, then any services.
+m.job(|job: Welcome, customers: Arc<Customers>| async move { customers.welcome(job.customer).await });
+
+// Wherever there is an Arc<Queue>.
+queue.push(&request.ctx, &Welcome { customer: 7 }).await?;
+queue.later(&request.ctx, Duration::from_secs(3600), &Welcome { customer: 7 }).await?;
+```
+
+Pass an id and read the row when the job runs: it may have changed. Pushing a job no module declares is an error.
+
+**Where a job waits** is `store` in `config/queue.toml`, or `QUEUE_STORE`, and no code changes with it:
+
+- `sync`, the default: the job runs inside `push`, and its error is the caller's. Nothing else is needed. A delay is ignored.
+- `database`: it waits in the `jobs` table, which `migrate` makes, until a worker takes it. `connection` names another database connection for the table.
+
+**Workers.** `queue:work` takes one job at a time from one queue (`--queue`, `default` unless said) until it is interrupted or sent `SIGTERM`, finishing the job in hand first. Run more processes to do more at once. `--max-jobs`, `--max-time` (seconds) and `--until-empty` bound a run, and it exits 1 if it gave up on a job. Any number of workers, on any number of machines, may share the table: a job is claimed by one `UPDATE` that only succeeds if it is still as it was read.
+
+**Failure.** A job that returns an error or panics is tried again after 5 s, then 10 s, doubling up to ten minutes. After `tries` attempts (3) it is kept as failed: `queue:failed` lists these, `--retry <id>` or `--retry-all` queues them again with their attempts reset, and `--forget <id>` deletes one. With the default 3 attempts, an outage of more than a few seconds puts jobs on that list, to be retried by hand. `queue:status` counts each queue.
+
+**A job may run twice**, so make that harmless: a worker may die, or lose the database, after the work and before saying so. The job of a worker that died is free again once its claim lapses, 30 s after `timeout`, and one that was started `tries` times without ever ending is given up on rather than run again.
+
+**Time.** A job taking longer than `timeout` seconds (60) is stopped at its next `.await` and counted as a failure. Code that blocks its thread without awaiting cannot be stopped.
+
+**What is stored.** With `APP_KEY` set, a job's data is encrypted and bound to its name, and a worker runs nothing that was not written with the key (or one in `APP_PREVIOUS_KEYS`). So give web and worker processes the same key, and empty the queue before setting a first one. Without a key the data is in the table as JSON. The error of a failed job is kept as text.
+
+`job.queued`, `job.started`, `job.finished` and `job.failed` fire under both stores. They carry the job's name, queue and attempt, not its data, and a listener that fails changes nothing about the job.
+
+Differences from LPHP:
+
+- A job is declared with `m.job(..)`, where LPHP finds the class by its name.
+- There are two stores, not four: no `file` or `memory`.
+- `timeout` stops the job, where LPHP's only limits the claim.
+- The data is encrypted, where LPHP signs it.
+- The queue is a property of the job's type, not an argument of `push`.
+- The `jobs` table is made whichever store is set.
+- Not built: the transactional outbox, backoff jitter, a memory limit for workers, and `system:systemd:install`.
+
+### Scheduler
+
+LPHP's scheduler. A module declares work that runs at set times, and one cron line or timer calls `schedule:run` every minute, which runs what is due and exits:
+
+```rust
+m.schedules(|s| {
+    s.command("session:gc", &[]).daily_at("03:00");
+    s.job(Recalculate).monthly_on(1, "03:00");
+    s.call("shop.tidy", |ctx: RequestContext, shop: Arc<Shop>| async move { shop.tidy(&ctx).await })
+        .cron("*/10 9-17 * * 1-5");
+});
+```
+
+A **command** runs in the scheduler's process, as if typed. A **job** is pushed to its [queue](#queue), so it runs at once under `sync`. A **function** takes the context and any services. `Accounts` schedules `session:gc` this way.
+
+**Times** are cron expressions (`cron(..)`, or `every_minute`, `every_minutes`, `hourly`, `hourly_at`, `daily`, `daily_at`, `weekly_on`, `monthly_on`; daily at midnight if none is said), with cron's rule that two restricted day fields are ORed. They are read on the clock of `timezone` in `config/scheduler.toml` (`app.timezone`, else UTC), or the task's own `.timezone(..)`. Where clocks change for summer time, a task in the skipped hour does not run that day and one in the repeated hour runs twice. A minute in which nothing calls `schedule:run` is missed, not made up. Tasks due together run one after another, so make long work a job.
+
+**Not twice.** A task is locked while it runs and skipped if it is still locked, unless `.allow_overlapping()`. The lock lapses after an hour (`.lock_for(..)`) in case whoever held it died; `schedule:unlock --id <id>` removes it at once. Each scheduled minute is also taken by one runner only, so several machines may call `schedule:run`. Locks are in the `schedule_locks` table, which `migrate` makes.
+
+**Commands.** `schedule:list` shows each task and when it is next due. `schedule:run` exits 1 if a task failed; the others still run, after a panic too. `--id <id>` runs only that one, if due, and `--force` with it runs it whatever the time, still not beside itself.
+
+**Checked at boot:** a wrong expression, time or zone, two tasks with one id (a command's id is its name, a job's its job name; set another with `.id(..)`), a job no module declares, and a command that does not exist or does not understand its arguments. The last is checked where commands exist, in `lynx::run`.
+
+`schedule.started`, `schedule.finished` and `schedule.failed` fire with the task's id, module, outcome and message.
+
+Differences from LPHP:
+
+- The only lock store is the database.
+- There is no `when(..)`: a function can look for itself.
+- What a command prints goes to the scheduler's output and is not captured into the result or log.
+- A scheduled job is a value, so it may carry data, and its queue is its type's (no `onQueue`).
+- `schedule:list` shows the cron expression, not a sentence.
 
 ### Static files
 
@@ -663,7 +746,9 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
-| Mail | A queue, `sendmail`, transports for provider APIs, inline images |
+| Mail | `sendmail`, transports for provider APIs, inline images |
+| Queue | Pushing a job inside a transaction (outbox), `file` and `memory` stores, backoff jitter, a worker memory limit |
+| Scheduler | Conditions on a task (`when`), keeping what a task printed, `file` and `redis` lock stores, `--dry-run`, installing the cron line or timer |
 | Observability | Request ids, profiling, query diagnostics |
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |

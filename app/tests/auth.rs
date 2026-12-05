@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use lynx::{
-    Auth, Booted, Config, Connections, Engine, Mailer, Method, Migrator, ModuleContext, Query, Request, Response,
-    Result, Sessions, StatusCode, UserProvider, header,
+    Auth, Booted, Config, Connections, Engine, Mailer, Method, Migrator, ModuleContext, Outcome, Query, Queue, Request,
+    Response, Result, Sessions, StatusCode, UserProvider, header,
 };
 use module_accounts::{Accounts, PasswordReset};
 
@@ -683,6 +683,30 @@ async fn a_link_stops_working_when_the_account_changes_or_its_time_is_up() {
     let resets = self::resets(&booted);
     assert!(resets.send("ada@example.test").await.unwrap());
     assert!(resets.check(token(&link(&booted))).await.unwrap().is_none(), "expired");
+}
+
+#[tokio::test]
+async fn with_a_queue_the_link_is_sent_by_a_worker() {
+    let mut config = reset_config();
+    config.set("queue.store", "database");
+    let booted = start(config).await;
+    let queue = booted.services.get::<Queue>().unwrap();
+
+    // The same is queued for an address nobody has.
+    for email in ["ada@example.test", "nobody@example.test"] {
+        let asked = forgot(&mut Browser::default(), &booted, email).await;
+        assert_eq!(asked.headers[header::LOCATION], "/login", "{email}");
+    }
+    assert!(mailed(&booted).is_empty());
+    assert_eq!(queue.counts().await.unwrap()[0].waiting, 2);
+
+    for _ in 0..2 {
+        assert_eq!(queue.run_next("default").await.unwrap(), Some(Outcome::Done));
+    }
+
+    assert_eq!(mailed(&booted).len(), 1);
+    let resets = resets(&booted);
+    assert!(resets.check(token(&link(&booted))).await.unwrap().is_some());
 }
 
 #[tokio::test]
