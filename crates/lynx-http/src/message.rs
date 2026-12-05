@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 
 use bytes::Bytes;
-use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, SET_COOKIE};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, SET_COOKIE};
 use http::{HeaderMap, Method, StatusCode};
 use lynx_core::{Error, RequestContext, Result};
 use lynx_schema::Schema;
@@ -11,6 +11,24 @@ use serde_json::Value;
 
 use crate::upload::{self, Part};
 use crate::{Cookie, Cookies, UploadedFile};
+
+/// The token of an `Authorization: Bearer` header. The pipeline puts it in the
+/// request context. No `Debug`: it is a credential.
+pub struct Bearer(String);
+
+impl Bearer {
+    pub(crate) fn parse(headers: &HeaderMap) -> Option<Self> {
+        let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+        let (scheme, token) = value.split_once(' ')?;
+        let token = token.trim();
+        // The scheme is not case sensitive.
+        (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| Self(token.to_owned()))
+    }
+
+    pub fn token(&self) -> &str {
+        &self.0
+    }
+}
 
 /// One request, owned by whoever is handling it. Nothing here is shared with
 /// other requests.

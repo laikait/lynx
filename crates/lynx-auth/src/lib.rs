@@ -4,6 +4,7 @@
 //! - The session keeps an account id, and the account is read again on every
 //!   request, so suspending it takes effect at once.
 //! - Nothing is looked up until something asks who the request is.
+//! - An API token is asked before the session cookie: see `TokenProvider`.
 //! - Every failed login is the same failure.
 //! - Password guessing is limited, without shutting out a browser known to the account.
 //! - What somebody may do comes from the roles their account holds.
@@ -11,10 +12,12 @@
 mod access;
 mod password;
 mod throttle;
+mod token;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use lynx_core::{BoxFuture, Error, HookKey, Hooks, RequestContext, Result};
+use lynx_http::Bearer;
 use lynx_security::{CsrfExempt, KnownDevices, RateLimiter};
 use lynx_session::Sessions;
 use serde::Serialize;
@@ -22,6 +25,7 @@ use serde::Serialize;
 pub use access::{AUTHORIZATION_DECISION, Access, Authorizer, Decision, Permission, Role};
 pub use password::Passwords;
 pub use throttle::Throttle;
+pub use token::{TokenProvider, generate_token, token_fingerprint};
 
 /// Fired after somebody has logged in.
 pub const AUTH_LOGIN: HookKey<Identity> = HookKey::new("auth.login");
@@ -122,6 +126,8 @@ pub struct Auth {
     // None when `auth.throttle.enabled` is false.
     throttle: Option<(Throttle, Arc<RateLimiter>)>,
     devices: Arc<KnownDevices>,
+    // None when no module keeps API tokens.
+    tokens: Option<Arc<dyn TokenProvider>>,
 }
 
 impl Auth {
@@ -140,11 +146,20 @@ impl Auth {
             hooks,
             throttle,
             devices,
+            tokens: None,
         }
     }
 
-    /// Who this request is. On a route without the CSRF check the session cookie
-    /// identifies nobody: a browser attaches it to requests other sites make.
+    /// Lets requests say who they are with an API token.
+    pub fn with_tokens(mut self, tokens: Arc<dyn TokenProvider>) -> Self {
+        self.tokens = Some(tokens);
+        self
+    }
+
+    /// Who this request is: whoever its API token stands for, or else whoever the
+    /// session says. A token goes first because the client put it there on
+    /// purpose, while a browser attaches a cookie by itself. For the same reason,
+    /// on a route without the CSRF check the session cookie identifies nobody.
     pub async fn identity(&self, ctx: &RequestContext) -> Result<Identity> {
         let exempt = ctx.get::<CsrfExempt>().is_some();
         let current = ctx.get_or_insert_with(Current::default);
@@ -155,6 +170,10 @@ impl Auth {
                 identity.clone()
             });
         }
+        if let Some(identity) = self.by_token(ctx).await? {
+            *current.lock() = Some((identity.clone(), false));
+            return Ok(identity);
+        }
         if exempt {
             return Ok(Identity::guest());
         }
@@ -163,6 +182,16 @@ impl Auth {
         let identity = found.unwrap_or_else(Identity::guest);
         *current.lock() = Some((identity.clone(), by_session));
         Ok(identity)
+    }
+
+    async fn by_token(&self, ctx: &RequestContext) -> Result<Option<Identity>> {
+        let (Some(tokens), Some(bearer)) = (&self.tokens, ctx.get::<Bearer>()) else {
+            return Ok(None);
+        };
+        let account = tokens.by_token(bearer.token()).await?;
+        Ok(account
+            .filter(|a| a.active && !a.identity.is_guest())
+            .map(|a| a.identity))
     }
 
     async fn resume(&self, ctx: &RequestContext) -> Result<Option<Identity>> {

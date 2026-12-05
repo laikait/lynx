@@ -1,9 +1,11 @@
 //! Accounts kept in the database, with pages to log in and out, to change a
-//! password and to reset a forgotten one by mail. The engine knows nothing about them beyond the `UserProvider`
-//! implemented here. Which roles
-//! exist is declared by modules; which of them an account holds is stored here.
+//! password and to reset a forgotten one by mail, and API tokens made on the
+//! command line. The engine knows nothing about them beyond the `UserProvider` and
+//! `TokenProvider` implemented here. Which roles exist is declared by modules;
+//! which of them an account holds is stored here.
 
 mod reset;
+mod tokens;
 
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -18,6 +20,7 @@ use lynx::{
 use serde::{Deserialize, Serialize};
 
 pub use reset::PasswordReset;
+pub use tokens::ListedToken;
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
@@ -381,6 +384,7 @@ pub fn module(m: &mut ModuleContext) {
         });
     });
     m.user_provider::<Accounts>();
+    m.token_provider::<Accounts>();
     m.job(|job: reset::ResetMail, reset: Arc<PasswordReset>| async move { reset.send(&job.email).await.map(drop) });
     // Only the rows that have run out; needs `schedule:run` to be called.
     m.schedules(|s| {
@@ -442,6 +446,18 @@ pub fn module(m: &mut ModuleContext) {
             .describe("Take a role away from an account.")
             .argument("email", true)
             .argument("role", true);
+        c.add("accounts:token:create", tokens::create)?
+            .describe("Make an API token for an account; --days 0 for one that does not expire.")
+            .argument("email", true)
+            .argument("name", true)
+            .option("days", None, None);
+        c.add("accounts:token:list", tokens::list)?
+            .describe("List an account's API tokens.")
+            .argument("email", true);
+        c.add("accounts:token:revoke", tokens::revoke)?
+            .describe("End one API token of an account.")
+            .argument("email", true)
+            .argument("id", true);
         Ok(())
     });
 

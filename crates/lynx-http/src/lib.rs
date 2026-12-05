@@ -12,7 +12,7 @@ mod upload;
 pub use cookie::{Cookie, Cookies, SameSite};
 pub use headers::SecurityHeaders;
 pub use http::{Method, header};
-pub use message::{Request, Response};
+pub use message::{Bearer, Request, Response};
 pub use pipeline::{
     ASSET_PREFIX, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, Files, Guard, Handler, HttpApp, PageRequest,
     Pending, REQUEST_FAILED, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, RequestInfo,

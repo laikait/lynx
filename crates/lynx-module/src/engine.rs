@@ -17,7 +17,7 @@ use lynx_security::{Csrf, CsrfExempt, Encrypter, KnownDevices, RateLimiter, clie
 use lynx_session::Sessions;
 use lynx_template::{Slots, Views};
 
-use crate::context::{CommandCollector, FilterCollector, HookCollector, ModuleContext, RouteCollector, Users};
+use crate::context::{CommandCollector, FilterCollector, HookCollector, ModuleContext, RouteCollector};
 use crate::resolve::{Declared, SHARED, order};
 
 type Declare = fn(&mut ModuleContext);
@@ -193,20 +193,25 @@ impl Engine {
         let headers = SecurityHeaders::from_config(&config)?;
         let devices = Arc::new(KnownDevices::from_config(&config)?);
         builder.shared(devices.clone());
-        let users = user_provider(&contexts)?;
+        let users = only("user provider", &contexts, |c| c.users)?;
+        let api_tokens = only("token provider", &contexts, |c| c.tokens)?;
         builder.singleton(move |b| {
             let users = match users {
                 Some(get) => get(b)?,
                 None => Arc::new(NoUsers),
             };
-            Ok(Auth::new(
+            let auth = Auth::new(
                 users,
                 b.get::<Sessions>()?,
                 b.get::<Passwords>()?,
                 b.get::<Hooks>()?,
                 throttle.map(|throttle| (throttle, login_limiter.clone())),
                 b.get::<KnownDevices>()?,
-            ))
+            );
+            Ok(match api_tokens {
+                Some(get) => auth.with_tokens(get(b)?),
+                None => auth,
+            })
         });
         let access = access(&mut contexts)?;
         builder.singleton(move |b| Authorizer::new(access, b.get::<Filters>()?));
@@ -481,13 +486,14 @@ fn access(contexts: &mut [ModuleContext]) -> Result<Access> {
     Ok(access)
 }
 
-fn user_provider(contexts: &[ModuleContext]) -> Result<Option<Users>> {
-    let mut declared = contexts.iter().filter_map(|c| Some((c.id, c.users?)));
+// What at most one module may declare.
+fn only<T: Copy>(what: &str, contexts: &[ModuleContext], get: fn(&ModuleContext) -> Option<T>) -> Result<Option<T>> {
+    let mut declared = contexts.iter().filter_map(|c| Some((c.id, get(c)?)));
     let first = declared.next();
     if let (Some((one, _)), Some((other, _))) = (first, declared.next()) {
-        return Err(Error::boot(format!("both {one} and {other} declare a user provider")));
+        return Err(Error::boot(format!("both {one} and {other} declare a {what}")));
     }
-    Ok(first.map(|(_, users)| users))
+    Ok(first.map(|(_, declared)| declared))
 }
 
 fn check_ids(modules: &[(&'static str, Declare)], disabled: &[String]) -> Result<()> {

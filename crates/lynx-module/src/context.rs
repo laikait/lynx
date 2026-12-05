@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use lynx_auth::UserProvider;
+use lynx_auth::{TokenProvider, UserProvider};
 use lynx_console::{Command, Commands, Input};
 use lynx_core::{Binder, Filters, HookKey, Hooks, Inject, RequestContext, Result, ServiceBuilder, Services, binder};
 use lynx_http::{Request, Response};
@@ -19,6 +19,13 @@ pub type HandlerBinder = Binder<Request, Result<Response>>;
 pub(crate) type Users = fn(&mut ServiceBuilder) -> Result<Arc<dyn UserProvider>>;
 
 fn users<P: UserProvider>(builder: &mut ServiceBuilder) -> Result<Arc<dyn UserProvider>> {
+    Ok(builder.get::<P>()?)
+}
+
+/// Gets the declared token provider out of the services.
+pub(crate) type Tokens = fn(&mut ServiceBuilder) -> Result<Arc<dyn TokenProvider>>;
+
+fn tokens<P: TokenProvider>(builder: &mut ServiceBuilder) -> Result<Arc<dyn TokenProvider>> {
     Ok(builder.get::<P>()?)
 }
 
@@ -55,6 +62,7 @@ pub struct ModuleContext {
     pub(crate) embedded: Embedded,
     pub(crate) services: Deferred<ServiceBuilder>,
     pub(crate) users: Option<Users>,
+    pub(crate) tokens: Option<Tokens>,
     pub(crate) capabilities: Vec<(String, String)>,
     pub(crate) roles: Vec<(String, Vec<String>, Vec<String>)>,
     pub(crate) routes: Routes,
@@ -77,6 +85,7 @@ impl ModuleContext {
             embedded: Embedded::default(),
             services: Vec::new(),
             users: None,
+            tokens: None,
             capabilities: Vec::new(),
             roles: Vec::new(),
             routes: Vec::new(),
@@ -128,6 +137,13 @@ impl ModuleContext {
     /// module may.
     pub fn user_provider<P: UserProvider>(&mut self) -> &mut Self {
         self.users = Some(users::<P>);
+        self
+    }
+
+    /// Says that the service `P` knows the application's API tokens, which makes
+    /// `Authorization: Bearer` identify a request. Only one module may.
+    pub fn token_provider<P: TokenProvider>(&mut self) -> &mut Self {
+        self.tokens = Some(tokens::<P>);
         self
     }
 

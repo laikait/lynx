@@ -116,6 +116,13 @@ sudo -u lynx ./app migrate
 sudo -u lynx ./app accounts:create you@yourdomain.example
 ```
 
+If a program has to call the application, give it a token of its own account, with only the roles it needs. The token is printed once. It travels in the `Authorization` header, so only over HTTPS; the proxy of step 7 passes the header on.
+
+```bash
+sudo -u lynx ./app accounts:create deploy@yourdomain.example
+sudo -u lynx ./app accounts:token:create deploy@yourdomain.example deploy --days 90
+```
+
 ## 6. Run it
 
 `/etc/systemd/system/lynx.service`:

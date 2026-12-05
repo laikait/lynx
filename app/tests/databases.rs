@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use lynx::{
     Aggregate, Booted, CommandRunner, Config, Connections, Count, Database, Engine, Error, Executor, ForeignAction,
     Job, Method, Migration, Migrator, ModuleContext, Outcome, Owned, Query, Queue, Request, RequestContext,
-    ScheduleOutcome, Scheduler, StatusCode, Tables, Value, header, seed,
+    ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider, Value, header, seed,
 };
 use module_accounts::Accounts;
 use serde::{Deserialize, Serialize};
@@ -95,6 +95,22 @@ async fn the_application_migrates_seeds_logs_in_and_rolls_back() {
         let listed = accounts.list().await.unwrap();
         assert!(listed.len() == 1 && listed[0].active && listed[0].roles == ["admin"]);
         accounts.revoke("ada@example.test", "admin").await.unwrap();
+
+        // A token is found by its fingerprint, until it runs out or is revoked.
+        let provider: &dyn TokenProvider = &*accounts;
+        let old = accounts.create_token("ada@example.test", "old", Some(0)).await.unwrap();
+        let kept = accounts.create_token("ada@example.test", "kept", None).await.unwrap();
+        let short = accounts
+            .create_token("ada@example.test", "short", Some(1))
+            .await
+            .unwrap();
+        assert!(provider.by_token(&old).await.unwrap().is_none(), "{url}");
+        assert!(provider.by_token(&kept).await.unwrap().is_some(), "{url}");
+        assert!(provider.by_token(&short).await.unwrap().is_some(), "{url}");
+        let tokens = accounts.tokens("ada@example.test").await.unwrap();
+        assert!(tokens.len() == 3 && tokens[1].expires_at.is_none(), "{url}");
+        accounts.revoke_token("ada@example.test", tokens[1].id).await.unwrap();
+        assert!(provider.by_token(&kept).await.unwrap().is_none(), "{url}");
 
         // A page, then a login that has to read and write the session.
         let first = booted.http.handle(Request::new(Method::GET, "/login").unwrap()).await;

@@ -157,6 +157,15 @@ CSRF protection is on for every `POST`, `PUT`, `PATCH` and `DELETE`. Put `{{ csr
 The session and CSRF cookies are HTTPS-only and named `__Host-...`, so that a neighbouring subdomain cannot set them. Chrome and Edge also accept them on `http://localhost`; for other plain-HTTP setups, set `cookie.secure = false` in `config/session.toml`.
 To require a login, add `.auth()` to a route; anybody else gets a 401, except that with `Accounts` a browser asking for a page is sent to `/login` and brought back afterwards. A handler takes `auth: Arc<Auth>` and calls `auth.identity(&request.ctx)`. Log in with `auth.attempt(&request.ctx, login, password)` and out with `auth.logout(&request.ctx)`. `modules/Accounts` keeps accounts in the database and has the pages at `/login` and `/account`, where a user can change their password. An account is known by its email address; `accounts:list` shows them all, and `accounts:password` sets a new password for one. A user who has forgotten theirs gets a link by mail from `/password/forgot`, once `APP_KEY` and the site's address (`url` in `config/app.toml`, or `APP_URL`) are set; with the default `log` transport the link appears in the log, outside production. To keep users somewhere else, implement `UserProvider` on a service, name it with `m.user_provider::<Service>()` and disable `Accounts`.
 
+Programs use an API token instead of logging in. Make one for an account, then send it with each request:
+
+```bash
+cargo run -p app -- accounts:token:create you@example.com deploy   # printed once; 90 days
+curl -H "Authorization: Bearer lynx_..." http://127.0.0.1:8080/account
+```
+
+`accounts:token:list` shows an account's tokens and `accounts:token:revoke you@example.com <number>` ends one; `--days` sets how long one lasts, and `--days 0` means it does not expire. A token may do everything its account may. It stops working when it expires, is revoked or the account is suspended, but not when the password changes. A route that changes something and is meant for programs declares `.without_csrf().auth()` (or `.can(..)`): there only a token says who the caller is, never the session cookie. To keep tokens yourself, implement `TokenProvider`, store `lynx::token_fingerprint` of each and name the service with `m.token_provider::<Service>()`.
+
 To require more than a login, a module declares capabilities and roles, and a route asks for one:
 
 ```rust

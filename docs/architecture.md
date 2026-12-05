@@ -314,9 +314,9 @@ Differences from LPHP:
 
 ### Authentication
 
-`lynx-auth` follows LPHP: the engine does not know what a user is, a module implements `UserProvider`, the session holds only the account id and its revision, and the account is read again on every request that asks. A suspended account, or a changed revision, ends access at once. A login gives the session a new id and the CSRF token changes with it; a logout ends the whole session. Every failed login gets the same answer, and a missing account still costs a password hash. A route requires a login with `.auth()`, answered with 401 and `WWW-Authenticate: Bearer`; `route:list` shows which do. Session keys beginning with `_` are reserved, so application code cannot write who is logged in.
+`lynx-auth` follows LPHP: the engine does not know what a user is, a module implements `UserProvider`, the session holds only the account id and its revision, and the account is read again on every request that asks. A suspended account, or a changed revision, ends access at once. A login gives the session a new id and the CSRF token changes with it; a logout ends the whole session. Every failed login gets the same answer, and a missing account still costs a password hash. A route requires a login with `.auth()`, answered with 401 and `WWW-Authenticate: Bearer`; `route:list` shows which do. A module that keeps API tokens implements `TokenProvider`, and `Authorization: Bearer` then identifies a request, before the session cookie does. Session keys beginning with `_` are reserved, so application code cannot write who is logged in.
 
-`modules/Accounts` is an optional account store with an `accounts` table, `/login`, `/logout`, `/account`, and the commands `accounts:list`, `accounts:create`, `accounts:password`, `accounts:suspend` and `accounts:restore`.
+`modules/Accounts` is an optional account store with an `accounts` table, `/login`, `/logout`, `/account`, and the commands `accounts:list`, `accounts:create`, `accounts:password`, `accounts:suspend` and `accounts:restore`. It keeps API tokens in `account_tokens`, as SHA-256 fingerprints, managed by `accounts:token:create`, `accounts:token:list` and `accounts:token:revoke`.
 
 Differences from LPHP:
 
@@ -333,8 +333,11 @@ Differences from LPHP:
 - The token is encrypted, where LPHP signs it, and is bound to the account's revision, which every new password changes. It needs `APP_KEY` and `app.url`; without them the pages answer 404 and the login page has no link to them.
 - So that the time the answer takes says nothing, the request does not wait for the mail. With a [queue](#queue) it is a job, holding the address only: the worker looks up the account and makes the link. Under `sync` it is sent from a task of the web process: at most 32 at once and further ones are dropped and logged, and one still being sent when the application stops is lost.
 - Resetting does not clear the login limits: after too many wrong passwords the owner still waits them out.
+- API tokens follow LPHP: the token goes before the session, one that stands for nobody leaves the session to speak (except on a route without the CSRF check, where the session never does), and only a fingerprint is stored. A token has all its account's roles; there are no narrower scopes. A new password does not end it.
+- `TokenProvider` is declared with `token_provider`, apart from the user provider, where LPHP's extends it. The token reaches `Auth` as `Bearer` in the request context.
+- LPHP leaves storing tokens to the application. `Accounts` does it here, with commands only: there is no page or endpoint where users make their own. A token expires after 90 days unless told otherwise.
 
-Not yet: API tokens, email verification, two-factor and social login. `accounts:password` also sets a password, for whoever has no mail.
+Not yet: email verification, two-factor and social login. `accounts:password` also sets a password, for whoever has no mail.
 
 ### Capabilities and roles
 
@@ -739,7 +742,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Database-managed roles, guest roles, API tokens, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
+| Security | Database-managed roles, guest roles, API token scopes and self-service, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; savepoints, isolation levels, retries; `OR` in `having` and join conditions, raw expressions, right joins, upsert, row locks; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, storage disks such as S3, byte ranges, maintenance mode, request id headers |

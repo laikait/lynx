@@ -6,7 +6,7 @@ mod run;
 pub use lynx_asset::Assets;
 pub use lynx_auth::{
     AUTH_FAILED, AUTH_LOGIN, AUTH_LOGOUT, AUTH_THROTTLED, AUTHORIZATION_DECISION, Account, Auth, Authorizer, Decision,
-    Identity, Passwords, UserProvider,
+    Identity, Passwords, TokenProvider, UserProvider, generate_token, token_fingerprint,
 };
 pub use lynx_console::{Command, Input};
 pub use lynx_core::{
@@ -18,7 +18,7 @@ pub use lynx_database::{
     reseal, store,
 };
 pub use lynx_http::{
-    Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp, PageRequest, REQUEST_FAILED,
+    Bearer, Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp, PageRequest, REQUEST_FAILED,
     REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestInfo, Response, SameSite, ServerOptions,
     UploadedFile, serve,
 };

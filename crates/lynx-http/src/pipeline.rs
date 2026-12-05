@@ -8,7 +8,7 @@ use lynx_core::{Bound, BoxFuture, Error, Filters, HookKey, Hooks, Invalid, Reque
 use lynx_routing::{Match, Route, Router};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-use crate::{Cookies, Request, Response, SecurityHeaders, TrustedProxies};
+use crate::{Bearer, Cookies, Request, Response, SecurityHeaders, TrustedProxies};
 
 pub type Handler = Bound<Request, Result<Response>>;
 
@@ -146,6 +146,9 @@ impl HttpApp {
         }
         if request.headers.contains_key(http::header::COOKIE) {
             ctx.insert(Cookies::parse(&request.headers));
+        }
+        if let Some(bearer) = Bearer::parse(&request.headers) {
+            ctx.insert(bearer);
         }
         let json = request.wants_json();
         // Only worth keeping if something will look at a failure.

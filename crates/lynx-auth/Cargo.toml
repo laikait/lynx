@@ -8,10 +8,13 @@ publish.workspace = true
 
 [dependencies]
 lynx-core.workspace = true
+lynx-http.workspace = true
 lynx-security.workspace = true
 lynx-session.workspace = true
 argon2.workspace = true
+getrandom.workspace = true
 serde.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
