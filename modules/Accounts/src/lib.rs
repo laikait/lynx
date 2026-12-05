@@ -1,13 +1,15 @@
 //! Accounts kept in the database, with pages to log in and out, to change a
 //! password and to reset a forgotten one by mail, and API tokens made on the
 //! command line. The engine knows nothing about them beyond the `UserProvider` and
-//! `TokenProvider` implemented here. Which roles exist is declared by modules;
-//! which of them an account holds is stored here.
+//! `TokenProvider` implemented here. Which capabilities and roles exist is declared
+//! by modules; which roles an account holds is stored here, as are further roles
+//! made without building again.
 
 mod reset;
+mod roles;
 mod tokens;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +22,7 @@ use lynx::{
 use serde::{Deserialize, Serialize};
 
 pub use reset::PasswordReset;
+pub use roles::StoredRole;
 pub use tokens::ListedToken;
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
@@ -74,12 +77,13 @@ struct Stored {
 }
 
 impl Stored {
-    fn into_account(self, roles: Vec<String>) -> Account {
+    fn into_account(self, roles: Vec<String>, stored_roles: BTreeMap<String, Vec<String>>) -> Account {
         Account {
             identity: Identity {
                 id: self.id.to_string(),
                 name: self.name,
                 roles,
+                stored_roles,
             },
             password_hash: Some(self.password_hash),
             active: self.active,
@@ -184,17 +188,25 @@ impl Accounts {
             .iter()
             .map(|row| row.text("role").map(str::to_owned))
             .collect::<Result<_>>()?;
-        Ok(Some(found.into_account(roles)))
+        let stored = self.stored_grants(&mut db, found.id).await?;
+        Ok(Some(found.into_account(roles, stored)))
     }
 
     /// Every account, by email.
     pub async fn list(&self) -> Result<Vec<Listed>> {
         let mut db = self.db()?;
         let mut roles: HashMap<i64, Vec<String>> = HashMap::new();
-        let held = Query::table(ROLES).select(&["account_id", "role"]).order_by("role");
-        for row in held.get(&mut db).await? {
-            let held = roles.entry(row.int("account_id")?).or_default();
-            held.push(row.text("role")?.to_owned());
+        // Both kinds, by name.
+        for table in [ROLES, roles::HELD] {
+            let held = Query::table(table).select(&["account_id", "role"]);
+            for row in held.get(&mut db).await? {
+                let held = roles.entry(row.int("account_id")?).or_default();
+                held.push(row.text("role")?.to_owned());
+            }
+        }
+        for held in roles.values_mut() {
+            held.sort();
+            held.dedup();
         }
         let query = Query::table(TABLE).select(STORED).order_by("email");
         let stored: Vec<Stored> = query.get_as(&mut db).await?;
@@ -218,12 +230,13 @@ impl Accounts {
             .ok_or_else(|| Error::internal(format!("there is no account \"{email}\"")))
     }
 
-    /// Gives an account a role. It applies from the next request.
+    /// Gives an account a role, one a module declares or a database role. It
+    /// applies from the next request.
     pub async fn grant(&self, email: &str, role: &str) -> Result<()> {
-        if !self.authorizer.has_role(role) {
-            return Err(Error::internal(format!("nothing declares the role \"{role}\"")));
-        }
         let account = self.existing(email).await?;
+        if !self.authorizer.has_role(role) {
+            return self.grant_stored(id_of(&account)?, role).await;
+        }
         if account.identity.roles.iter().any(|held| held == role) {
             return Ok(());
         }
@@ -234,10 +247,17 @@ impl Accounts {
     /// Takes a role away, whether or not anything still declares it.
     pub async fn revoke(&self, email: &str, role: &str) -> Result<()> {
         let account = self.existing(email).await?;
-        let query = Query::table(ROLES)
-            .filter("account_id", "=", id_of(&account)?)
-            .filter("role", "=", role);
-        if query.delete(&mut self.db()?).await? == 0 {
+        let id = id_of(&account)?;
+        let mut db = self.db()?;
+        let mut removed = 0;
+        // Whichever kind it is: nothing of that name is left behind.
+        for table in [ROLES, roles::HELD] {
+            let query = Query::table(table)
+                .filter("account_id", "=", id)
+                .filter("role", "=", role);
+            removed += query.delete(&mut db).await?;
+        }
+        if removed == 0 {
             return Err(Error::internal(format!(
                 "that account does not have the role \"{role}\""
             )));
@@ -445,6 +465,15 @@ pub fn module(m: &mut ModuleContext) {
         c.add("accounts:revoke", revoke)?
             .describe("Take a role away from an account.")
             .argument("email", true)
+            .argument("role", true);
+        c.add("accounts:role:set", roles::set)?
+            .describe("Make or change a database role; capabilities are separated by commas.")
+            .argument("role", true)
+            .argument("capabilities", true);
+        c.add("accounts:role:list", roles::list)?
+            .describe("List database roles and what they hold.");
+        c.add("accounts:role:delete", roles::delete)?
+            .describe("Delete a database role and take it from every account.")
             .argument("role", true);
         c.add("accounts:token:create", tokens::create)?
             .describe("Make an API token for an account; --days 0 for one that does not expire.")

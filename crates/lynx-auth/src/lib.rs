@@ -14,6 +14,7 @@ mod password;
 mod throttle;
 mod token;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use lynx_core::{BoxFuture, Error, HookKey, Hooks, RequestContext, Result};
@@ -45,7 +46,12 @@ const REVISION: &str = "_auth.revision";
 pub struct Identity {
     pub id: String,
     pub name: String,
+    /// Roles that modules declare.
     pub roles: Vec<String>,
+    /// Roles the provider keeps itself, such as in a database, each with what it
+    /// grants. Kept apart from `roles`, so that such a role never gets the grants
+    /// of a declared one with the same name.
+    pub stored_roles: BTreeMap<String, Vec<String>>,
 }
 
 impl Identity {

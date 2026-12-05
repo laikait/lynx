@@ -5,6 +5,9 @@
 //! - A **role** is a named set of grants, which may inherit other roles.
 //! - A **grant** is a capability, `invoice.*` for every one under `invoice.`, or
 //!   `*` for all of them.
+//!
+//! An identity may also bring roles its provider keeps, with their grants (see
+//! `Identity::stored_roles`). They count the same way.
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -187,13 +190,21 @@ impl Authorizer {
         self.access.roles.contains_key(name)
     }
 
+    /// Whether `name` may name a role or a capability.
+    pub fn is_name(name: &str) -> bool {
+        is_name(name)
+    }
+
     // A role nothing declares grants nothing.
     fn granted(&self, identity: &Identity, capability: &str) -> bool {
-        identity
+        let declared = identity
             .roles
             .iter()
             .filter_map(|role| self.flattened.get(role))
-            .any(|grants| grants.iter().any(|grant| covers(grant, capability)))
+            .flatten();
+        declared
+            .chain(identity.stored_roles.values().flatten())
+            .any(|grant| covers(grant, capability))
     }
 
     /// The declared capabilities this identity's roles cover.

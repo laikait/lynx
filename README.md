@@ -175,7 +175,16 @@ m.capability("invoice.void", "Cancel an invoice.")
 r.post("/invoices/{id}/void", void).can("invoice.void");
 ```
 
-A guest gets a 401 and an account without the capability a 403. A route asking for a capability nothing declares stops the application. Give accounts their roles with `accounts:grant you@example.com accountant` and take them back with `accounts:revoke`; `Accounts` declares one role, `admin`, which holds everything. `auth:access` lists capabilities and roles. For a decision about one record, call `authorizer.authorize_on(&ctx, &identity, "invoice.void", invoice)` and add an `AUTHORIZATION_DECISION` filter that may call `decision.refuse()`.
+A guest gets a 401 and an account without the capability a 403. A route asking for a capability nothing declares stops the application. Give accounts their roles with `accounts:grant you@example.com accountant` and take them back with `accounts:revoke`; `Accounts` declares one role, `admin`, which holds everything. `auth:access` lists capabilities and roles. Roles can also be made while the application runs, out of capabilities the modules declare:
+
+```bash
+cargo run -p app -- accounts:role:set support invoice.view,invoice.void   # run again to change it
+cargo run -p app -- accounts:grant you@example.com support
+cargo run -p app -- accounts:role:list
+cargo run -p app -- accounts:role:delete support                          # taken from everybody
+```
+
+Such a role holds only declared capabilities, each named in full, and cannot take the name of a role a module declares. A change applies from the next request. For a decision about one record, call `authorizer.authorize_on(&ctx, &identity, "invoice.void", invoice)` and add an `AUTHORIZATION_DECISION` filter that may call `decision.refuse()`.
 
 Password guessing is limited without any setup: 5 failures for one account from one address in 15 minutes, 30 failures from one address in 15 minutes, and 100 failures for one account in an hour, each answered past the limit with a 429. Change them with `throttle.per_login_ip`, `throttle.per_ip` and `throttle.per_login` in `config/auth.toml`. So that strangers cannot use up an account's hourly limit and shut its owner out, a browser that has logged in before is remembered for 90 days by a signed `known-device` cookie and gets its own limit instead (`throttle.per_device`, 5 in 15 minutes). This needs the application key; `throttle.known_devices = false` turns it off. To limit a route per client address, add `.rate_limit("60/1m")`. Counts are kept in memory.
 

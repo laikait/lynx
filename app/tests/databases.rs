@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use lynx::{
     Aggregate, Booted, CommandRunner, Config, Connections, Count, Database, Engine, Error, Executor, ForeignAction,
     Job, Method, Migration, Migrator, ModuleContext, Outcome, Owned, Query, Queue, Request, RequestContext,
-    ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider, Value, header, seed,
+    ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider, UserProvider, Value, header, seed,
 };
 use module_accounts::Accounts;
 use serde::{Deserialize, Serialize};
@@ -59,11 +59,17 @@ fn is_mysql(url: &str) -> bool {
     url.starts_with("mysql:") || url.starts_with("mariadb:")
 }
 
+// Something a database role can hold.
+fn capable(m: &mut ModuleContext) {
+    m.capability("notes.probe", "For these tests.");
+}
+
 fn boot(url: &str) -> Booted {
     let mut config = Config::default();
     config.set("database.connections.default.url", url);
     let templates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../templates");
-    app::install(Engine::new(config, templates)).boot().unwrap()
+    let engine = app::install(Engine::new(config, templates));
+    engine.module("Capable", capable).boot().unwrap()
 }
 
 fn connection(booted: &Booted) -> Database {
@@ -95,6 +101,18 @@ async fn the_application_migrates_seeds_logs_in_and_rolls_back() {
         let listed = accounts.list().await.unwrap();
         assert!(listed.len() == 1 && listed[0].active && listed[0].roles == ["admin"]);
         accounts.revoke("ada@example.test", "admin").await.unwrap();
+
+        // A database role is saved, replaced, loaded with its account and deleted.
+        let ada = async || accounts.by_login("ada@example.test").await.unwrap().unwrap();
+        for _ in 0..2 {
+            accounts.save_role("support", &["notes.probe"]).await.unwrap();
+        }
+        accounts.grant("ada@example.test", "support").await.unwrap();
+        accounts.grant("ada@example.test", "support").await.unwrap();
+        let held = ada().await.identity.stored_roles;
+        assert!(held.len() == 1 && held["support"] == ["notes.probe"], "{url}: {held:?}");
+        accounts.delete_role("support").await.unwrap();
+        assert!(ada().await.identity.stored_roles.is_empty(), "{url}");
 
         // A token is found by its fingerprint, until it runs out or is revoked.
         let provider: &dyn TokenProvider = &*accounts;

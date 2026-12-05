@@ -345,12 +345,21 @@ LPHP's model: a module declares capabilities and roles, a role grants capabiliti
 
 `Accounts` keeps the roles an account holds in `account_roles`, with `accounts:grant` and `accounts:revoke`, and declares `admin`, which grants `*`. A change applies from the next request.
 
+`Accounts` also keeps roles of its own, so that who may do what can change without building again: `accounts:role:set`, `accounts:role:list` and `accounts:role:delete`, given and taken with `accounts:grant` and `accounts:revoke`. Definitions are in `account_role_definitions` and assignments in `account_database_roles`. They reach the engine as `Identity::stored_roles`, each name with its grants, which count beside those of the declared `roles`.
+
+- A database role holds only declared capabilities, each named in full: no `*` or `invoice.*`, and it inherits nothing. Names no enabled module declares are dropped when an account is read, so a row written by hand grants no more.
+- It cannot take the name of a declared role. Should a module declare that name later, the two stay apart: the database assignment gets only what the database role holds.
+- Deleting a role takes it from every account.
+
 Differences from LPHP:
 
 - The declarations are `m.capability` and `m.role`, and the route method is `.can`.
 - Roles have no description.
 - Every authorization check is asynchronous.
-- Roles cannot be created or given capabilities in the database, only assigned.
+- Database roles are set as a comma-separated list, where LPHP reads a JSON file of booleans. There `{}` empties a role; here an empty role is refused and `accounts:role:delete`, which LPHP does not have, removes it.
+- `accounts:grant` and `accounts:revoke` serve both kinds, where LPHP has `accounts:role:grant` and `accounts:role:revoke`. Giving or taking a database role does not log the account out, as it does in LPHP.
+- Assignments of database roles have a table of their own, where LPHP marks them with a column.
+- Roles are managed on the command line only.
 - Guests hold no roles; there is no setting to give them some.
 - Templates have no `can` function: a handler or slot data function decides what to show.
 
@@ -742,7 +751,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Database-managed roles, guest roles, API token scopes and self-service, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
+| Security | Guest roles, pages to manage roles, API token scopes and self-service, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; savepoints, isolation levels, retries; `OR` in `having` and join conditions, raw expressions, right joins, upsert, row locks; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, storage disks such as S3, byte ranges, maintenance mode, request id headers |
