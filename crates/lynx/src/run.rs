@@ -83,7 +83,8 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Arc<Com
     }
     let engine = Engine::new(config, base.join("templates"))
         .public(base.join("public/assets"))
-        .runtime(base.join("system/runtime"));
+        .runtime(base.join("system/runtime"))
+        .storage(base.join("storage"));
     let booted = install(engine).boot()?;
     let services = booted.services.clone();
     let mut commands = with_builtins(booted, base)?;

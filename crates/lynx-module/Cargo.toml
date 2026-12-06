@@ -20,6 +20,7 @@ lynx-auth.workspace = true
 lynx-asset.workspace = true
 lynx-mail.workspace = true
 lynx-cache.workspace = true
+lynx-storage.workspace = true
 lynx-client.workspace = true
 lynx-webhook.workspace = true
 lynx-queue.workspace = true

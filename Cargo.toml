@@ -22,6 +22,7 @@ lynx-template = { path = "crates/lynx-template" }
 lynx-module = { path = "crates/lynx-module" }
 lynx-http = { path = "crates/lynx-http" }
 lynx-cache = { path = "crates/lynx-cache" }
+lynx-storage = { path = "crates/lynx-storage" }
 lynx-client = { path = "crates/lynx-client" }
 lynx-webhook = { path = "crates/lynx-webhook" }
 lynx-session = { path = "crates/lynx-session" }

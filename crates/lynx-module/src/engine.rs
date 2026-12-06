@@ -32,6 +32,7 @@ pub struct Engine {
     templates: PathBuf,
     public: Option<PathBuf>,
     runtime: Option<PathBuf>,
+    storage: Option<PathBuf>,
     modules: Vec<(&'static str, Declare)>,
 }
 
@@ -60,6 +61,7 @@ impl Engine {
             templates: templates.into(),
             public: None,
             runtime: None,
+            storage: None,
             modules: Vec::new(),
         }
     }
@@ -68,6 +70,13 @@ impl Engine {
     /// maintenance mode, `maintenance.json`. Without one there is no maintenance mode.
     pub fn runtime(mut self, folder: impl Into<PathBuf>) -> Self {
         self.runtime = Some(folder.into());
+        self
+    }
+
+    /// The folder a local disk's relative `root` is below (`config/storage.toml`).
+    /// Without one, a local disk must give an absolute `root`.
+    pub fn storage(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.storage = Some(folder.into());
         self
     }
 
@@ -89,6 +98,7 @@ impl Engine {
             templates,
             public,
             runtime,
+            storage,
             modules,
         } = self;
         let disabled = config.strings("modules.disabled");
@@ -244,6 +254,7 @@ impl Engine {
         let client = Client::from_config(&config)?;
         builder.singleton(move |b| Ok(client.with_hooks(b.get::<Hooks>()?)));
         builder.instance(lynx_webhook::Webhooks::from_config(&config, cache.clone())?);
+        builder.instance(lynx_storage::Storage::from_config(&config, storage.as_deref())?);
         let maintenance = runtime
             .map(|folder| {
                 Maintenance::new(

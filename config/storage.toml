@@ -1,0 +1,26 @@
+# Where files are kept, by name. Code asks for a disk, and says where on it:
+# `storage.disk("local")`, then `put("avatars/ab12.png", bytes)`. Which disk a
+# place in the application uses is a setting here, not a change in the code.
+#
+# A path on a disk is always relative to it, written with /, and made of plain
+# names: no . or .., nothing that begins with a dot, none of \ : < > " | ? *.
+#
+# driver = "local"   files in a folder (root). A relative root is below
+#                    the application's storage/ folder; an absolute one is used
+#                    as it is. The folder is made when a file is first written.
+# driver = "memory"  files in this process, gone when it stops: for tests.
+#                    capacity is the most bytes kept in all (default 64 MiB).
+# driver = "s3"      is not built yet.
+#
+# url is where a browser can fetch the files from, if a web server or a CDN
+# serves them. This application does not serve a disk: files kept without a
+# url are private, and only code reads them.
+#
+# max_bytes is the largest one file, to write or to read (default 256 MiB).
+
+# Which disk `default_disk()` is. With one disk it is that one.
+default = "local"
+
+[disks.local]
+driver = "local"
+root = "app"

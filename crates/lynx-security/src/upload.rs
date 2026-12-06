@@ -6,6 +6,7 @@ use std::path::Path;
 
 use lynx_core::{Error, Invalid, Result};
 use lynx_http::UploadedFile;
+use lynx_storage::Disk;
 
 use crate::key::random;
 
@@ -142,19 +143,7 @@ impl UploadPolicy {
     /// The file is checked first, and refused with [`Error::Invalid`] under
     /// `file`. A reader never finds it half written.
     pub async fn store(&self, file: &UploadedFile, directory: impl AsRef<Path>) -> Result<String> {
-        let mut invalid = Invalid::default();
-        for problem in self.check(file) {
-            invalid.add("file", problem);
-        }
-        if !invalid.is_empty() {
-            return Err(Error::Invalid(invalid));
-        }
-        let random: String = random::<16>()?.iter().map(|b| format!("{b:02x}")).collect();
-        let name = format!("{random}.{}", file.extension());
-        // Safe as one part of a path: an allowed extension could still be odd.
-        if !file.extension().bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(Error::internal("an upload extension must be letters and digits"));
-        }
+        let name = self.accepted_name(file)?;
 
         let directory = directory.as_ref().to_owned();
         let content = file.bytes().clone();
@@ -164,6 +153,37 @@ impl UploadPolicy {
             .map_err(Error::internal)?
             .map_err(|error| Error::internal(format!("an upload could not be stored: {error}")))?;
         Ok(name)
+    }
+
+    /// The same, onto a disk: the file is checked, given a new random name, and
+    /// kept under `directory` (`""` for the top of the disk). Returns its path
+    /// on the disk, which is what to keep in a column and to give the disk
+    /// again.
+    pub async fn store_on(&self, file: &UploadedFile, disk: &Disk, directory: &str) -> Result<String> {
+        let name = self.accepted_name(file)?;
+        let path = match directory.trim_matches('/') {
+            "" => name,
+            directory => format!("{directory}/{name}"),
+        };
+        disk.put(&path, file.bytes().clone()).await?;
+        Ok(path)
+    }
+
+    // The new name of an accepted file; the refusal of one that is not.
+    fn accepted_name(&self, file: &UploadedFile) -> Result<String> {
+        let mut invalid = Invalid::default();
+        for problem in self.check(file) {
+            invalid.add("file", problem);
+        }
+        if !invalid.is_empty() {
+            return Err(Error::Invalid(invalid));
+        }
+        let random: String = random::<16>()?.iter().map(|b| format!("{b:02x}")).collect();
+        // Safe as one part of a path: an allowed extension could still be odd.
+        if !file.extension().bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Error::internal("an upload extension must be letters and digits"));
+        }
+        Ok(format!("{random}.{}", file.extension()))
     }
 }
 
@@ -259,6 +279,28 @@ mod tests {
         let two = [file("a.png", &png(1, 1)), file("b.gif", b"no")];
         assert_eq!(images.check_all(&two, 1).len(), 1);
         assert!(images.check_all(&two, 2)[0].starts_with("b.gif: "));
+    }
+
+    #[tokio::test]
+    async fn a_checked_file_is_kept_on_a_disk_under_a_new_name() {
+        let disk = Disk::memory();
+        let policy = UploadPolicy::images();
+        let name = policy
+            .store_on(&file("Me.PNG", &png(2, 2)), &disk, "/avatars/")
+            .await
+            .unwrap();
+        assert!(name.starts_with("avatars/") && name.ends_with(".png") && name.len() == "avatars/".len() + 36);
+        assert!(disk.exists(&name).await.unwrap());
+        let top = policy.store_on(&file("a.png", &png(2, 2)), &disk, "").await.unwrap();
+        assert!(!top.contains('/'));
+        // Refused with the reasons, and nothing is kept.
+        assert!(
+            policy
+                .store_on(&file("a.php.png", &png(2, 2)), &disk, "x")
+                .await
+                .is_err()
+        );
+        assert_eq!(disk.list("").await.unwrap().len(), 2);
     }
 
     #[test]

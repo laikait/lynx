@@ -690,6 +690,28 @@ Differences from LPHP:
 - The bypass redirect is a 303, and the 503 page is the framework's plain document, not a template.
 - The counts of wrong guesses are kept in the process, not in the shared rate-limit store.
 
+### Storage disks
+
+`lynx-storage` keeps files by name on a disk that `config/storage.toml` describes, so that code says `disk.put("avatars/ab12.png", bytes)` and settings say where that is. Take `Arc<Storage>`, then `storage.disk("local")?` or `storage.default_disk()?`; a `Disk` is a cheap handle.
+
+| Driver | Where files are |
+|---|---|
+| `local` | A folder. A relative `root` is below the application's `storage/` folder (ignored by git), an absolute one is used as it is. Made when a file is first written. |
+| `memory` | This process, up to `capacity` bytes in all. For tests. |
+| `s3` | Not built: naming it stops the boot. The `Driver` trait is what an S3 driver would implement, and nothing else changes. |
+
+A `Disk` has `put`, `get`, `get_text`, `exists`, `size`, `delete`, `list(prefix)`, `copy` and `url`. Paths are checked before any driver sees them: relative, `/` between plain names, no `.` or `..`, no name beginning with a dot, no `\ : < > " | ? *` or control character, no name Windows keeps for a device (`con`, `nul`, ...), at most 1024 bytes and 255 to a name. Anything else is an error, not a different file. So a path made from what a user sent cannot leave the disk, though it is still better to make names yourself, as `store_on` does.
+
+On a `local` disk:
+
+- A file is written beside its place and moved there in one step, so a reader never finds it half written, and a write over an old file replaces it whole.
+- No link on the way is followed by a write, and a read that a link leads out of the folder is refused. `list` and `delete` do not follow links either.
+- `list` returns the files below a folder, sorted, and at most 10,000: more is an error, so ask for a longer prefix. Partial files and dotfiles are not listed.
+- `get` reads a whole file into memory, and refuses one over `max_bytes` (256 MiB unless set).
+- Nothing is kept in a database: removing a file and saving its row are two steps, as with uploads.
+
+A disk with `url` set can say where a browser fetches a file from (`disk.url(path)`). **This application does not serve a disk.** Without a `url`, files are private and only code reads them; serve them through a route that decides who may have which, or let a web server or CDN serve a folder.
+
 ### Request limits and route replacement
 
 The server reads a request body before it routes the request, so bodies are bounded there: `http.max_body_bytes` (1 MiB) each, past it a 413, and `http.max_buffered_bytes` (128 MiB) for all requests in progress, past it a 503. Slow clients can use up the second for as long as `http.request_timeout` allows; it bounds memory, not who gets it.
@@ -707,8 +729,9 @@ async fn avatar(request: Request) -> Result<Response> {
     let Some(file) = request.file("avatar")? else {
         return Ok(Response::text("Choose a file."));
     };
-    let name = UploadPolicy::images().max_bytes(512 * 1024).store(&file, "storage/avatars").await?;
-    // Keep `name`, and file.display_name(120) if wanted, in a column.
+    let disk = storage.default_disk()?;
+    let name = UploadPolicy::images().max_bytes(512 * 1024).store_on(&file, &disk, "avatars").await?;
+    // Keep `name` (a path on the disk), and file.display_name(120) if wanted, in a column.
     Response::redirect("/profile")
 }
 ```
@@ -723,14 +746,14 @@ What a policy checks:
 - The size, and for an image the pixels, read from its header.
 - For `jpg`, `jpeg`, `png`, `gif`, `webp`, `pdf`, `txt` and `csv`, that the contents begin as that kind of file does. This is not proof the whole file is sound or harmless: it is not decoded or scanned. Other extensions are taken at their word.
 
-`store` checks again, writes under a random name, and is not part of any database transaction: remove the file if saving its row fails. A disk or permission failure is a 500.
+`store_on` (onto a [storage disk](#storage-disks)) and `store` (into a folder) check again, write under a random name, and are not part of any database transaction: remove the file if saving its row fails. A disk or permission failure is a 500.
 
 **Keep uploads outside `public/` and `templates/`**, whose assets are served to anyone. Serve them through a route that decides who may have which, setting the `content-type` from the extension you allowed.
 
 Differences from LPHP:
 
 - The contents are checked by their first bytes, without libmagic, and for every kind listed above whether or not the policy was made by `images` or `documents`.
-- The stored name is always generated. There are no storage disks yet, so `store` takes a directory.
+- The stored name is always generated.
 - A file is memory, not a temporary file: there is no `move_to`.
 
 ### Mail
@@ -875,7 +898,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, signed URLs, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
-| HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, storage disks such as S3, byte ranges, request id headers |
+| HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, byte ranges, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
@@ -883,6 +906,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; sending webhooks with retries |
 | Queue | Pushing a job inside a transaction (outbox), `file` and `memory` stores, backoff jitter, a worker memory limit |
 | Scheduler | Conditions on a task (`when`), keeping what a task printed, `file` and `redis` lock stores, `--dry-run`, installing the cron line or timer |
+| Storage | An S3 driver, streaming a file in or out, signed temporary URLs, `storage:*` commands, serving a disk |
 | Observability | Request ids, profiling, query diagnostics |
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |

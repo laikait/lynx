@@ -41,6 +41,7 @@ pub use lynx_security::{
     CSRF_FIELD, Csrf, CsrfExempt, Encrypter, KnownDevices, Limit, Maintenance, RateLimiter, UploadPolicy, generate_key,
 };
 pub use lynx_session::{Session, Sessions};
+pub use lynx_storage::{Disk, Driver, LocalDriver, MAX_LISTED, MemoryDriver, Storage};
 pub use lynx_template::Views;
 pub use lynx_webhook::{Delivery, Webhooks, standard_signature};
 pub use run::run;
