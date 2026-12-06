@@ -243,7 +243,7 @@ LPHP's documentation reports 1.7 ms to bootstrap and boot every module, on its a
 
 ## 7. Scope the plan does not list
 
-LPHP also has: model and repository layer, schema validation, MCP server, OpenAPI, signed URLs, webhooks, rate limiting, CSRF, two-factor and social login, outbox, idempotency and optimistic locking, CSV imports, feature flags, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
+LPHP also has: model and repository layer, schema validation, MCP server, OpenAPI, webhooks, rate limiting, CSRF, two-factor and social login, outbox, idempotency and optimistic locking, CSV imports, feature flags, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
 
 Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update in particular does not carry over to a compiled application in its current form.
 
@@ -721,6 +721,46 @@ A disk with `url` set can say where a browser fetches a file from (`disk.url(pat
 - **Cookies** stay on `Path=/`, which the `__Host-` prefix of the session and CSRF cookies demands. Two applications under different prefixes of one host therefore see each other's cookies: give them different `session.cookie.name`s. The CSRF cookie's name is fixed, so two applications that sign tokens with different keys would overwrite each other's token on the same host: for those, use different hosts.
 - **Not supported:** `X-Forwarded-Prefix`. A proxy cannot change the base from one request to the next, so it is a setting, not a header.
 
+### Logging
+
+`lynx-log` is where what the application says about itself goes. Code uses the `tracing` macros (`tracing::warn!(user = id, "refused")`, re-exported as `lynx::tracing`); `config/logging.toml` decides where it is written, how much, and what is hidden.
+
+| Writer | Where records go |
+|---|---|
+| `stderr` | Standard error, as text or one JSON object a line (`format`). What a terminal, a container or a service manager takes. |
+| `file` | One file a day, `<prefix>-YYYY-MM-DD.log` by UTC, in `logging.file.path` (below `storage/` unless absolute; `storage/logs` by default), appended to. Files older than `retention_days` are deleted when a new day's is opened and by `log:prune`. |
+| `database` | The `logs` table, which the engine migrates itself. A task of its own writes in batches, so that no request waits for it; the queue is bounded, and a record that does not fit is dropped and counted. Old rows are deleted after `retention_days`. |
+
+- **Level.** `debug` while `app.env` is not `production`, otherwise `info`; `logging.level` or `LOG_LEVEL` says otherwise. A writer's own `level` can only ask for less.
+- **Channel.** An event's `target:` when that is a plain name (`tracing::info!(target: "audit", ...)`), and `app` otherwise. Events from `hyper`, `h2`, `rustls`, `tokio` and the like are written from `warn` up; `sqlx` is not written at all, so that the database writer cannot log about itself.
+- **Secrets.** A field whose name contains `password`, `secret`, `token`, `api_key`, `authorization`, `credential`, `private_key`, `card_number`, `cvv`, `cookie`, `session_id` or `signature`, or is `auth`, is written as `[redacted]`; `logging.redact` adds names. This is by name: **a secret inside a message, or under another name, is written.** Values are cut at 2048 characters, a record keeps 50 fields to a depth of 4, and in text a line break or control character is escaped, so that nothing logged can pass for a line of its own.
+- **Failure.** Logging does not fail a request. A writer that fails five times in a row is stopped; `log:status` says which, and why, and exits with an error then, so a health check can use it. `log:status --write` also writes a record. A write made by a writer while writing is dropped, not recursed into.
+- **Commands.** `log:status [--write]` and `log:prune`.
+- **Not built:** `syslog` (naming it stops the boot), `logrotate`-style size limits, shipping to another service, per-channel levels.
+
+Request ids, query timing and profiling are not part of this.
+
+### Signed URLs
+
+A link that carries proof it was made here: an unsubscribe link, a download that works for ten minutes. A route asks for it with `.signed()`; `SignedUrls` (take `Arc<SignedUrls>`) makes the links.
+
+```rust
+r.get("/unsubscribe/{id}", unsubscribe).name("unsubscribe").signed();
+
+let link = signed.to(&urls, "unsubscribe", &[("id", "7")], Some(Duration::from_secs(7 * 86400)))?;
+// /unsubscribe/7?expires=1760000000&signature=...
+let in_mail = signed.full(&urls, "unsubscribe", &[("id", "7")], None)?;   // needs app.url
+```
+
+`sign(url, expires_at)` and `sign_for(url, lifetime)` do the same for a path of your own.
+
+- **What is signed:** the path and every query parameter, sorted and in one spelling, under a purpose of their own (so a CSRF token is never valid as a link). A changed value, an added or removed parameter or a stretched `expires` is a 403, as is a missing, malformed or doubled `signature`. The scheme, the host and the base path are not signed, so a link survives a proxy or CDN in front, and a proxy that strips or keeps the prefix does not matter.
+- **Expiry:** `expires` is Unix seconds, signed with the rest. Past it the link is a 410. Without a lifetime a link works for ever.
+- **Key:** `security.key`, with `security.previous_keys` still accepted for checking, so a key can be replaced without breaking mailed links. Without a key `sign` fails, and a `.signed()` route stops the boot.
+- **Order:** the check comes before CSRF, after a route's rate limit. A signed route that changes something still wants its CSRF token; a signature proves where a link came from, not that the person who followed it meant to.
+- **A link is a bearer credential:** anybody who has it can use it until it expires, and it is in browser history, logs and `Referer`. Keep lifetimes short, and let the handler check anything that matters (that the account still exists, that the download is still allowed). `route:list` marks a signed route.
+- **Not built:** a link that works once (that needs a place to remember it), and a template function: make the link in Rust and pass it to the template.
+
 ### Request limits and route replacement
 
 The server reads a request body before it routes the request, so bodies are bounded there: `http.max_body_bytes` (1 MiB) each, past it a 413, and `http.max_buffered_bytes` (128 MiB) for all requests in progress, past it a 503. Slow clients can use up the second for as long as `http.request_timeout` allows; it bounds memory, not who gets it.
@@ -904,7 +944,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, signed URLs, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
+| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges, request id headers |
@@ -915,8 +955,8 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; sending webhooks with retries |
 | Queue | Pushing a job inside a transaction (outbox), `file` and `memory` stores, backoff jitter, a worker memory limit |
 | Scheduler | Conditions on a task (`when`), keeping what a task printed, `file` and `redis` lock stores, `--dry-run`, installing the cron line or timer |
-| Storage | An S3 driver, streaming a file in or out, signed temporary URLs, `storage:*` commands, serving a disk |
-| Observability | Request ids, profiling, query diagnostics |
+| Storage | An S3 driver, streaming a file in or out, signed temporary URLs (a disk's own; routes have `SignedUrls`), `storage:*` commands, serving a disk |
+| Observability | Request ids, profiling, query diagnostics; shipping logs to another service, `syslog` |
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |
 

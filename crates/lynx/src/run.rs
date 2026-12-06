@@ -416,12 +416,13 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
                         (true, false) => "public".to_owned(),
                     };
                     let exempt = if route.csrf { "" } else { "  (no CSRF check)" };
+                    let signed = if route.signed { "  (signed link)" } else { "" };
                     let limited = match &route.rate_limit {
                         Some(Ok(limit)) => format!("  ({} per {}s)", limit.attempts, limit.window.as_secs()),
                         _ => String::new(),
                     };
                     println!(
-                        "{:<7} {:<24} {:<14} {access:<7} {name}{exempt}{limited}",
+                        "{:<7} {:<24} {:<14} {access:<7} {name}{exempt}{signed}{limited}",
                         route.method, route.path, route.module
                     );
                 }

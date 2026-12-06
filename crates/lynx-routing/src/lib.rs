@@ -60,6 +60,8 @@ pub struct Route<H> {
     pub handler: H,
     /// On unless the route opts out.
     pub csrf: bool,
+    /// Off unless the route asks: the link must have been signed here.
+    pub signed: bool,
     /// Off unless the route asks: somebody must be logged in.
     pub auth: bool,
     /// Capabilities the caller must hold, all of them.
@@ -78,6 +80,7 @@ impl<H> Route<H> {
             module,
             handler,
             csrf: true,
+            signed: false,
             auth: false,
             can: Vec::new(),
             rate_limit: None,
@@ -94,6 +97,7 @@ impl<H> Route<H> {
             name: self.name,
             module: self.module,
             csrf: self.csrf,
+            signed: self.signed,
             auth: self.auth,
             can: self.can,
             rate_limit: self.rate_limit,
@@ -103,6 +107,14 @@ impl<H> Route<H> {
 
     pub fn name(&mut self, name: impl Into<String>) -> &mut Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Refuses a request whose link was not signed by this application, or was
+    /// changed, with a 403; one that has expired, with a 410. Links are made with
+    /// `SignedUrls`. The boot stops without `security.key`.
+    pub fn signed(&mut self) -> &mut Self {
+        self.signed = true;
         self
     }
 
@@ -254,6 +266,11 @@ impl Urls {
         }
         self.address = Some(trimmed.to_owned());
         Ok(self)
+    }
+
+    /// The site's address, such as `https://example.com`, when `app.url` is set.
+    pub fn address(&self) -> Option<&str> {
+        self.address.as_deref()
     }
 
     pub fn has_address(&self) -> bool {

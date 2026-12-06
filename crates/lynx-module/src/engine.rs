@@ -15,7 +15,9 @@ use lynx_migration::{Migration, Owned, Seeder};
 use lynx_queue::{Handler, Queue, QueueSettings};
 use lynx_routing::{Router, Urls};
 use lynx_schedule::{ScheduleCollector, ScheduleSettings, Scheduler};
-use lynx_security::{Csrf, CsrfExempt, Encrypter, KnownDevices, Maintenance, RateLimiter, client_key};
+use lynx_security::{
+    Csrf, CsrfExempt, Encrypter, KnownDevices, Maintenance, RateLimiter, SignedUrls, client_key,
+};
 use lynx_session::Sessions;
 use lynx_template::{Slots, Views};
 
@@ -214,6 +216,8 @@ impl Engine {
         builder.shared(sessions.clone());
         let csrf = Arc::new(Csrf::from_config(&config)?);
         builder.shared(csrf.clone());
+        let signed = Arc::new(SignedUrls::from_config(&config)?);
+        builder.shared(signed.clone());
         builder.instance(Passwords::default());
         let cache_settings = CacheSettings::from_config(&config)?;
         let cache = cache_settings.open(builder.get::<Connections>()?);
@@ -416,6 +420,12 @@ impl Engine {
         let services = builder.build()?;
 
         for route in &routes {
+            if route.signed && !signed.is_configured() {
+                return Err(Error::boot(format!(
+                    "route {} {} (module {}) wants a signed link, which needs security.key; make one with security:key",
+                    route.method, route.path, route.module
+                )));
+            }
             if let Some(Err(text)) = &route.rate_limit {
                 return Err(Error::boot(format!(
                     "route {} {} (module {}): rate limit \"{text}\" cannot be read",
@@ -503,6 +513,9 @@ impl Engine {
                                     limiter.attempt_local(&key, *limit)?;
                                 }
                             }
+                        }
+                        if route.signed {
+                            signed.verify(request)?;
                         }
                         if route.csrf {
                             csrf.check(request)?;
