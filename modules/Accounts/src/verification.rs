@@ -201,9 +201,10 @@ impl EmailVerification {
     }
 
     // Counted for each account, however it asks.
-    pub(crate) fn limit(&self, account_id: &str) -> Result<()> {
+    pub(crate) async fn limit(&self, account_id: &str) -> Result<()> {
         self.limiter
             .attempt(&format!("email-verification:{account_id}"), LINKS)
+            .await
             .map(drop)
     }
 

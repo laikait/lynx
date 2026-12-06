@@ -195,10 +195,10 @@ impl TwoFactor {
     /// and past the limit the answer is `Error::Throttled`.
     pub async fn challenge(&self, id: i64, code: &str) -> Result<bool> {
         let key = format!("two-factor:{id}");
-        self.limiter.attempt(&key, PER_ACCOUNT)?;
+        self.limiter.attempt(&key, PER_ACCOUNT).await?;
         let right = self.app_code(id, code).await? || self.recovery_code(id, code).await?;
         if right {
-            self.limiter.clear(&key);
+            self.limiter.clear(&key).await?;
         }
         Ok(right)
     }

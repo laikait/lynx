@@ -3,8 +3,11 @@
 //! A window starts with the first attempt and is not extended by later ones, so
 //! up to twice the limit can pass across the boundary between two windows.
 //!
-//! Counts are kept in this process: they start again when it restarts, and each
-//! instance of an application counts on its own.
+//! Counts are kept in this process unless the limiter is given shared counters
+//! (`cache.rate_limits = "shared"`): then they start again when it restarts,
+//! and each instance of an application counts on its own. With shared counters
+//! every instance counts in the same place; a counter that cannot be reached is
+//! an error, and not a pass.
 //!
 //! The number of counters is fixed, so a flood of new keys makes some be
 //! forgotten: the least used first (see `make_room`).
@@ -14,7 +17,9 @@ use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use lynx_core::{Error, Result};
+use std::sync::Arc;
+
+use lynx_core::{Counters, Error, Result};
 use lynx_routing::Limit;
 use sha2::{Digest, Sha256};
 
@@ -52,6 +57,7 @@ pub struct Refused {
 pub struct RateLimiter {
     counters: Mutex<HashMap<Key, Counter>>,
     capacity: usize,
+    shared: Option<Arc<dyn Counters>>,
 }
 
 impl Default for RateLimiter {
@@ -88,7 +94,21 @@ impl RateLimiter {
         Self {
             counters: Mutex::default(),
             capacity,
+            shared: None,
         }
+    }
+
+    /// Counts in `counters`, which every instance of the application shares.
+    pub fn shared(counters: Arc<dyn Counters>) -> Self {
+        Self {
+            shared: Some(counters),
+            ..Self::default()
+        }
+    }
+
+    /// Whether counting waits for a store: see [`RateLimiter::attempt_local`].
+    pub fn is_shared(&self) -> bool {
+        self.shared.is_some()
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<Key, Counter>> {
@@ -96,7 +116,22 @@ impl RateLimiter {
     }
 
     /// Counts one attempt: how many are left, or `Error::Throttled` past the limit.
-    pub fn attempt(&self, key: &str, limit: Limit) -> Result<u32> {
+    pub async fn attempt(&self, key: &str, limit: Limit) -> Result<u32> {
+        match &self.shared {
+            None => self.attempt_local(key, limit),
+            Some(_) => match self.take_shared(&[(key, limit)]).await? {
+                Ok(remaining) => Ok(remaining),
+                Err(refused) => Err(Error::Throttled {
+                    retry_after: refused.retry_after,
+                    limit: Some(limit.attempts),
+                }),
+            },
+        }
+    }
+
+    /// [`RateLimiter::attempt`] without waiting, for where nothing may wait.
+    /// It counts in this process only, and so is no use where [`RateLimiter::is_shared`].
+    pub fn attempt_local(&self, key: &str, limit: Limit) -> Result<u32> {
         match self.take_at(Instant::now(), &[(key, limit)]) {
             Ok(remaining) => Ok(remaining),
             Err(refused) => Err(Error::Throttled {
@@ -107,13 +142,55 @@ impl RateLimiter {
     }
 
     /// Counts one attempt against every key, or against none if any of them has
-    /// no room left.
-    pub fn take(&self, limits: &[(&str, Limit)]) -> Result<(), Refused> {
-        self.take_at(Instant::now(), limits).map(drop)
+    /// no room left. The inner result is the refusal; the outer an error.
+    pub async fn take(&self, limits: &[(&str, Limit)]) -> Result<Result<(), Refused>> {
+        match &self.shared {
+            None => Ok(self.take_at(Instant::now(), limits).map(drop)),
+            Some(_) => Ok(self.take_shared(limits).await?.map(drop)),
+        }
+    }
+
+    // One hit on each key; if one is past its limit, all of them are taken back.
+    async fn take_shared(&self, limits: &[(&str, Limit)]) -> Result<Result<u32, Refused>> {
+        let Some(counters) = &self.shared else {
+            return Ok(self.take_at(Instant::now(), limits));
+        };
+        let mut taken = Vec::new();
+        let mut remaining = u32::MAX;
+        for (index, (key, limit)) in limits.iter().enumerate() {
+            let hit = match counters.hit(key, limit.window.as_secs().max(1)).await {
+                Ok(hit) => hit,
+                Err(error) => {
+                    undo(counters, &taken).await;
+                    return Err(error);
+                }
+            };
+            taken.push(*key);
+            if hit.count > u64::from(limit.attempts) {
+                undo(counters, &taken).await;
+                return Ok(Err(Refused {
+                    index,
+                    retry_after: hit.retry_after,
+                }));
+            }
+            let left = u64::from(limit.attempts) - hit.count;
+            remaining = remaining.min(u32::try_from(left).unwrap_or(u32::MAX));
+        }
+        Ok(Ok(remaining))
     }
 
     /// Takes back one attempt, for a caller that counts only what then fails.
-    pub fn give_back(&self, key: &str) {
+    pub async fn give_back(&self, key: &str) -> Result<()> {
+        match &self.shared {
+            Some(counters) => counters.release(key).await,
+            None => {
+                self.give_back_local(key);
+                Ok(())
+            }
+        }
+    }
+
+    fn give_back_local(&self, key: &str) {
         let key = hashed(key);
         let mut counters = self.lock();
         if let Some(counter) = counters.get_mut(&key) {
@@ -125,8 +202,14 @@ impl RateLimiter {
     }
 
     /// Forgets a key.
-    pub fn clear(&self, key: &str) {
-        self.lock().remove(&hashed(key));
+    pub async fn clear(&self, key: &str) -> Result<()> {
+        match &self.shared {
+            Some(counters) => counters.forget(key).await,
+            None => {
+                self.lock().remove(&hashed(key));
+                Ok(())
+            }
+        }
     }
 
     // The least number of attempts any of the keys has left afterwards.
@@ -163,6 +246,14 @@ impl RateLimiter {
             remaining = remaining.min(limit.attempts.saturating_sub(counter.count));
         }
         Ok(remaining)
+    }
+}
+
+// What was counted for keys that then turned out to be refused.
+async fn undo(counters: &Arc<dyn Counters>, keys: &[&str]) {
+    for key in keys {
+        // Counted too much for a while, which ends with its window: not worth a second error.
+        let _ = counters.release(key).await;
     }
 }
 
@@ -213,9 +304,9 @@ mod tests {
         let limiter = RateLimiter::default();
         let both = [("wide", limit(3)), ("narrow", limit(1))];
 
-        assert!(limiter.take(&both).is_ok());
-        assert_eq!(limiter.take(&both).unwrap_err().index, 1);
-        assert_eq!(limiter.attempt("wide", limit(3)).unwrap(), 1);
+        assert!(limiter.take_at(Instant::now(), &both).is_ok());
+        assert_eq!(limiter.take_at(Instant::now(), &both).unwrap_err().index, 1);
+        assert_eq!(limiter.attempt_local("wide", limit(3)).unwrap(), 1);
     }
 
     #[test]
@@ -223,13 +314,13 @@ mod tests {
         let limiter = RateLimiter::default();
 
         for _ in 0..5 {
-            limiter.attempt("k", limit(1)).unwrap();
-            limiter.give_back("k");
+            limiter.attempt_local("k", limit(1)).unwrap();
+            limiter.give_back_local("k");
         }
-        limiter.attempt("k", limit(1)).unwrap();
-        assert!(limiter.attempt("k", limit(1)).is_err());
-        limiter.clear("k");
-        assert!(limiter.attempt("k", limit(1)).is_ok());
+        limiter.attempt_local("k", limit(1)).unwrap();
+        assert!(limiter.attempt_local("k", limit(1)).is_err());
+        limiter.lock().clear();
+        assert!(limiter.attempt_local("k", limit(1)).is_ok());
     }
 
     #[test]
@@ -237,11 +328,11 @@ mod tests {
         let limiter = RateLimiter::with_capacity(20);
 
         for n in 0..100 {
-            limiter.attempt(&n.to_string(), limit(1)).unwrap();
+            limiter.attempt_local(&n.to_string(), limit(1)).unwrap();
         }
 
         assert!(limiter.lock().len() <= 20);
-        assert!(limiter.attempt("99", limit(1)).is_err(), "the newest is kept");
+        assert!(limiter.attempt_local("99", limit(1)).is_err(), "the newest is kept");
     }
 
     #[test]

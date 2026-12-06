@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use lynx_asset::Assets;
 use lynx_auth::Authorizer;
+use lynx_cache::Cache;
 use lynx_console::{Commands, Input};
 use lynx_core::{Config, Error, RequestContext, Result, Services};
 use lynx_database::{Connections, Database};
@@ -26,8 +27,8 @@ const ENGINE: &str = "Engine";
 /// Loads `config/`, boots the modules `install` adds, and runs one command.
 /// `LYNX_DATABASE_URL` overrides the default connection, `APP_ENV` overrides
 /// `app.env`, `APP_URL` `app.url`, `APP_KEY` overrides `security.key`, `APP_PREVIOUS_KEYS` (comma separated)
-/// `security.previous_keys`, `MAIL_PASSWORD` `mail.smtp.password` and `QUEUE_STORE`
-/// `queue.store`.
+/// `security.previous_keys`, `MAIL_PASSWORD` `mail.smtp.password`, `QUEUE_STORE`
+/// `queue.store` and `CACHE_STORE` `cache.store`.
 pub fn run(base: impl AsRef<Path>, install: impl FnOnce(Engine) -> Engine) -> ExitCode {
     let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
     let base = base.as_ref().to_owned();
@@ -76,6 +77,9 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Arc<Com
     }
     if let Ok(store) = std::env::var("QUEUE_STORE") {
         config.set("queue.store", store);
+    }
+    if let Ok(store) = std::env::var("CACHE_STORE") {
+        config.set("cache.store", store);
     }
     let engine = Engine::new(config, base.join("templates")).public(base.join("public/assets"));
     let booted = install(engine).boot()?;
@@ -247,6 +251,26 @@ fn with_builtins(booted: Booted, base: &Path) -> Result<Commands> {
             Ok(())
         })?
         .describe("Delete expired sessions.");
+
+    commands
+        .add("cache:status", ENGINE, |_: Input, cache: Arc<Cache>| async move {
+            println!("{}", cache.describe());
+            Ok(())
+        })?
+        .describe("Say where the cache is kept.");
+    commands
+        .add("cache:clear", ENGINE, |_: Input, cache: Arc<Cache>| async move {
+            cache.clear().await?;
+            println!("cache emptied");
+            Ok(())
+        })?
+        .describe("Delete everything in the cache.");
+    commands
+        .add("cache:prune", ENGINE, |_: Input, cache: Arc<Cache>| async move {
+            println!("{} expired entr(ies) deleted", cache.store().prune().await?);
+            Ok(())
+        })?
+        .describe("Delete expired entries from the cache.");
 
     // Prints and does not write: replacing a live key by accident ends every token it signed.
     commands

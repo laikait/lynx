@@ -76,19 +76,21 @@ impl Keys {
         self.0[index].0
     }
 
-    pub(crate) fn succeeded(&self, limiter: &RateLimiter) {
+    pub(crate) async fn succeeded(&self, limiter: &RateLimiter) -> Result<()> {
         for (name, key, _) in &self.0 {
             if *name == "per_login_ip" || *name == "per_device" {
-                limiter.clear(key);
+                limiter.clear(key).await?;
             } else {
-                limiter.give_back(key);
+                limiter.give_back(key).await?;
             }
         }
+        Ok(())
     }
 
-    pub(crate) fn give_back(&self, limiter: &RateLimiter) {
+    pub(crate) async fn give_back(&self, limiter: &RateLimiter) -> Result<()> {
         for (_, key, _) in &self.0 {
-            limiter.give_back(key);
+            limiter.give_back(key).await?;
         }
+        Ok(())
     }
 }

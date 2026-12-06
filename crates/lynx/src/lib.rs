@@ -8,6 +8,7 @@ pub use lynx_auth::{
     AUTH_FAILED, AUTH_LOGIN, AUTH_LOGOUT, AUTH_THROTTLED, AUTHORIZATION_DECISION, Account, Auth, Authorizer, Decision,
     Identity, Passwords, TokenProvider, UserProvider, generate_token, token_fingerprint, totp,
 };
+pub use lynx_cache::{Cache, CacheSettings, DatabaseStore, Lock, MemoryStore, NullStore, Store};
 pub use lynx_console::{Command, Input};
 pub use lynx_core::{
     BoxFuture, Cipher, Config, Error, HookKey, Hooks, Inject, Invalid, RequestContext, Result, ServiceBuilder, Services,

@@ -200,6 +200,8 @@ Mail is built with `Mail` and sent with the `Mailer` service. It is only logged 
 
 Work that should not make a visitor wait is a job: a type holding its data, run by a handler a module declares with `m.job(..)` and pushed with `queue.push(&request.ctx, &job)`. A `Mail` is a job too. By default it runs at once; with `store = "database"` in `config/queue.toml`, run `migrate` and keep `queue:work` running. A failed job is tried again, then listed by `queue:failed`. See [Queue](docs/architecture.md#queue).
 
+Values worth keeping for a while go in the `Cache` service, and `cache.lock(..)` makes work run on one instance at a time. `config/cache.toml` keeps them in memory, in the database for every instance, or nowhere; `rate_limits = "shared"` counts rate limits in the database too. See [Cache](docs/architecture.md#cache).
+
 Work that runs at set times is declared with `m.schedules(..)`, as a command, a job or a function with a cron expression or `daily_at("03:00")` and the like. Have one cron line or timer call `schedule:run` every minute, and see `schedule:list` for what is due when. See [Scheduler](docs/architecture.md#scheduler).
 
 A client slow to read a response is disconnected. It has `write_timeout` seconds (30) from when the server first has to wait, plus the time the response takes at `min_write_rate` bytes a second (8192).

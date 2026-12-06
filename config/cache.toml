@@ -1,0 +1,22 @@
+# Values kept for a while, and locks. "memory" keeps them in this process: they
+# are gone when it stops, and other instances of the application do not see
+# them. "database" keeps them in the cache table, where every instance does:
+# run `migrate`. "null" keeps nothing, so that what is cached is made again.
+# CACHE_STORE overrides this.
+store = "memory"
+
+# How many seconds a value is kept when it is stored with no time of its own.
+# Without it, until it is deleted.
+# ttl = 3600
+
+# For "memory": the most entries held.
+# capacity = 10000
+
+# For "database": the connection that holds the cache table, if not the default one.
+# connection = "default"
+
+# Where rate limits are counted. "local" counts in each process, so that with
+# two instances a limit is twice as high. "shared" counts in the cache table,
+# for every instance, and needs the "database" store. If the table cannot be
+# reached a request is an error, and not let through.
+rate_limits = "local"

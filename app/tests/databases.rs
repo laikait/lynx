@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use lynx::{
-    Aggregate, Booted, CommandRunner, Config, Connections, Count, Database, Engine, Error, Executor, ForeignAction,
-    Job, Mailer, Method, Migration, Migrator, ModuleContext, Outcome, Owned, Query, Queue, Request, RequestContext,
-    ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider, UserProvider, Value, header, seed, totp,
+    Aggregate, Booted, Cache, CommandRunner, Config, Connections, Count, Database, Engine, Error, Executor,
+    ForeignAction, Job, Limit, Mailer, Method, Migration, Migrator, ModuleContext, Outcome, Owned, Query, Queue,
+    RateLimiter, Request, RequestContext, ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider, UserProvider,
+    Value, header, seed, totp,
 };
 use module_accounts::{Accounts, EmailVerification, TwoFactor};
 use serde::{Deserialize, Serialize};
@@ -1404,5 +1405,136 @@ async fn locked_rows_make_others_wait() {
             .await
             .unwrap()
             .unwrap();
+    }
+}
+
+fn boot_cached(url: &str) -> Booted {
+    let mut config = Config::default();
+    config.set("database.connections.default.url", url);
+    config.set("security.key", "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=");
+    config.set("cache.store", "database");
+    config.set("cache.rate_limits", "shared");
+    let templates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../templates");
+    app::install(Engine::new(config, templates)).boot().unwrap()
+}
+
+#[tokio::test]
+async fn the_cache_in_the_database_is_one_cache_for_everyone() {
+    for url in databases("cache").await {
+        let booted = boot_cached(&url);
+        let mut db = connection(&booted);
+        Migrator::new(db.clone(), &booted.migrations).migrate().await.unwrap();
+        let cache: Arc<Cache> = booted.services.get().unwrap();
+
+        // Values, and a null that is not a miss.
+        cache.set("n", &7).await.unwrap();
+        cache.set("n", &8).await.unwrap();
+        cache.set("none", &Option::<i32>::None).await.unwrap();
+        assert_eq!(cache.get::<i32>("n").await.unwrap(), Some(8), "{url}");
+        assert_eq!(cache.get::<Option<i32>>("none").await.unwrap(), Some(None), "{url}");
+        assert_eq!(cache.get::<i32>("never").await.unwrap(), None, "{url}");
+
+        // With a key, what is kept is not readable in the table.
+        cache.set("secret", &"plain-text-value").await.unwrap();
+        for row in Query::table("cache").get(&mut db).await.unwrap() {
+            assert!(!row.text("value").unwrap().contains("plain-text-value"), "{url}");
+        }
+        assert_eq!(
+            cache.get::<String>("secret").await.unwrap().unwrap(),
+            "plain-text-value"
+        );
+
+        // A namespace is emptied alone; time ends an entry.
+        let users = cache.namespace("users").unwrap();
+        users.set("k", &1).await.unwrap();
+        users.set_for("short", &1, 1).await.unwrap();
+        users.clear().await.unwrap();
+        assert!(!users.has("k").await.unwrap() && cache.has("n").await.unwrap(), "{url}");
+        cache.set_for("short", &1, 1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(!cache.has("short").await.unwrap(), "{url}");
+        cache.set_for("gone", &1, 1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(cache.store().prune().await.unwrap() >= 1, "{url}");
+
+        // Of many that try at once to take a lock, one does.
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let lock = cache.lock("race", 30).unwrap();
+            tasks.push(tokio::spawn(async move { (lock.acquire().await.unwrap(), lock) }));
+        }
+        let mut holders = Vec::new();
+        for task in tasks {
+            let (won, lock) = task.await.unwrap();
+            if won {
+                holders.push(lock);
+            } else {
+                // Another's lock is not freed by one that never had it.
+                assert!(!lock.release().await.unwrap(), "{url}");
+            }
+        }
+        assert_eq!(holders.len(), 1, "{url}");
+        assert!(
+            cache
+                .lock("race", 30)
+                .unwrap()
+                .block(Duration::from_millis(150))
+                .await
+                .is_err()
+        );
+        assert!(holders[0].release().await.unwrap(), "{url}");
+        assert!(cache.lock("race", 30).unwrap().acquire().await.unwrap(), "{url}");
+        // One that ran out can be taken again.
+        let brief = cache.lock("brief", 1).unwrap();
+        assert!(brief.acquire().await.unwrap());
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(cache.lock("brief", 1).unwrap().acquire().await.unwrap(), "{url}");
+        assert!(!brief.release().await.unwrap(), "{url}");
+
+        // Counters: each of many at once is counted once.
+        let counters = cache.counters();
+        let mut tasks = Vec::new();
+        for _ in 0..12 {
+            let counters = counters.clone();
+            tasks.push(tokio::spawn(
+                async move { counters.hit("crowd", 60).await.unwrap().count },
+            ));
+        }
+        let mut counts = Vec::new();
+        for task in tasks {
+            counts.push(task.await.unwrap());
+        }
+        counts.sort();
+        assert_eq!(counts, (1..=12).collect::<Vec<u64>>(), "{url}");
+        counters.release("crowd").await.unwrap();
+        assert_eq!(counters.hit("crowd", 60).await.unwrap().count, 12, "{url}");
+        counters.forget("crowd").await.unwrap();
+        assert_eq!(counters.hit("crowd", 60).await.unwrap().count, 1, "{url}");
+
+        // A limit is met by every instance together.
+        let limit = Limit {
+            attempts: 3,
+            window: Duration::from_secs(60),
+        };
+        let one: Arc<RateLimiter> = booted.services.get().unwrap();
+        let other = RateLimiter::shared(cache.counters());
+        assert!(one.is_shared());
+        one.attempt("export", limit).await.unwrap();
+        other.attempt("export", limit).await.unwrap();
+        one.attempt("export", limit).await.unwrap();
+        let refused = other.attempt("export", limit).await;
+        assert!(matches!(refused, Err(Error::Throttled { .. })), "{url}: {refused:?}");
+        // All or none: the one with room is not used by what is refused.
+        let wide = Limit {
+            attempts: 9,
+            window: Duration::from_secs(60),
+        };
+        assert!(other.take(&[("wide", wide), ("export", limit)]).await.unwrap().is_err());
+        assert_eq!(other.attempt("wide", wide).await.unwrap(), 8, "{url}");
+        one.clear("export").await.unwrap();
+        assert!(other.attempt("export", limit).await.is_ok());
+
+        cache.clear().await.unwrap();
+        assert!(!cache.has("n").await.unwrap(), "{url}");
     }
 }

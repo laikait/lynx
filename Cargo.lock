@@ -1106,6 +1106,7 @@ dependencies = [
  "http",
  "lynx-asset",
  "lynx-auth",
+ "lynx-cache",
  "lynx-console",
  "lynx-core",
  "lynx-database",
@@ -1163,6 +1164,20 @@ dependencies = [
 [[package]]
 name = "lynx-build"
 version = "0.1.0"
+
+[[package]]
+name = "lynx-cache"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "lynx-core",
+ "lynx-database",
+ "lynx-migration",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
 
 [[package]]
 name = "lynx-console"
@@ -1247,6 +1262,7 @@ version = "0.1.0"
 dependencies = [
  "lynx-asset",
  "lynx-auth",
+ "lynx-cache",
  "lynx-console",
  "lynx-core",
  "lynx-database",

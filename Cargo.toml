@@ -21,6 +21,7 @@ lynx-migration = { path = "crates/lynx-migration" }
 lynx-template = { path = "crates/lynx-template" }
 lynx-module = { path = "crates/lynx-module" }
 lynx-http = { path = "crates/lynx-http" }
+lynx-cache = { path = "crates/lynx-cache" }
 lynx-session = { path = "crates/lynx-session" }
 lynx-security = { path = "crates/lynx-security" }
 lynx-auth = { path = "crates/lynx-auth" }

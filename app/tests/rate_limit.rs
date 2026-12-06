@@ -181,7 +181,7 @@ async fn a_flood_of_other_keys_does_not_reset_a_login() {
     let limiter = booted.services.get::<RateLimiter>().unwrap();
     let limit = Limit::parse("1/1d").unwrap();
     for n in 0..110_000 {
-        limiter.attempt(&format!("flood:{n}"), limit).unwrap();
+        limiter.attempt(&format!("flood:{n}"), limit).await.unwrap();
     }
 
     assert!(refused(&booted, HERE, "ada@example.test").await);

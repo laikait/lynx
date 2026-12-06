@@ -247,7 +247,7 @@ impl Auth {
             Some((throttle, limiter)) => {
                 let device = self.devices.presented(ctx, login);
                 let keys = throttle.keys(login, ctx.client_ip(), device.as_deref());
-                if let Err(refused) = limiter.take(&keys.limits()) {
+                if let Err(refused) = limiter.take(&keys.limits()).await? {
                     let name = keys.name(refused.index).to_owned();
                     self.hooks.fire(AUTH_THROTTLED, ctx, &name).await?;
                     return Err(Error::Throttled {
@@ -262,10 +262,10 @@ impl Auth {
         let checked = self.check_password(login, password).await;
         if let Some((keys, limiter)) = reserved {
             match &checked {
-                Ok(Some(_)) => keys.succeeded(limiter),
+                Ok(Some(_)) => keys.succeeded(limiter).await?,
                 Ok(None) => {}
                 // Nothing was learnt about the password.
-                Err(_) => keys.give_back(limiter),
+                Err(_) => keys.give_back(limiter).await?,
             }
         }
         let Some(account) = checked? else {

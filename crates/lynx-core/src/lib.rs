@@ -3,6 +3,7 @@
 mod cipher;
 mod config;
 mod context;
+mod counters;
 mod error;
 mod hooks;
 mod inject;
@@ -11,6 +12,7 @@ mod services;
 pub use cipher::Cipher;
 pub use config::Config;
 pub use context::RequestContext;
+pub use counters::{Counters, Hit};
 pub use error::{Error, Invalid, Result};
 pub use futures_util::future::BoxFuture;
 pub use hooks::{Filters, HookKey, Hooks, MAX_DEPTH};

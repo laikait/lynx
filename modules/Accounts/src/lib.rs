@@ -703,7 +703,9 @@ async fn forgot(
         session.flash("status", "Enter your email address.")?;
         return Response::redirect(&urls.to("password.forgot", &[])?);
     }
-    limiter.attempt(&format!("password-reset:{email}"), RESETS_PER_EMAIL)?;
+    limiter
+        .attempt(&format!("password-reset:{email}"), RESETS_PER_EMAIL)
+        .await?;
     reset.send_later(&request.ctx, email).await?;
     session.flash(
         "status",
@@ -831,7 +833,7 @@ async fn change_email(
         match auth.verify(&request.ctx, &current, &typed("current_password")).await? {
             None => "The current password is not right.".to_owned(),
             Some(account) => {
-                verification.limit(&identity.id)?;
+                verification.limit(&identity.id).await?;
                 verification.request_change(&request.ctx, &account, &new).await?;
                 // The same whether or not another account has the address.
                 format!("A link is on its way to {new}. Your address changes when you open it and confirm.")
@@ -853,7 +855,7 @@ async fn send_verification(
     require_verification(&verification)?;
     let identity = auth.identity(&request.ctx).await?;
     let email = accounts.email_of(&identity.id).await?;
-    verification.limit(&identity.id)?;
+    verification.limit(&identity.id).await?;
     let status = match verification.send(&request.ctx, &email).await? {
         true => format!("A link to confirm it is on its way to {email}."),
         false => "Your email address is confirmed already.".to_owned(),

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use lynx_asset::Assets;
 use lynx_auth::{Access, Auth, Authorizer, NoUsers, Passwords, Role, Throttle};
+use lynx_cache::CacheSettings;
 use lynx_console::Commands;
 use lynx_core::{Cipher, Config, Error, Filters, Hooks, RequestContext, Result, ServiceBuilder, Services};
 use lynx_database::Connections;
@@ -129,6 +130,11 @@ impl Engine {
             },
             Owned {
                 module: ENGINE,
+                name: lynx_cache::MIGRATION_NAME,
+                item: lynx_cache::MIGRATION,
+            },
+            Owned {
+                module: ENGINE,
                 name: lynx_queue::MIGRATION_NAME,
                 item: lynx_queue::MIGRATION,
             },
@@ -183,11 +189,18 @@ impl Engine {
         let csrf = Arc::new(Csrf::from_config(&config)?);
         builder.shared(csrf.clone());
         builder.instance(Passwords::default());
-        let limiter = Arc::new(RateLimiter::default());
+        let cache_settings = CacheSettings::from_config(&config)?;
+        let cache = cache_settings.open(builder.get::<Connections>()?);
+        builder.instance(cache.clone());
+        let new_limiter = || match cache_settings.shared_limits {
+            true => RateLimiter::shared(cache.counters()),
+            false => RateLimiter::default(),
+        };
+        let limiter = Arc::new(new_limiter());
         builder.shared(limiter.clone());
         // Logins are counted apart, so that no flood of other keys can push their
         // counters out.
-        let login_limiter = Arc::new(RateLimiter::default());
+        let login_limiter = Arc::new(new_limiter());
         let proxies = TrustedProxies::parse(&config.strings("http.trusted_proxies"))?;
         let throttle = Throttle::from_config(&config)?;
         let headers = SecurityHeaders::from_config(&config)?;
@@ -427,6 +440,9 @@ impl Engine {
                     }))
                     .guarded(Box::new(move |request, route| {
                         // Before CSRF, so that requests it would refuse are counted too.
+                        // Where counts are shared the store is waited for, and then
+                        // only what passes the CSRF check is counted.
+                        let mut counted = None;
                         if let Some(Ok(limit)) = &route.rate_limit {
                             let key = format!(
                                 "route:{} {}|{}",
@@ -434,19 +450,31 @@ impl Engine {
                                 route.path,
                                 client_key(request.ctx.client_ip())
                             );
-                            limiter.attempt(&key, *limit)?;
+                            match limiter.is_shared() {
+                                true => counted = Some((key, *limit)),
+                                false => {
+                                    limiter.attempt_local(&key, *limit)?;
+                                }
+                            }
                         }
                         if route.csrf {
                             csrf.check(request)?;
                         } else {
                             request.ctx.insert(CsrfExempt);
                         }
-                        if !route.auth {
+                        if !route.auth && counted.is_none() {
                             return Ok(None);
                         }
                         let (auth, ctx) = (auth.clone(), request.ctx.clone());
                         let (authorizer, can) = (authorizer.clone(), route.can.clone());
+                        let (limiter, needs_login) = (limiter.clone(), route.auth);
                         Ok(Some(Box::pin(async move {
+                            if let Some((key, limit)) = counted {
+                                limiter.attempt(&key, limit).await?;
+                            }
+                            if !needs_login {
+                                return Ok(());
+                            }
                             let identity = auth.identity(&ctx).await?;
                             if identity.is_guest() {
                                 return Err(Error::http(401, "You need to be logged in."));

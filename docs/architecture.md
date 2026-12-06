@@ -563,11 +563,32 @@ The client address is `ctx.client_ip()`. `X-Forwarded-For` is believed only from
 
 Differences from LPHP:
 
-- Counts are held in memory. They start again on restart, each instance counts on its own, and there is no file, database or Redis store. At most 100,000 keys are held; past that the ones closest to expiring are dropped.
+- Counts are held in memory unless `cache.rate_limits = "shared"` (see [Cache](docs/architecture.md#cache)). In memory they start again on restart and each instance counts on its own, and at most 100,000 keys are held; past that the ones closest to expiring are dropped. There is no file or Redis store.
+- With shared counts, a route's limit is counted after the CSRF check, not before it, because the store has to be waited for. A counter that cannot be reached makes the request an error: nothing is let through unchecked. Every refused request costs two statements, one to count it and one to take it back. The count is approximate under a flood, as a refused attempt is counted for a moment.
 - A login attempt is counted before the password is checked and given back if it is not a failure, so guesses sent all at once cannot all be checked. As a result, more simultaneous correct logins than a limit allows can be refused.
 - An IPv6 client is counted as its /64 network.
 - An unreadable `trusted_proxies` entry, or a /0 block, stops the boot. LPHP ignores it and reports it in `security:check`.
 - The limit is a method on the route, not route metadata.
+
+### Cache
+
+Values kept for a while, and locks, in the `lynx-cache` crate. `config/cache.toml` (or `CACHE_STORE`) says where: `memory` (the default, this process only), `database` (the `cache` table, seen by every instance; run `migrate`), or `null` (nothing is kept). `cache.ttl` is how long a value lasts when stored with no time of its own, `cache.capacity` the most entries of `memory`.
+
+The `Cache` service is handed to handlers like any other. `get::<T>(key)` returns `None` for a miss, and `Some(None)` for a stored `null` if asked for an `Option`; `set`, `set_for(key, value, seconds)`, `has`, `delete`, `clear`, `remember(key, || async { .. })` and `remember_for`. Values are anything `serde` can write, kept as JSON. `namespace("users")` is a part of the cache that `clear` empties alone. A key is up to 128 of letters, digits and `. : _ -`.
+
+`cache.lock(name, seconds)` gives a `Lock`: `acquire()` takes it if free, `block(wait)` waits, `release()` frees it only if it is still this lock's, and `run(wait, work)` takes it, runs the work and frees it, whatever the work returns. A lock frees itself after its seconds, so work that dies does not hold it for ever; work that outlasts it may run twice at once. It is not released when dropped. On the `database` store, taking is one insert, so of many at once one gets it; on `null` nobody does.
+
+`cache:status`, `cache:clear` and `cache:prune` (delete expired rows: schedule it with `s.command("cache:prune", &[])`) are commands. `database` values are encrypted whenever there is a key, bound to their row, so a value copied to another row does not open. Without a key they are plain text: do not cache secrets then. If the key changes, old values read as misses.
+
+Shared rate limits: `cache.rate_limits = "shared"` counts every limit (routes, login throttle, two-factor, verification and reset mails) in the `cache` table, so that two instances count together. It needs the `database` store. The counter is a row locked in a transaction, so concurrent counts are exact; a limit costs a few statements, where in memory it costs none.
+
+Differences from LPHP:
+
+- Stores are `memory`, `database` and `null`. There is no `file` store and no Redis. `memory` also holds a fixed number of entries.
+- Values are JSON, not PHP serialisation, so a value is a type that `serde` can write: no closures or resources to refuse.
+- `clear` on a namespace leaves namespaces inside it. A store's failure is an error, where LPHP's database store answers a miss or `false`.
+- A key's namespace is what comes before its first `:`, so a key with a `:` and no namespace sits in the namespace before it.
+- Not built: tags, `increment` and `decrement` as values, a stampede guard in `remember`, and a cache of rendered pages or routes.
 
 ### Debug output
 
@@ -765,7 +786,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
+| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, signed URLs, webhooks, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, storage disks such as S3, byte ranges, maintenance mode, request id headers |
