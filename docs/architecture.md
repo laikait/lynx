@@ -12,7 +12,7 @@ Nothing from LPHP was executed. Statements about its behaviour come from reading
 | Source read | Application and execution context, HTTP kernel, module manager and discovery, router, dispatcher, hooks, filters, callback chain, migrator, seed runner, scheduler (cron expressions, declarations, runner, database lock) |
 | Source read in part | Bootstrap (outline and request pipeline), handler resolver, mutable state in session, auth, localization, theme and model services |
 | Documentation read | Modules, hooks and filters, database, templates, queue, performance, stability policy, non-goals; parts of console, data and sessions |
-| File list only | Assets, cache, mail, storage, security internals, MCP, OpenAPI, system operations, update, workflow, schema, network, HTTP client, logging, observability |
+| File list only | Assets, cache, mail, storage, security internals, MCP, OpenAPI, system operations, update, workflow, schema, network, logging, observability |
 
 Subsystems in the last row need a source read before they are ported.
 
@@ -590,6 +590,70 @@ Differences from LPHP:
 - A key's namespace is what comes before its first `:`, so a key with a `:` and no namespace sits in the namespace before it.
 - Not built: tags, `increment` and `decrement` as values, a stampede guard in `remember`, and a cache of rendered pages or routes.
 
+### HTTP client
+
+Calling other services, in the `lynx-client` crate. A handler takes `Arc<Client>`; every setting returns a new client, so one caller's token never reaches another's request:
+
+```rust
+let charge = client
+    .bearer(&key)?
+    .timeout(Duration::from_secs(10))
+    .retry(2)
+    .post("https://api.example.com/charges")
+    .json(&json!({ "amount": 500 }))
+    .send()
+    .await?
+    .error_for_status()?   // a 4xx or 5xx becomes an error
+    .json_at("data.id");   // or .json::<T>(), .text(), .status(), .header("..")
+```
+
+`get`, `head`, `post`, `put`, `patch` and `delete` start a request; `.query(&[..])`, `.header(..)`, `.json(&v)`, `.form(&[..])` and `.body(bytes, content_type)` fill it in. `base_url`, `header`, `bearer`, `timeout`, `retry`, `retry_delay`, `retry_always`, `public_only`, `no_redirects` and `max_body` are set on the client. `config/client.toml` gives the defaults: `timeout` (30 seconds), `max_body` (10 MiB) and `user_agent`.
+
+- **Retries** are for failures that may pass: no connection, a timeout, a 429 or a 5xx. Only GET, HEAD, PUT, DELETE and OPTIONS are retried, unless `retry_always()` says repeating is harmless: a POST that timed out may have charged the card. The wait doubles from `retry_delay` (100 ms); a `Retry-After` in seconds is obeyed, up to a minute.
+- **Redirects** are followed here, up to five. A 301, 302 or 303 turns the request into a GET without its body; a 307 or 308 keeps both. A redirect to another origin takes only `Accept`, `Accept-Encoding`, `Accept-Language` and `User-Agent` along, so credentials stay behind, and is refused if there is a body to send. A `Location` that is not http or https is refused.
+- **`public_only()`** is for a URL somebody else supplied: a webhook address, an avatar to fetch. The host is resolved, the request is refused if any address is this machine, a private network, link-local (cloud metadata), carrier-grade NAT or otherwise reserved, including an IPv4 address wrapped in IPv6, NAT64 or 6to4, and the connection goes to the very address that was checked, so a second lookup cannot answer differently. Every redirect is checked again. A URL with a user in it (`http://good@evil/`) is refused always: put credentials in a header.
+- **TLS** uses rustls with the operating system's certificate authorities. On Linux that is the `ca-certificates` package; a fresh Windows machine can lack a rarely used root until Windows fetches it.
+- **Errors** say the method, the host and why, and never the path, the query or the body, which hold keys. Each try is announced on the `HTTP_SENT` hook with the method, host, status, milliseconds and attempt, and nothing else.
+- **`Fake`** answers from a list instead of the network, for tests: `client.faked(&Fake::new().reply("POST https://api.example.com/charges", Reply::new(201).json(&..)))`, then `fake.requests()`. A request no route matches fails.
+
+Differences from LPHP:
+
+- One connection per request: no pooling and no HTTP/2. The cost is a handshake; the gain is that the address checked is the address used.
+- The answer is read whole, up to `max_body`; no streaming to a file. Compressed answers are not asked for.
+- No `http.client.request` filter; the request is built by the code that sends it.
+- A `Retry-After` as a date is ignored; only seconds are read.
+- Not built: cookies kept between requests, proxies, client certificates, multipart bodies, a body read as a stream.
+
+### Webhooks
+
+Receiving webhooks, in the `lynx-webhook` crate: is this really from Stripe, and have we seen it before? Declare each sender in `config/webhooks.toml`; its secret is in `WEBHOOK_<NAME>_SECRET` (`WEBHOOK_STRIPE_SECRET`), several separated by commas while one is replaced. A source with no secret, or a cache that is `null`, stops the boot.
+
+```rust
+r.post("/webhooks/stripe", stripe).without_csrf();
+
+async fn stripe(request: Request, webhooks: Arc<Webhooks>, queue: Arc<Queue>) -> Result<Response> {
+    let delivery = webhooks.receive("stripe", &request).await?;   // 400 unless Stripe signed it
+    if !delivery.duplicate {
+        queue.push(&request.ctx, &HandleStripeEvent { payload: delivery.payload }).await?;
+    }
+    Ok(Response::text(""))   // at once; the work is queued
+}
+```
+
+The formats are `stripe`, `github`, `shopify`, `standard` (what Svix, Resend, Clerk and others send, per the Standard Webhooks specification) and `hmac`: a header holding the HMAC of the body, with `header`, `algorithm` (sha256 or sha512), `encoding` (hex or base64), `prefix`, `id_header` and `kind_header` set to match the sender. A source named for one of the first four needs no `format`.
+
+- The signature is over the raw body and is compared in constant time. Any of a source's secrets will do.
+- Stripe and Standard Webhooks sign a timestamp: one more than `tolerance` (300 seconds) from now is a 400.
+- `receive` remembers each delivery for `remember` seconds (a day) with the cache's atomic `add`, so the second is a `duplicate`. If queuing the work then fails, `release(&delivery)` forgets it so the sender's retry is processed. `verify` only checks the signature, for a caller that records deliveries itself, in the transaction that does the work.
+- Where the id is part of what was signed (stripe, standard) it is the delivery's identity. Where it is not (github, shopify, hmac), whoever captured a body could send it again under a new id, so the body is the identity.
+- With the `memory` store a restart forgets what was seen, and with two instances each has its own memory: use the `database` store for more than one.
+
+Differences from LPHP:
+
+- A source's secret is read from the environment, not `security.webhooks` in a file; mistakes are found at boot, not at the first delivery.
+- A delivery of a format that signs no id is told apart by its body; LPHP used the id header, which nobody signed.
+- `standard_signature` signs a delivery, for tests of a receiver or webhooks of your own. Sending webhooks with retries and a log of attempts is not built.
+
 ### Debug output
 
 What may hold a secret leaves its values out of `{:?}`: `Config` lists its keys, a `Row` its columns, a `Tracked` model its table and id, and a `Cookie` everything but its value. Formatting the model itself (`&*model`), a single `Value`, or a type of your own still prints what it holds.
@@ -786,7 +850,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, signed URLs, webhooks, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
+| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, signed URLs, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, storage disks such as S3, byte ranges, maintenance mode, request id headers |
@@ -794,6 +858,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
 | Mail | `sendmail`, transports for provider APIs, inline images |
+| HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; sending webhooks with retries |
 | Queue | Pushing a job inside a transaction (outbox), `file` and `memory` stores, backoff jitter, a worker memory limit |
 | Scheduler | Conditions on a task (`when`), keeping what a task printed, `file` and `redis` lock stores, `--dry-run`, installing the cron line or timer |
 | Observability | Request ids, profiling, query diagnostics |

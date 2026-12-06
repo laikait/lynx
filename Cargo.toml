@@ -22,6 +22,8 @@ lynx-template = { path = "crates/lynx-template" }
 lynx-module = { path = "crates/lynx-module" }
 lynx-http = { path = "crates/lynx-http" }
 lynx-cache = { path = "crates/lynx-cache" }
+lynx-client = { path = "crates/lynx-client" }
+lynx-webhook = { path = "crates/lynx-webhook" }
 lynx-session = { path = "crates/lynx-session" }
 lynx-security = { path = "crates/lynx-security" }
 lynx-auth = { path = "crates/lynx-auth" }
@@ -41,7 +43,7 @@ hkdf = "0.12"
 hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "http1"] }
 imagesize = "0.14"
 jiff = "1"

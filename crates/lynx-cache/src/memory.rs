@@ -201,6 +201,10 @@ impl Store for NullStore {
         "null (nothing is kept)".to_owned()
     }
 
+    fn remembers(&self) -> bool {
+        false
+    }
+
     fn get<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async { Ok(None) })
     }

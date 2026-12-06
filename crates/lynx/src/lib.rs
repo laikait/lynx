@@ -9,6 +9,7 @@ pub use lynx_auth::{
     Identity, Passwords, TokenProvider, UserProvider, generate_token, token_fingerprint, totp,
 };
 pub use lynx_cache::{Cache, CacheSettings, DatabaseStore, Lock, MemoryStore, NullStore, Store};
+pub use lynx_client::{Client, ClientSent, Fake, HTTP_SENT, Pending, Recorded, Reply, Response as ClientResponse};
 pub use lynx_console::{Command, Input};
 pub use lynx_core::{
     BoxFuture, Cipher, Config, Error, HookKey, Hooks, Inject, Invalid, RequestContext, Result, ServiceBuilder, Services,
@@ -41,6 +42,7 @@ pub use lynx_security::{
 };
 pub use lynx_session::{Session, Sessions};
 pub use lynx_template::Views;
+pub use lynx_webhook::{Delivery, Webhooks, standard_signature};
 pub use run::run;
 
 pub use http::{Method, StatusCode, header};

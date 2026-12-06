@@ -1,0 +1,10 @@
+# Calling other services: the `Client` a module asks for. These are what it does
+# unless the code that uses it says otherwise.
+
+# How many seconds a request may take, redirects and retries not counted.
+# timeout = 30
+
+# The most of an answer that is read, in bytes. A larger one is an error.
+# max_body = 10485760
+
+# user_agent = "MyApplication/1.0"

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use lynx_asset::Assets;
 use lynx_auth::{Access, Auth, Authorizer, NoUsers, Passwords, Role, Throttle};
 use lynx_cache::CacheSettings;
+use lynx_client::Client;
 use lynx_console::Commands;
 use lynx_core::{Cipher, Config, Error, Filters, Hooks, RequestContext, Result, ServiceBuilder, Services};
 use lynx_database::Connections;
@@ -228,6 +229,11 @@ impl Engine {
         });
         let access = access(&mut contexts)?;
         builder.singleton(move |b| Authorizer::new(access, b.get::<Filters>()?));
+        // Both are made here, not when first asked for, so that a mistake in
+        // config/client.toml or config/webhooks.toml stops the boot.
+        let client = Client::from_config(&config)?;
+        builder.singleton(move |b| Ok(client.with_hooks(b.get::<Hooks>()?)));
+        builder.instance(lynx_webhook::Webhooks::from_config(&config, cache.clone())?);
         let mail = MailSettings::from_config(&config)?;
         builder.singleton(move |b| {
             Ok(Mailer::new(

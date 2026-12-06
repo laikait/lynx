@@ -202,6 +202,20 @@ impl Cache {
         self.store.put(&key, &text, ttl).await
     }
 
+    /// Keeps the value for `seconds` only if there is none, in one step: of any
+    /// number asking at once, one gets `true`. With the `null` store nobody does.
+    pub async fn add<T: Serialize>(&self, key: &str, value: &T, seconds: u64) -> Result<bool> {
+        let key = self.qualify(key)?;
+        let text = serde_json::to_string(value)
+            .map_err(|e| Error::internal(format!("the value of cache key {key} cannot be kept: {e}")))?;
+        self.store.add(&key, &text, Some(seconds.max(1))).await
+    }
+
+    /// Whether what is kept here is still there later: false for the `null` store.
+    pub fn remembers(&self) -> bool {
+        self.store.remembers()
+    }
+
     /// Whether there was a value.
     pub async fn delete(&self, key: &str) -> Result<bool> {
         self.store.forget(&self.qualify(key)?).await

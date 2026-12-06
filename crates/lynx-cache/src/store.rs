@@ -44,4 +44,9 @@ pub trait Store: Send + Sync {
 
     /// Whether other instances of the application see what is stored here.
     fn shared(&self) -> bool;
+
+    /// Whether anything put here is kept at all. Only the `null` store says no.
+    fn remembers(&self) -> bool {
+        true
+    }
 }

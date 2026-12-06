@@ -1,0 +1,29 @@
+# Webhooks other services send to this application. Each source is checked
+# against its own signature, and a delivery seen before comes back as a
+# duplicate. Needs a cache that keeps things (not "null"); with more than one
+# instance, the "database" store, so that all of them remember.
+#
+# The secret is not here: set WEBHOOK_<NAME>_SECRET, with the name in capitals
+# (WEBHOOK_STRIPE_SECRET). While replacing one, give both, separated by a comma.
+#
+# format is stripe, github, shopify, standard (what Svix, Resend and Clerk
+# send) or hmac, for any other: a header holding the HMAC of the body. A
+# source named for one of the first four needs no format.
+#
+# [sources.stripe]
+#
+# [sources.github]
+#
+# [sources.my-partner]
+# format = "hmac"
+# header = "X-Partner-Signature"   # default X-Signature
+# algorithm = "sha256"             # or sha512
+# encoding = "hex"                 # or base64
+# prefix = "sha256="               # what comes before the signature in the header
+# id_header = "X-Partner-Delivery"
+# kind_header = "X-Partner-Event"
+#
+# For stripe and standard, how many seconds old or ahead a delivery may be,
+# and for how long deliveries are remembered, for any:
+# tolerance = 300
+# remember = 86400

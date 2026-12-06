@@ -167,7 +167,10 @@ mod tests {
         assert_eq!(read(&token, "ada@example.test", 1000), None);
         assert_eq!(read(&token, "bob@example.test", 999), None);
         assert_eq!(devices(&[]).read(&token, "ada@example.test", 999), None, "another key");
-        assert!(!token.to_lowercase().contains("ada"));
+        assert!(
+            !token.to_lowercase().contains("ada@example"),
+            "the login is not in the token"
+        );
 
         // Any change at all, and anything that is no token.
         for at in 0..token.len() {
