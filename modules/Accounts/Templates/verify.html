@@ -1,0 +1,15 @@
+{% extends "layout" %}
+{% block title %}Confirm your email address{% endblock %}
+{% block content %}
+<h1>Confirm your email address</h1>
+{% if token %}
+<p>{% if changes %}Make {{ email }} the email address of your account? You then log in with it, and everywhere you are logged in now is logged out.{% else %}Is {{ email }} your email address?{% endif %}</p>
+<form method="post" action="{{ url("email.verify") }}">
+{{ csrf_field() }}
+<input type="hidden" name="token" value="{{ token }}">
+<button>Confirm</button>
+</form>
+{% else %}
+<p>This link no longer works. <a href="{{ url("account") }}">Go to your account</a> to ask for a new one.</p>
+{% endif %}
+{% endblock %}

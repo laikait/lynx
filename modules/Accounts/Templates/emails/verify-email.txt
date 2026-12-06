@@ -1,0 +1,7 @@
+Hello {{ name }},
+
+{% if changes %}Somebody asked to make this the email address of their account. If it was you, confirm it here:{% else %}Confirm that this is the email address of your account:{% endif %}
+
+{{ link }}
+
+The link works for {{ lasts }}. If you did not expect this, ignore this email: nothing changes unless somebody confirms.

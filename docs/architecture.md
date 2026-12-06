@@ -333,11 +333,16 @@ Differences from LPHP:
 - The token is encrypted, where LPHP signs it, and is bound to the account's revision, which every new password changes. It needs `APP_KEY` and `app.url`; without them the pages answer 404 and the login page has no link to them.
 - So that the time the answer takes says nothing, the request does not wait for the mail. With a [queue](#queue) it is a job, holding the address only: the worker looks up the account and makes the link. Under `sync` it is sent from a task of the web process: at most 32 at once and further ones are dropped and logged, and one still being sent when the application stops is lost.
 - Resetting does not clear the login limits: after too many wrong passwords the owner still waits them out.
+- An email address is confirmed as in LPHP: by a link that lasts a day (`Accounts.verification_minutes`) and holds only for the address it was sent to, confirmed by a button so that a mail scanner opening it confirms nothing. Confirming twice is harmless. It needs `APP_KEY` and `app.url`, and `accounts:create` sends the first link.
+- An address is changed on `/account`, which LPHP's starter cannot do. The current password is asked for, the link goes to the new address, and until it is confirmed the old one stays. Confirming logs the account out everywhere, ends reset links sent to the old address and tells the old address. The link works once, and a new password or suspension ends it.
+- Asking for a change does not say whether the address is taken; the link to a taken one does not work. An account may have 3 links in 15 minutes, resends and changes together.
+- Nothing is refused to an unconfirmed account. Code that needs a confirmed address asks `Accounts::email_verified`. There is no `auth.email_verified` hook.
+- As with a reset, LPHP puts verification in the engine, behind an `EmailVerifiable` provider; here it is the `EmailVerification` service of `Accounts`. The token is encrypted rather than signed. With a queue the mail is a job; under `sync` the request waits for it.
 - API tokens follow LPHP: the token goes before the session, one that stands for nobody leaves the session to speak (except on a route without the CSRF check, where the session never does), and only a fingerprint is stored. A token has all its account's roles; there are no narrower scopes. A new password does not end it.
 - `TokenProvider` is declared with `token_provider`, apart from the user provider, where LPHP's extends it. The token reaches `Auth` as `Bearer` in the request context.
 - LPHP leaves storing tokens to the application. `Accounts` does it here, with commands only: there is no page or endpoint where users make their own. A token expires after 90 days unless told otherwise.
 
-Not yet: email verification, two-factor and social login. `accounts:password` also sets a password, for whoever has no mail.
+Not yet: two-factor and social login. `accounts:password` also sets a password, for whoever has no mail.
 
 ### Capabilities and roles
 

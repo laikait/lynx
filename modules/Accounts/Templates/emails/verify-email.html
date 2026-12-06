@@ -1,0 +1,9 @@
+<!doctype html>
+<html>
+<body style="font-family: system-ui, sans-serif; line-height: 1.5;">
+<p>Hello {{ name }},</p>
+<p>{% if changes %}Somebody asked to make this the email address of their account. If it was you, confirm it here:{% else %}Confirm that this is the email address of your account:{% endif %}</p>
+<p><a href="{{ link }}">Confirm your email address</a></p>
+<p>The link works for {{ lasts }}. If you did not expect this, ignore this email: nothing changes unless somebody confirms.</p>
+</body>
+</html>

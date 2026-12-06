@@ -1,0 +1,5 @@
+Hello {{ name }},
+
+The email address of your account was changed to {{ email }}. This address no longer logs in.
+
+If you did not do this, somebody knows your password: contact whoever runs the site.

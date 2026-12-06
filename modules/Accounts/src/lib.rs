@@ -1,6 +1,6 @@
 //! Accounts kept in the database, with pages to log in and out, to change a
-//! password and to reset a forgotten one by mail, and API tokens made on the
-//! command line. The engine knows nothing about them beyond the `UserProvider` and
+//! password or an email address and to reset a forgotten password by mail, and
+//! API tokens made on the command line. The engine knows nothing about them beyond the `UserProvider` and
 //! `TokenProvider` implemented here. Which capabilities and roles exist is declared
 //! by modules; which roles an account holds is stored here, as are further roles
 //! made without building again.
@@ -8,6 +8,7 @@
 mod reset;
 mod roles;
 mod tokens;
+mod verification;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
@@ -24,6 +25,7 @@ use serde::{Deserialize, Serialize};
 pub use reset::PasswordReset;
 pub use roles::StoredRole;
 pub use tokens::ListedToken;
+pub use verification::{EmailVerification, PendingEmail};
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
@@ -63,6 +65,7 @@ const STORED: &[&str] = &[
     "active",
     "revision",
     "created_at",
+    "verified_at",
 ];
 
 #[derive(Deserialize)]
@@ -74,6 +77,7 @@ struct Stored {
     active: bool,
     revision: String,
     created_at: i64,
+    verified_at: Option<i64>,
 }
 
 impl Stored {
@@ -97,6 +101,8 @@ pub struct Listed {
     pub email: String,
     pub name: String,
     pub active: bool,
+    /// Whether the address has been proven to be the owner's.
+    pub verified: bool,
     pub roles: Vec<String>,
     /// Seconds since 1970.
     pub created_at: i64,
@@ -217,6 +223,7 @@ impl Accounts {
                 email: a.email,
                 name: a.name,
                 active: a.active,
+                verified: a.verified_at.is_some(),
                 created_at: a.created_at,
             })
             .collect())
@@ -383,6 +390,8 @@ pub fn module(m: &mut ModuleContext) {
     m.version("1.0.0").embedded(embedded());
     // How long a link to reset a password works.
     m.config("reset_minutes", 60);
+    // And one to confirm an email address.
+    m.config("verification_minutes", 1440);
 
     m.services(|s| {
         s.singleton(|b| {
@@ -402,10 +411,31 @@ pub fn module(m: &mut ModuleContext) {
                 b.get::<Config>()?.u64("Accounts.reset_minutes", 60),
             ))
         });
+        s.singleton(|b| {
+            Ok(EmailVerification::new(
+                b.get::<Accounts>()?,
+                b.get::<Encrypter>()?,
+                b.get::<Mailer>()?,
+                b.get::<Urls>()?,
+                b.get::<Queue>()?,
+                b.get::<RateLimiter>()?,
+                b.get::<Config>()?.u64("Accounts.verification_minutes", 1440),
+            ))
+        });
     });
     m.user_provider::<Accounts>();
     m.token_provider::<Accounts>();
     m.job(|job: reset::ResetMail, reset: Arc<PasswordReset>| async move { reset.send(&job.email).await.map(drop) });
+    m.job(
+        |job: verification::VerificationMail, verification: Arc<EmailVerification>| async move {
+            verification.deliver(job).await
+        },
+    );
+    m.job(
+        |job: verification::ChangedMail, verification: Arc<EmailVerification>| async move {
+            verification.tell_old_address(job).await
+        },
+    );
     // Only the rows that have run out; needs `schedule:run` to be called.
     m.schedules(|s| {
         s.command("session:gc", &[])
@@ -424,6 +454,16 @@ pub fn module(m: &mut ModuleContext) {
             .name("account.password")
             .auth()
             .rate_limit("10/1m");
+        r.post("/account/email", change_email)
+            .name("account.email")
+            .auth()
+            .rate_limit("10/1m");
+        r.post("/account/email/verify", send_verification)
+            .name("account.email.send")
+            .auth()
+            .rate_limit("10/1m");
+        r.get("/email/verify", verify_form).name("email.verify");
+        r.post("/email/verify", verify).rate_limit("10/1m");
         r.get("/password/forgot", forgot_form).name("password.forgot");
         r.post("/password/forgot", forgot).rate_limit("10/15m");
         r.get("/password/reset", reset_form).name("password.reset");
@@ -529,10 +569,26 @@ async fn log_out(request: Request, auth: Arc<Auth>, urls: Arc<Urls>) -> Result<R
     Response::redirect(&urls.to("login", &[])?)
 }
 
-async fn home(request: Request, auth: Arc<Auth>, views: Arc<Views>, sessions: Arc<Sessions>) -> Result<Response> {
+async fn home(
+    request: Request,
+    auth: Arc<Auth>,
+    views: Arc<Views>,
+    sessions: Arc<Sessions>,
+    accounts: Arc<Accounts>,
+    verification: Arc<EmailVerification>,
+) -> Result<Response> {
     let user = auth.identity(&request.ctx).await?;
     let status = sessions.open(&request.ctx).await?.get::<String>("status");
-    let data = serde_json::json!({ "name": user.name, "status": status, "minimum": MINIMUM_PASSWORD });
+    let id = user.id.parse().map_err(Error::internal)?;
+    let (email, verified) = accounts.address(id).await?.ok_or_else(Error::not_found)?;
+    let data = serde_json::json!({
+        "name": user.name,
+        "email": email,
+        "verified": verified,
+        "can_verify": verification.available(),
+        "status": status,
+        "minimum": MINIMUM_PASSWORD,
+    });
     let page = views.render(&request.ctx, "@Accounts/account", data).await?;
     Ok(Response::html(page))
 }
@@ -682,6 +738,115 @@ async fn change_own_password(
     Response::redirect(&urls.to("login", &[])?)
 }
 
+fn require_verification(verification: &EmailVerification) -> Result<()> {
+    if verification.available() {
+        return Ok(());
+    }
+    Err(Error::not_found())
+}
+
+// As with the password, the current one is asked for: a browser left logged in
+// is not enough to move the account to another address.
+async fn change_email(
+    request: Request,
+    accounts: Arc<Accounts>,
+    verification: Arc<EmailVerification>,
+    auth: Arc<Auth>,
+    sessions: Arc<Sessions>,
+    urls: Arc<Urls>,
+) -> Result<Response> {
+    require_verification(&verification)?;
+    let identity = auth.identity(&request.ctx).await?;
+    let typed = |name: &str| request.input(name).unwrap_or_default();
+    let new = normalised(&typed("email"));
+    let current = accounts.email_of(&identity.id).await?;
+
+    let status = if NEW_ACCOUNT.check(&NewAccount { email: new.clone() }).is_err() {
+        "Enter a new email address.".to_owned()
+    } else if new == current {
+        "That is your email address already.".to_owned()
+    } else {
+        match auth.verify(&request.ctx, &current, &typed("current_password")).await? {
+            None => "The current password is not right.".to_owned(),
+            Some(account) => {
+                verification.limit(&identity.id)?;
+                verification.request_change(&request.ctx, &account, &new).await?;
+                // The same whether or not another account has the address.
+                format!("A link is on its way to {new}. Your address changes when you open it and confirm.")
+            }
+        }
+    };
+    sessions.open(&request.ctx).await?.flash("status", status)?;
+    Response::redirect(&urls.to("account", &[])?)
+}
+
+async fn send_verification(
+    request: Request,
+    accounts: Arc<Accounts>,
+    verification: Arc<EmailVerification>,
+    auth: Arc<Auth>,
+    sessions: Arc<Sessions>,
+    urls: Arc<Urls>,
+) -> Result<Response> {
+    require_verification(&verification)?;
+    let identity = auth.identity(&request.ctx).await?;
+    let email = accounts.email_of(&identity.id).await?;
+    verification.limit(&identity.id)?;
+    let status = match verification.send(&request.ctx, &email).await? {
+        true => format!("A link to confirm it is on its way to {email}."),
+        false => "Your email address is confirmed already.".to_owned(),
+    };
+    sessions.open(&request.ctx).await?.flash("status", status)?;
+    Response::redirect(&urls.to("account", &[])?)
+}
+
+// Opening the link changes nothing, since mail scanners open links too: the
+// page has a button that does.
+async fn verify_form(request: Request, views: Arc<Views>, verification: Arc<EmailVerification>) -> Result<Response> {
+    require_verification(&verification)?;
+    let token = request.query_value("token").unwrap_or_default();
+    let data = match verification.check(&token).await? {
+        Some(pending) => serde_json::json!({ "token": token, "email": pending.email, "changes": pending.changes }),
+        None => serde_json::json!({ "token": null }),
+    };
+    let page = views.render(&request.ctx, "@Accounts/verify", data).await?;
+    // As for a password reset, the address of this page holds the token.
+    Ok(Response::html(page)
+        .with_header(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"))
+        .with_header(
+            header::REFERRER_POLICY,
+            header::HeaderValue::from_static("strict-origin"),
+        ))
+}
+
+async fn verify(
+    request: Request,
+    verification: Arc<EmailVerification>,
+    auth: Arc<Auth>,
+    sessions: Arc<Sessions>,
+    urls: Arc<Urls>,
+) -> Result<Response> {
+    require_verification(&verification)?;
+    let token = request.input("token").unwrap_or_default();
+    // The page it goes back to says the link no longer works.
+    let Some(done) = verification.confirm(&request.ctx, &token).await? else {
+        return Response::redirect(&urls.to("email.verify", &[("token", &token)])?);
+    };
+    let mine = auth.identity(&request.ctx).await?.id == done.account.identity.id;
+    let (status, to) = match done.changes {
+        true => {
+            if mine {
+                auth.logout(&request.ctx).await?;
+            }
+            ("Your email address has been changed. Log in with the new one.", "login")
+        }
+        false if mine => ("Your email address is confirmed.", "account"),
+        false => ("Your email address is confirmed.", "login"),
+    };
+    sessions.open(&request.ctx).await?.flash("status", status)?;
+    Response::redirect(&urls.to(to, &[])?)
+}
+
 async fn sidebar(ctx: RequestContext, auth: Arc<Auth>) -> Result<serde_json::Value> {
     Ok(serde_json::json!({ "signed_in": auth.check(&ctx).await? }))
 }
@@ -700,8 +865,9 @@ fn read_password() -> Result<String> {
 async fn list(_: Input, accounts: Arc<Accounts>) -> Result<()> {
     for account in accounts.list().await? {
         let state = if account.active { "active" } else { "suspended" };
+        let address = if account.verified { "confirmed" } else { "unconfirmed" };
         println!(
-            "{:<32} {:<20} {state:<9} {} UTC  {}",
+            "{:<32} {:<20} {state:<9} {address:<11} {} UTC  {}",
             account.email,
             account.name,
             utc(account.created_at),
@@ -711,11 +877,18 @@ async fn list(_: Input, accounts: Arc<Accounts>) -> Result<()> {
     Ok(())
 }
 
-async fn create(input: Input, accounts: Arc<Accounts>) -> Result<()> {
+async fn create(input: Input, accounts: Arc<Accounts>, verification: Arc<EmailVerification>) -> Result<()> {
     let email = input.required("email")?;
     let name = input.value("name").unwrap_or_default();
     accounts.create(email, name, &read_password()?).await?;
     println!("created {}", normalised(email));
+    if verification.available() {
+        // The account is made either way, and its owner can ask again.
+        match verification.send(&RequestContext::new(), email).await {
+            Ok(_) => println!("a link to confirm the address is on its way"),
+            Err(error) => eprintln!("the link to confirm the address was not sent: {error}"),
+        }
+    }
     Ok(())
 }
 

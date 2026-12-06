@@ -4,6 +4,22 @@
 <h1>Your account</h1>
 <p>Signed in as {{ name }}.</p>
 {% if status %}<p role="status">{{ status }}</p>{% endif %}
+<h2>Email address</h2>
+<p>{{ email }}{% if not verified %} (not confirmed){% endif %}</p>
+{% if can_verify %}
+{% if not verified %}
+<form method="post" action="{{ url("account.email.send") }}">
+{{ csrf_field() }}
+<button>Send me a link to confirm it</button>
+</form>
+{% endif %}
+<form method="post" action="{{ url("account.email") }}">
+{{ csrf_field() }}
+<label>New email address <input name="email" type="email" autocomplete="email" maxlength="254" required></label>
+<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+<button>Change email address</button>
+</form>
+{% endif %}
 <h2>Change your password</h2>
 <form method="post" action="{{ url("account.password") }}">
 {{ csrf_field() }}

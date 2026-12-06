@@ -9,10 +9,10 @@ use std::time::{Duration, SystemTime};
 
 use lynx::{
     Aggregate, Booted, CommandRunner, Config, Connections, Count, Database, Engine, Error, Executor, ForeignAction,
-    Job, Method, Migration, Migrator, ModuleContext, Outcome, Owned, Query, Queue, Request, RequestContext,
+    Job, Mailer, Method, Migration, Migrator, ModuleContext, Outcome, Owned, Query, Queue, Request, RequestContext,
     ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider, UserProvider, Value, header, seed,
 };
-use module_accounts::Accounts;
+use module_accounts::{Accounts, EmailVerification};
 use serde::{Deserialize, Serialize};
 
 const PASSWORD: &str = "correct horse battery";
@@ -67,6 +67,11 @@ fn capable(m: &mut ModuleContext) {
 fn boot(url: &str) -> Booted {
     let mut config = Config::default();
     config.set("database.connections.default.url", url);
+    // For links by mail.
+    config.set("security.key", "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=");
+    config.set("app.url", "https://app.example.test");
+    config.set("mail.transport", "memory");
+    config.set("mail.from.address", "app@example.test");
     let templates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../templates");
     let engine = app::install(Engine::new(config, templates));
     engine.module("Capable", capable).boot().unwrap()
@@ -159,10 +164,53 @@ async fn the_application_migrates_seeds_logs_in_and_rolls_back() {
         let response = booted.http.handle(login).await;
         assert_eq!(response.headers[header::LOCATION], "/account", "{url}");
 
+        verify_addresses(&booted, &url).await;
+
         migrator.rollback(1).await.unwrap();
         assert!(migrator.status().await.unwrap().iter().all(|m| m.batch.is_none()));
         assert_eq!(migrator.migrate().await.unwrap().len(), count);
     }
+}
+
+// An address is verified; then two accounts ask for the same new one and confirm
+// at the same time, and only one may get it.
+async fn verify_addresses(booted: &Booted, url: &str) {
+    let accounts: Arc<Accounts> = booted.services.get().unwrap();
+    let verification: Arc<EmailVerification> = booted.services.get().unwrap();
+    let mailer: Arc<Mailer> = booted.services.get().unwrap();
+    let ctx = RequestContext::new();
+    let token = || {
+        let text = mailer.kept().pop().unwrap().text.unwrap();
+        let (_, token) = text.lines().find_map(|line| line.split_once("?token=")).unwrap();
+        token.to_owned()
+    };
+    let account = async |email: &str| accounts.by_login(email).await.unwrap().unwrap();
+
+    assert!(verification.send(&ctx, "ada@example.test").await.unwrap(), "{url}");
+    assert!(verification.confirm(&ctx, &token()).await.unwrap().is_some(), "{url}");
+    let id = account("ada@example.test").await.identity.id;
+    assert!(accounts.email_verified(&id).await.unwrap(), "{url}");
+    assert!(!verification.send(&ctx, "ada@example.test").await.unwrap(), "{url}");
+
+    accounts.create("bob@example.test", "Bob", PASSWORD).await.unwrap();
+    let mut links = Vec::new();
+    for email in ["ada@example.test", "bob@example.test"] {
+        let asking = account(email).await;
+        verification
+            .request_change(&ctx, &asking, "shared@example.test")
+            .await
+            .unwrap();
+        links.push(token());
+    }
+    let (first, second) = tokio::join!(
+        verification.confirm(&ctx, &links[0]),
+        verification.confirm(&ctx, &links[1]),
+    );
+    let got = [first.unwrap().is_some(), second.unwrap().is_some()];
+    assert!(got[0] != got[1], "{url}: {got:?}");
+    let listed = accounts.list().await.unwrap();
+    let shared = listed.iter().filter(|a| a.email == "shared@example.test" && a.verified);
+    assert_eq!(shared.count(), 1, "{url}");
 }
 
 fn items() -> [Owned<Migration>; 1] {
