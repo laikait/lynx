@@ -10,6 +10,26 @@ use crate::{Aggregate, Conditions, Dialect, Executor, JoinClause, Row, Value};
 // The most values one statement of a bulk insert binds.
 const PLACEHOLDERS: usize = 999;
 
+// What a read does to the rows it finds, until the transaction ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lock {
+    Update,
+    Shared,
+}
+
+impl Lock {
+    // SQLite has one writer, so there is nothing to lock.
+    fn clause(self, dialect: Dialect) -> &'static str {
+        match (dialect, self) {
+            (Dialect::Sqlite, _) => "",
+            (_, Lock::Update) => " FOR UPDATE",
+            (Dialect::Postgres, Lock::Shared) => " FOR SHARE",
+            // MariaDB 10.4 has no `FOR SHARE`.
+            (Dialect::Mysql, Lock::Shared) => " LOCK IN SHARE MODE",
+        }
+    }
+}
+
 /// An immutable query builder: every method returns a new query. Values are
 /// always bound; names and operators are checked.
 #[derive(Clone)]
@@ -28,6 +48,7 @@ pub struct Query {
     order: Vec<(String, bool)>,
     limit: Option<u64>,
     offset: u64,
+    lock: Option<Lock>,
     // The first mistake made while building, reported when the query runs.
     invalid: Option<String>,
 }
@@ -46,6 +67,7 @@ impl Query {
             order: Vec::new(),
             limit: None,
             offset: 0,
+            lock: None,
             invalid: None,
         }
     }
@@ -217,6 +239,23 @@ impl Query {
         self
     }
 
+    /// Locks the rows [`Query::get`] reads, and the ones [`Query::first`],
+    /// [`Query::column`] and [`Query::value`] read, against change by others
+    /// until the transaction ends: `SELECT ... FOR UPDATE`. Others that try
+    /// to lock or change them wait. Needs a transaction. SQLite has one writer
+    /// and locks nothing.
+    pub fn lock_for_update(mut self) -> Self {
+        self.lock = Some(Lock::Update);
+        self
+    }
+
+    /// Like [`Query::lock_for_update`], but others may read and lock the rows
+    /// the same way: they only wait to change them.
+    pub fn lock_shared(mut self) -> Self {
+        self.lock = Some(Lock::Shared);
+        self
+    }
+
     pub fn compile(&self, dialect: Dialect) -> Result<(String, Vec<Value>)> {
         let mut columns = self
             .columns
@@ -229,7 +268,21 @@ impl Query {
         if columns.is_empty() {
             columns.push("*".to_owned());
         }
-        self.write_select(dialect, &columns.join(", "))
+        let (mut sql, bindings) = self.write_select(dialect, &columns.join(", "))?;
+        if let Some(lock) = self.lock {
+            sql.push_str(lock.clause(dialect));
+        }
+        Ok((sql, bindings))
+    }
+
+    // A lock is for the rows a read returns: a count or a total has none.
+    fn unlocked(&self) -> Result<()> {
+        match self.lock {
+            Some(_) => Err(Error::internal(
+                "a lock is for reading rows: count, sum and the like take none",
+            )),
+            None => Ok(()),
+        }
     }
 
     // Whether nothing has been said about which columns to read.
@@ -293,6 +346,10 @@ impl Query {
     }
 
     pub async fn get(&self, on: &mut dyn Executor) -> Result<Vec<Row>> {
+        // Outside a transaction the lock would be let go before it was used.
+        if self.lock.is_some() && on.begin_own().is_some() {
+            return Err(Error::internal("a row lock needs a transaction"));
+        }
         let (sql, bindings) = self.compile(on.dialect())?;
         on.fetch(&sql, bindings).await
     }
@@ -329,6 +386,7 @@ impl Query {
     /// grouped query counts its groups.
     pub async fn count(&self, on: &mut dyn Executor) -> Result<u64> {
         self.check()?;
+        self.unlocked()?;
         let dialect = on.dialect();
         let mut body = String::new();
         let mut bindings = Vec::new();
@@ -347,6 +405,7 @@ impl Query {
 
     /// Whether [`Query::first`] would find a row, reading none of its columns.
     pub async fn exists(&self, on: &mut dyn Executor) -> Result<bool> {
+        self.unlocked()?;
         let found = format!("{} AS \"found\"", self.placeholder());
         // Order makes no difference, and may name a column no longer selected.
         let mut any = self.clone().limit(1);
@@ -377,6 +436,7 @@ impl Query {
 
     async fn one_aggregate(&self, on: &mut dyn Executor, aggregate: Aggregate) -> Result<Option<Value>> {
         self.check()?;
+        self.unlocked()?;
         if self.is_grouped() {
             return Err(Error::internal(
                 "a grouped query has an aggregate for each group: select it with aggregate",
@@ -572,6 +632,88 @@ impl Query {
             vec![one; rows.len()].join(", ")
         );
         Ok((sql, rows.into_iter().flatten().map(|(_, v)| v).collect()))
+    }
+
+    /// Inserts the row, or where it meets a row with the same `conflict`
+    /// columns, sets the `update` columns of that row to the values given.
+    /// One statement, so two at once cannot both insert. `conflict` must be
+    /// a unique or primary key; MySQL and MariaDB react to any unique key of
+    /// the table and ignore which. They also count a changed row as two, so
+    /// compare the result with 0 only.
+    pub async fn upsert(
+        &self,
+        on: &mut dyn Executor,
+        row: Vec<(&str, Value)>,
+        conflict: &[&str],
+        update: &[&str],
+    ) -> Result<u64> {
+        if update.is_empty() {
+            return Err(Error::internal(
+                "an upsert updates a column: use insert_missing to leave a row be",
+            ));
+        }
+        let (sql, bindings) = self.compile_upsert(on.dialect(), row, conflict, update)?;
+        on.execute(&sql, bindings).await
+    }
+
+    /// Inserts the row unless one with the same `conflict` columns is there,
+    /// and then leaves that one as it is. Returns how many rows were
+    /// inserted: 1 or 0, and on MySQL and MariaDB 0 or 1 as well.
+    pub async fn insert_missing(
+        &self,
+        on: &mut dyn Executor,
+        row: Vec<(&str, Value)>,
+        conflict: &[&str],
+    ) -> Result<u64> {
+        let (sql, bindings) = self.compile_upsert(on.dialect(), row, conflict, &[])?;
+        on.execute(&sql, bindings).await
+    }
+
+    // No columns to update means to leave the row there alone.
+    fn compile_upsert(
+        &self,
+        dialect: Dialect,
+        row: Vec<(&str, Value)>,
+        conflict: &[&str],
+        update: &[&str],
+    ) -> Result<(String, Vec<Value>)> {
+        if conflict.is_empty() {
+            return Err(Error::internal("an upsert names the columns that make a row the same"));
+        }
+        if update.iter().any(|c| !row.iter().any(|(given, _)| given == c)) {
+            return Err(Error::internal("an upsert can only update a column it inserts"));
+        }
+        let (mut sql, bindings) = self.compile_insert(dialect, vec![row])?;
+        let names = |columns: &[&str]| columns.iter().map(|c| dialect.name(c)).collect::<Result<Vec<_>>>();
+        // MySQL does not send them, and they are checked all the same.
+        let conflict = names(conflict)?;
+        match dialect {
+            Dialect::Sqlite | Dialect::Postgres => {
+                sql.push_str(&format!(" ON CONFLICT ({})", conflict.join(", ")));
+                match update.is_empty() {
+                    true => sql.push_str(" DO NOTHING"),
+                    false => {
+                        let sets = names(update)?
+                            .into_iter()
+                            .map(|c| format!("{c} = excluded.{c}"))
+                            .collect::<Vec<_>>();
+                        sql.push_str(&format!(" DO UPDATE SET {}", sets.join(", ")));
+                    }
+                }
+            }
+            Dialect::Mysql => {
+                let sets = match update.is_empty() {
+                    // Sets a column to what it is: INSERT IGNORE would hide other mistakes too.
+                    true => vec![format!("{0} = {0}", conflict[0])],
+                    false => names(update)?
+                        .into_iter()
+                        .map(|c| format!("{c} = VALUES({c})"))
+                        .collect::<Vec<_>>(),
+                };
+                sql.push_str(&format!(" ON DUPLICATE KEY UPDATE {}", sets.join(", ")));
+            }
+        }
+        Ok((sql, bindings))
     }
 
     /// Refuses to run without a condition.

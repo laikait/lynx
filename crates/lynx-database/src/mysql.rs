@@ -255,7 +255,15 @@ impl Executor for MysqlTransaction {
         Box::pin(async move {
             self.usable()?;
             let bound = bindings.len();
-            let done = statement(sql, bindings).execute(&mut *self.inner).await;
+            // The server cannot prepare a SAVEPOINT. With nothing to bind, send it as it is.
+            let done = match bindings.is_empty() {
+                true => {
+                    sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
+                        .execute(&mut *self.inner)
+                        .await
+                }
+                false => statement(sql, bindings).execute(&mut *self.inner).await,
+            };
             Ok(done.map_err(|e| self.failed(sql, bound, e))?.rows_affected())
         })
     }

@@ -90,6 +90,9 @@ Commands are declared in `module.php`, never discovered from a folder. Declared 
 - Named, lazily opened connections.
 - Raw SQL with bound values; immutable query builder; `update` and `delete` refuse to run without a condition.
 - Nested transactions use savepoints. Optional isolation level and retry on deadlock or serialization failure only.
+  - **LYNX:** `Transaction::savepoint(name)`, `rollback_to(name)` and `release(name)`, called by hand: a transaction is not nested automatically, and a closure that undoes itself on error is not built. In PostgreSQL a failed statement ends the work until `rollback_to` a point from before it, which makes a savepoint the way to carry on after an expected failure. A name is letters, digits and `_`.
+- Upsert: `Query::upsert(row, conflict, update)` and `insert_missing(row, conflict)`, one statement each (`ON CONFLICT` on SQLite and PostgreSQL, `ON DUPLICATE KEY UPDATE` on MySQL and MariaDB), so two at once cannot both insert. `conflict` must be a unique or primary key. MySQL and MariaDB react to any unique key of the table, and count a changed row as 2: test the result against 0 only.
+- Row locks: `lock_for_update()` and `lock_shared()` on a query that reads rows (`get`, `first`, `column`, `value`) add `FOR UPDATE`, and `FOR SHARE` (`LOCK IN SHARE MODE` on MySQL and MariaDB). They are an error outside a transaction, where the lock would end at once, and on `count`, `exists` and totals. SQLite has one writer and locks nothing, so a lock is left out there. Not built: `SKIP LOCKED` and `NOWAIT`, and locks through `find` and the models.
 - Errors report the SQL and the number of bound values, never the values.
 - A schema builder with a per-dialect capability table.
 - Above SQL: `Repository`, `Data\Query` (also works in memory), read models and explicit relations.
@@ -763,7 +766,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Area | Missing |
 |---|---|
 | Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
-| Database | SQL Server; savepoints, isolation levels, retries; `OR` in `having` and join conditions, raw expressions, right joins, upsert, row locks; changing column types and renaming tables in the schema builder; capability table |
+| Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, storage disks such as S3, byte ranges, maintenance mode, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |

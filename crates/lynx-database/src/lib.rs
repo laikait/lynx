@@ -174,6 +174,32 @@ impl Transaction {
     pub async fn rollback(self) -> Result<()> {
         self.inner.rollback().await
     }
+
+    /// Marks a point to go back to, so that part of the work can be undone
+    /// while the rest is kept. A name is letters, digits and `_`; using one
+    /// again moves the point. After a failed statement PostgreSQL refuses
+    /// everything until [`Transaction::rollback_to`] a point from before it.
+    pub async fn savepoint(&mut self, name: &str) -> Result<()> {
+        self.point("SAVEPOINT", name).await
+    }
+
+    /// Undoes everything since the savepoint, and keeps the savepoint itself.
+    pub async fn rollback_to(&mut self, name: &str) -> Result<()> {
+        self.point("ROLLBACK TO SAVEPOINT", name).await
+    }
+
+    /// Forgets the savepoint and keeps what was done since.
+    pub async fn release(&mut self, name: &str) -> Result<()> {
+        self.point("RELEASE SAVEPOINT", name).await
+    }
+
+    async fn point(&mut self, statement: &str, name: &str) -> Result<()> {
+        let name = self.inner.dialect().alias(name)?;
+        self.inner
+            .execute(&format!("{statement} {name}"), Vec::new())
+            .await
+            .map(|_| ())
+    }
 }
 
 impl Executor for Transaction {

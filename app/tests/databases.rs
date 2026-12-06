@@ -1173,3 +1173,236 @@ async fn of_several_runners_one_runs_each_scheduled_minute() {
         assert!(!scheduler.unlock("probe.tick").await.unwrap(), "{url}");
     }
 }
+
+#[tokio::test]
+async fn a_row_is_written_whether_or_not_it_is_there() {
+    for url in databases("upsert").await {
+        let mut db = with_items(&url).await;
+        let items = || Query::table("items");
+        let row = |score: i64, note: &'static str| -> Vec<(&'static str, Value)> {
+            vec![("name", "a".into()), ("score", score.into()), ("note", note.into())]
+        };
+
+        items()
+            .upsert(&mut db, row(1, "first"), &["name"], &["score"])
+            .await
+            .unwrap();
+        // Only the columns named are changed in the row that is there.
+        let changed = items()
+            .upsert(&mut db, row(2, "second"), &["name"], &["score"])
+            .await
+            .unwrap();
+        assert!(changed > 0, "{url}");
+        let found = items().filter("name", "=", "a").first(&mut db).await.unwrap().unwrap();
+        assert_eq!(found.int("score").unwrap(), 2, "{url}");
+        assert_eq!(found.text("note").unwrap(), "first", "{url}");
+        assert_eq!(items().count(&mut db).await.unwrap(), 1, "{url}");
+
+        items()
+            .insert_missing(&mut db, row(9, "third"), &["name"])
+            .await
+            .unwrap();
+        let found = items().filter("name", "=", "a").first(&mut db).await.unwrap().unwrap();
+        assert_eq!(
+            (found.int("score").unwrap(), found.text("note").unwrap()),
+            (2, "first"),
+            "{url}"
+        );
+        let made = items()
+            .insert_missing(&mut db, vec![("name", "b".into())], &["name"])
+            .await
+            .unwrap();
+        assert_eq!(made, 1, "{url}");
+        assert_eq!(items().count(&mut db).await.unwrap(), 2, "{url}");
+
+        // Mistakes are found before anything is sent.
+        assert!(items().upsert(&mut db, row(1, "x"), &["name"], &[]).await.is_err());
+        assert!(items().upsert(&mut db, row(1, "x"), &[], &["score"]).await.is_err());
+        assert!(
+            items()
+                .upsert(&mut db, row(1, "x"), &["name"], &["active"])
+                .await
+                .is_err()
+        );
+        assert!(
+            items()
+                .upsert(&mut db, row(1, "x"), &["na me"], &["score"])
+                .await
+                .is_err()
+        );
+        assert!(
+            items()
+                .filter("id", ">", 0)
+                .upsert(&mut db, row(1, "x"), &["name"], &["score"])
+                .await
+                .is_err()
+        );
+
+        // Many at once leave one row, with some one's score.
+        let mut tasks = Vec::new();
+        for score in 0..8 {
+            let mut db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let row = vec![("name", "race".into()), ("score", Value::Int(score))];
+                Query::table("items").upsert(&mut db, row, &["name"], &["score"]).await
+            }));
+        }
+        for task in tasks {
+            // SQLite may answer a writer that arrives together with another with "busy".
+            let done = task.await.unwrap();
+            assert!(done.is_ok() || url.starts_with("sqlite"), "{url}: {done:?}");
+        }
+        assert_eq!(
+            items().filter("name", "=", "race").count(&mut db).await.unwrap(),
+            1,
+            "{url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn part_of_a_transaction_is_undone_and_the_rest_kept() {
+    for url in databases("savepoint").await {
+        let mut db = with_items(&url).await;
+
+        let mut transaction = db.begin().await.unwrap();
+        Query::table("items")
+            .insert(&mut transaction, named("a"))
+            .await
+            .unwrap();
+        transaction.savepoint("before_b").await.unwrap();
+        Query::table("items")
+            .insert(&mut transaction, named("b"))
+            .await
+            .unwrap();
+        // A failure after the point: PostgreSQL refuses all that follows, until it is gone back past.
+        assert!(
+            Query::table("items")
+                .insert(&mut transaction, named("a"))
+                .await
+                .is_err()
+        );
+        transaction.rollback_to("before_b").await.unwrap();
+        Query::table("items")
+            .insert(&mut transaction, named("c"))
+            .await
+            .unwrap();
+        transaction.savepoint("kept").await.unwrap();
+        Query::table("items")
+            .insert(&mut transaction, named("d"))
+            .await
+            .unwrap();
+        transaction.release("kept").await.unwrap();
+        assert!(transaction.savepoint("not a name; DROP TABLE items").await.is_err());
+        transaction.commit().await.unwrap_or_else(|e| panic!("{url}: {e}"));
+
+        let names = Query::table("items")
+            .order_by("name")
+            .column(&mut db, "name")
+            .await
+            .unwrap();
+        assert_eq!(names, ["a", "c", "d"].map(Value::from), "{url}");
+
+        // A point that was never made is an error, and in PostgreSQL ends the transaction.
+        let mut transaction = db.begin().await.unwrap();
+        assert!(transaction.rollback_to("never_made").await.is_err(), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn locked_rows_make_others_wait() {
+    // What is sent.
+    for (dialect, update, shared) in [
+        (lynx::Dialect::Sqlite, "", ""),
+        (lynx::Dialect::Postgres, " FOR UPDATE", " FOR SHARE"),
+        (lynx::Dialect::Mysql, " FOR UPDATE", " LOCK IN SHARE MODE"),
+    ] {
+        let query = Query::table("items").filter("id", "=", 1).limit(1);
+        let plain = query.compile(dialect).unwrap().0;
+        assert_eq!(
+            query.clone().lock_for_update().compile(dialect).unwrap().0,
+            format!("{plain}{update}")
+        );
+        assert_eq!(
+            query.lock_shared().compile(dialect).unwrap().0,
+            format!("{plain}{shared}")
+        );
+    }
+
+    for url in databases("locks").await {
+        let mut db = with_items(&url).await;
+        Query::table("items")
+            .insert(&mut db, vec![("name", "stock".into()), ("score", 0.into())])
+            .await
+            .unwrap();
+        let stock = || Query::table("items").filter("name", "=", "stock");
+
+        // A lock needs a transaction, and a count has no rows to lock.
+        assert!(stock().lock_for_update().get(&mut db).await.is_err(), "{url}");
+        let mut transaction = db.begin().await.unwrap();
+        assert!(
+            stock().lock_for_update().count(&mut transaction).await.is_err(),
+            "{url}"
+        );
+        assert!(
+            stock().lock_for_update().exists(&mut transaction).await.is_err(),
+            "{url}"
+        );
+        assert!(
+            stock().lock_shared().first(&mut transaction).await.unwrap().is_some(),
+            "{url}"
+        );
+        transaction.rollback().await.unwrap();
+
+        // SQLite has one writer: a second one is not made to wait, it is refused.
+        if url.starts_with("sqlite") {
+            continue;
+        }
+
+        // Counting up with no lock loses some of the counts: with one, none.
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut transaction = db.begin().await.unwrap();
+                let row = stock()
+                    .lock_for_update()
+                    .first(&mut transaction)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let score = row.int("score").unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                stock()
+                    .update(&mut transaction, vec![("score", (score + 1).into())])
+                    .await
+                    .unwrap();
+                transaction.commit().await.unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let score = stock().value(&mut db, "score").await.unwrap().unwrap();
+        assert_eq!(score, Value::Int(8), "{url}");
+
+        // Another waits for as long as the lock is held.
+        let mut holder = db.begin().await.unwrap();
+        stock().lock_for_update().first(&mut holder).await.unwrap();
+        let waiter = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let mut transaction = db.begin().await.unwrap();
+                stock().lock_for_update().first(&mut transaction).await.unwrap();
+                transaction.commit().await.unwrap();
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiter.is_finished(), "{url}: it did not wait");
+        holder.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
