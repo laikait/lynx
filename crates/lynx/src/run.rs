@@ -17,7 +17,7 @@ use lynx_migration::{Migrator, seed};
 use lynx_module::{Booted, Engine};
 use lynx_queue::{Queue, WorkOptions};
 use lynx_schedule::{CommandRunner, ScheduleOutcome, ScheduleRun, Scheduler};
-use lynx_security::{Csrf, generate_key};
+use lynx_security::{Csrf, Maintenance, generate_key};
 use lynx_session::Sessions;
 
 use crate::make;
@@ -81,7 +81,9 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Arc<Com
     if let Ok(store) = std::env::var("CACHE_STORE") {
         config.set("cache.store", store);
     }
-    let engine = Engine::new(config, base.join("templates")).public(base.join("public/assets"));
+    let engine = Engine::new(config, base.join("templates"))
+        .public(base.join("public/assets"))
+        .runtime(base.join("system/runtime"));
     let booted = install(engine).boot()?;
     let services = booted.services.clone();
     let mut commands = with_builtins(booted, base)?;
@@ -152,10 +154,13 @@ fn with_builtins(booted: Booted, base: &Path) -> Result<Commands> {
         .add(
             "serve",
             ENGINE,
-            move |input: Input, config: Arc<Config>, csrf: Arc<Csrf>| {
+            move |input: Input, config: Arc<Config>, csrf: Arc<Csrf>, maintenance: Arc<Maintenance>| {
                 let app = app.clone();
                 async move {
                     require_signing(&config, &csrf)?;
+                    if maintenance.is_down() {
+                        eprintln!("maintenance mode is on: every request gets a 503. `up` ends it.");
+                    }
                     listen(app, input, config).await
                 }
             },
@@ -271,6 +276,57 @@ fn with_builtins(booted: Booted, base: &Path) -> Result<Commands> {
             Ok(())
         })?
         .describe("Delete expired entries from the cache.");
+
+    commands
+        .add(
+            "down",
+            ENGINE,
+            |input: Input, maintenance: Arc<Maintenance>| async move {
+                let retry = number(&input, "retry")?;
+                let allow: Vec<String> = input
+                    .value("allow")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let down = maintenance.down(
+                    retry,
+                    input.value("message").unwrap_or_default(),
+                    &allow,
+                    input.value("secret"),
+                )?;
+                println!("The application is down for maintenance: the web gets 503.");
+                println!("  Retry-After  {} seconds", down.retry);
+                println!(
+                    "  Allowed      {}",
+                    if down.allow.is_empty() {
+                        "nobody".to_owned()
+                    } else {
+                        down.allow.join(", ")
+                    }
+                );
+                println!("  Bypass link  {}", down.bypass.as_deref().unwrap_or("none"));
+                println!("The console, queue workers and the scheduler keep running. Bring it back with: up");
+                println!("A running server notices within a second. Each machine needs its own `down`.");
+                Ok(())
+            },
+        )?
+        .describe("Answer every web request with 503 until `up`.")
+        .option("retry", None, Some("60"))
+        .option("message", None, None)
+        .option("allow", None, None)
+        .option("secret", None, None);
+    commands
+        .add("up", ENGINE, |_: Input, maintenance: Arc<Maintenance>| async move {
+            match maintenance.up()? {
+                true => println!("The application is up."),
+                false => println!("The application was not down."),
+            }
+            Ok(())
+        })?
+        .describe("End maintenance mode.");
 
     // Prints and does not write: replacing a live key by accident ends every token it signed.
     commands

@@ -11,7 +11,7 @@ use lynx_core::{Error, Result};
 pub struct Cookies(Vec<(String, String)>);
 
 impl Cookies {
-    pub(crate) fn parse(headers: &HeaderMap) -> Self {
+    pub fn parse(headers: &HeaderMap) -> Self {
         let pairs = headers
             .get_all(COOKIE)
             .iter()

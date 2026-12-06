@@ -15,7 +15,7 @@ use lynx_migration::{Migration, Owned, Seeder};
 use lynx_queue::{Handler, Queue, QueueSettings};
 use lynx_routing::{Router, Urls};
 use lynx_schedule::{ScheduleCollector, ScheduleSettings, Scheduler};
-use lynx_security::{Csrf, CsrfExempt, Encrypter, KnownDevices, RateLimiter, client_key};
+use lynx_security::{Csrf, CsrfExempt, Encrypter, KnownDevices, Maintenance, RateLimiter, client_key};
 use lynx_session::Sessions;
 use lynx_template::{Slots, Views};
 
@@ -31,6 +31,7 @@ pub struct Engine {
     config: Config,
     templates: PathBuf,
     public: Option<PathBuf>,
+    runtime: Option<PathBuf>,
     modules: Vec<(&'static str, Declare)>,
 }
 
@@ -58,8 +59,16 @@ impl Engine {
             config,
             templates: templates.into(),
             public: None,
+            runtime: None,
             modules: Vec::new(),
         }
+    }
+
+    /// Where what changes while the application runs is kept: for now the state of
+    /// maintenance mode, `maintenance.json`. Without one there is no maintenance mode.
+    pub fn runtime(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.runtime = Some(folder.into());
+        self
     }
 
     /// The folder of the application's own files, served below `/assets/core/`.
@@ -79,6 +88,7 @@ impl Engine {
             mut config,
             templates,
             public,
+            runtime,
             modules,
         } = self;
         let disabled = config.strings("modules.disabled");
@@ -234,6 +244,17 @@ impl Engine {
         let client = Client::from_config(&config)?;
         builder.singleton(move |b| Ok(client.with_hooks(b.get::<Hooks>()?)));
         builder.instance(lynx_webhook::Webhooks::from_config(&config, cache.clone())?);
+        let maintenance = runtime
+            .map(|folder| {
+                Maintenance::new(
+                    folder.join("maintenance.json"),
+                    config.bool("session.cookie.secure", true),
+                )
+            })
+            .map(Arc::new);
+        if let Some(maintenance) = &maintenance {
+            builder.shared(maintenance.clone());
+        }
         let mail = MailSettings::from_config(&config)?;
         builder.singleton(move |b| {
             Ok(Mailer::new(
@@ -429,10 +450,13 @@ impl Engine {
         info.extend(inactive);
 
         let auth = services.get::<Auth>()?;
+        let mut http = HttpApp::new(router, hooks, filters);
+        if let Some(maintenance) = maintenance {
+            http = http.intercepting(Box::new(move |request| maintenance.intercept(request)));
+        }
         Ok(Booted {
             http: Arc::new(
-                HttpApp::new(router, hooks, filters)
-                    .trusting(proxies)
+                http.trusting(proxies)
                     .sending(headers)
                     .publishing(Box::new(move |request| {
                         let assets = assets.clone();

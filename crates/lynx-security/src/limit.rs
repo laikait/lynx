@@ -201,6 +201,11 @@ impl RateLimiter {
         }
     }
 
+    /// [`RateLimiter::clear`] for this process's counts, without waiting.
+    pub fn clear_local(&self, key: &str) {
+        self.lock().remove(&hashed(key));
+    }
+
     /// Forgets a key.
     pub async fn clear(&self, key: &str) -> Result<()> {
         match &self.shared {

@@ -5,6 +5,7 @@ mod device;
 mod encrypt;
 mod key;
 mod limit;
+mod maintenance;
 mod upload;
 
 pub use csrf::{CSRF_FIELD, Csrf, CsrfExempt};
@@ -13,4 +14,5 @@ pub use encrypt::Encrypter;
 pub use key::generate_key;
 pub use limit::{RateLimiter, Refused, client_key};
 pub use lynx_routing::Limit;
+pub use maintenance::{BYPASS_COOKIE, BYPASS_PARAMETER, Down, MIN_SECRET_LENGTH, Maintenance};
 pub use upload::UploadPolicy;

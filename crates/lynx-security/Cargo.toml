@@ -12,6 +12,11 @@ lynx-http.workspace = true
 lynx-routing.workspace = true
 lynx-session.workspace = true
 base64.workspace = true
+form_urlencoded.workspace = true
+http.workspace = true
+percent-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 chacha20poly1305.workspace = true
 hkdf.workspace = true
 getrandom.workspace = true
@@ -20,6 +25,3 @@ imagesize.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true

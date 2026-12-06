@@ -8,9 +8,43 @@ use std::net::{IpAddr, SocketAddr};
 use http::HeaderMap;
 use lynx_core::{Error, Result};
 
-/// Addresses and CIDR blocks. None by default.
+/// Addresses and CIDR blocks. A block of everything is refused: a list that
+/// names every address is a mistake in a setting that means to be narrow.
 #[derive(Clone, Default)]
-pub struct TrustedProxies(Vec<(IpAddr, u8)>);
+pub struct IpSet(Vec<(IpAddr, u8)>);
+
+impl IpSet {
+    /// `setting` names where the entries came from, for the message about one that
+    /// cannot be read.
+    pub fn parse(entries: &[String], setting: &str) -> Result<Self> {
+        entries
+            .iter()
+            .map(|entry| {
+                block(entry)
+                    .ok_or_else(|| Error::boot(format!("{setting}: \"{entry}\" is not an address or a block of them")))
+            })
+            .collect::<Result<_>>()
+            .map(Self)
+    }
+
+    pub fn contains(&self, address: IpAddr) -> bool {
+        let address = address.to_canonical();
+        self.0.iter().any(|block| within(*block, address))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// All the entries of several sets as one.
+    pub fn from_sets(sets: impl IntoIterator<Item = Self>) -> Self {
+        Self(sets.into_iter().flat_map(|s| s.0).collect())
+    }
+}
+
+/// Whose `X-Forwarded-For` is believed. None by default.
+#[derive(Clone, Default)]
+pub struct TrustedProxies(IpSet);
 
 // A block as its network address and prefix length.
 fn block(text: &str) -> Option<(IpAddr, u8)> {
@@ -52,21 +86,11 @@ fn forwarded(entry: &str) -> Option<IpAddr> {
 impl TrustedProxies {
     /// An entry that cannot be read, or that trusts everybody, is an error.
     pub fn parse(entries: &[String]) -> Result<Self> {
-        entries
-            .iter()
-            .map(|entry| {
-                block(entry).ok_or_else(|| {
-                    Error::boot(format!(
-                        "http.trusted_proxies: \"{entry}\" is not an address or a block of them"
-                    ))
-                })
-            })
-            .collect::<Result<_>>()
-            .map(Self)
+        IpSet::parse(entries, "http.trusted_proxies").map(Self)
     }
 
     fn contains(&self, address: IpAddr) -> bool {
-        self.0.iter().any(|block| within(*block, address))
+        self.0.contains(address)
     }
 
     /// Whether a trusted proxy says the request reached it over HTTPS. The server

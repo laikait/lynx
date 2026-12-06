@@ -21,6 +21,11 @@ pub type Files = Box<dyn Fn(Request) -> BoxFuture<'static, Response> + Send + Sy
 /// Looks at a request once its route is known and before anything handles it.
 /// An error refuses the request. A check that has to wait for something returns
 /// the rest of its work, so that routes without one allocate nothing.
+/// Looks at every request that is not for a static file, before any route is
+/// asked, and may answer it itself: maintenance mode. Cookies and the client's
+/// address are known by then. Nothing after it runs for a request it answers.
+pub type Interceptor = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
+
 pub type Guard = Box<dyn Fn(&Request, &Route<Handler>) -> Result<Option<Pending>> + Send + Sync>;
 
 /// The part of a guard's check that is still running.
@@ -73,6 +78,7 @@ pub struct HttpApp {
     hooks: Arc<Hooks>,
     filters: Arc<Filters>,
     guard: Option<Guard>,
+    interceptor: Option<Interceptor>,
     proxies: TrustedProxies,
     headers: SecurityHeaders,
     files: Option<Files>,
@@ -85,6 +91,7 @@ impl HttpApp {
             hooks,
             filters,
             guard: None,
+            interceptor: None,
             proxies: TrustedProxies::default(),
             headers: SecurityHeaders::default(),
             files: None,
@@ -93,6 +100,11 @@ impl HttpApp {
 
     pub fn guarded(mut self, guard: Guard) -> Self {
         self.guard = Some(guard);
+        self
+    }
+
+    pub fn intercepting(mut self, interceptor: Interceptor) -> Self {
+        self.interceptor = Some(interceptor);
         self
     }
 
@@ -149,6 +161,11 @@ impl HttpApp {
         }
         if let Some(bearer) = Bearer::parse(&request.headers) {
             ctx.insert(bearer);
+        }
+        if let Some(interceptor) = &self.interceptor
+            && let Some(response) = interceptor(&request)
+        {
+            return self.finished(response, secure, head);
         }
         let json = request.wants_json();
         // Only worth keeping if something will look at a failure.
@@ -310,7 +327,8 @@ fn invalid(message: &str, problems: &Invalid, json: bool) -> Response {
     Response::text(format!("400 {message}\n{problems}")).with_status(status)
 }
 
-pub(crate) fn document(status: u16, message: &str, json: bool) -> Response {
+/// The body of an error: JSON for a client that asked for it, text otherwise.
+pub fn document(status: u16, message: &str, json: bool) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let title = status.canonical_reason().unwrap_or("Error");
     if json {

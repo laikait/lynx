@@ -668,6 +668,28 @@ Differences from LPHP:
 - A setting of the wrong type or an unusable header stops the boot. LPHP ignores it.
 - The headers are added by the HTTP layer after the `response.instance` filters, not by a filter. A module changes one by setting it on its response, or through configuration.
 
+### Maintenance mode
+
+`down` answers every web request with a 503 until `up`; the console, queue workers and the scheduler keep running. The state is one file, `system/runtime/maintenance.json` (not committed), which a running server looks at at most once a second, so `down` and `up` take effect within that on every process of the machine. A server on another machine needs its own `down`: the file is per machine, as the scheduler's locks are.
+
+```text
+down --retry=120 --message="Back at 14:00" --allow=10.0.0.0/8,203.0.113.7 --secret=<16 or more characters>
+up
+```
+
+- The 503 carries `Retry-After` (`--retry`, 60 seconds by default; 0 sends none), the message, and the security headers. A client that asked for JSON gets JSON. Files under `/assets` are still served, so the page keeps its stylesheet; nothing else is, not even a path that does not exist.
+- **`--allow`** lists addresses and CIDR blocks that are served as usual. The address is the client's as `http.trusted_proxies` works it out, so a client cannot claim one. `0.0.0.0/0` and entries that are not addresses are refused.
+- **`--secret`** makes `/?lynx_bypass=<secret>` a way in: the browser is redirected to the same URL without the secret, with a `lynx_maintenance` cookie. The cookie is a hash of the start of this window and of the secret's hash, so it reveals nothing and stops working after `up` and a later `down`. The secret is a password anybody can try against the 503 page, so it has to be 16 or more characters (`security:key` prints one), and an address gets ten wrong guesses per 15 minutes, after which even the right secret is refused. The file holds the secret's SHA-256, not the secret.
+- A file that cannot be read means down, not up: someone ran `down`, and failing open would put a half-migrated site in front of visitors. An entry in it that cannot be read is left out of the allow list, not trusted.
+- `serve` says on start that maintenance mode is on.
+
+Differences from LPHP:
+
+- The cookie is `Secure` unless `session.cookie.secure` is false, as the session's is; LPHP follows the request's scheme.
+- A running server looks at the file every second, where LPHP checks it on every request. A `down` is seen by other processes within a second.
+- The bypass redirect is a 303, and the 503 page is the framework's plain document, not a template.
+- The counts of wrong guesses are kept in the process, not in the shared rate-limit store.
+
 ### Request limits and route replacement
 
 The server reads a request body before it routes the request, so bodies are bounded there: `http.max_body_bytes` (1 MiB) each, past it a 413, and `http.max_buffered_bytes` (128 MiB) for all requests in progress, past it a 503. Slow clients can use up the second for as long as `http.request_timeout` allows; it bounds memory, not who gets it.
@@ -853,7 +875,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, signed URLs, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
-| HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, storage disks such as S3, byte ranges, maintenance mode, request id headers |
+| HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, storage disks such as S3, byte ranges, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
