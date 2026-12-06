@@ -101,6 +101,35 @@ impl Config {
         self.get(key).and_then(Value::as_u64).unwrap_or(default)
     }
 
+    /// `app.base_path`: where under its host the application is served, such as
+    /// `/shop`. Empty when it is served from the root. One leading `/`, no
+    /// trailing one, and names of letters, digits and `. _ ~ -` only: it is
+    /// printed into links and redirects, so nothing else is let in.
+    pub fn base_path(&self) -> Result<String> {
+        let Some(text) = self.str("app.base_path") else {
+            return match self.get("app.base_path") {
+                None => Ok(String::new()),
+                Some(_) => Err(Error::boot("app.base_path must be a string such as \"/shop\"")),
+            };
+        };
+        let path = text.trim().trim_end_matches('/');
+        if path.is_empty() {
+            return Ok(String::new());
+        }
+        let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-');
+        let good = path.len() <= 200
+            && path.starts_with('/')
+            && path[1..]
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != ".." && part.bytes().all(plain));
+        if !good {
+            return Err(Error::boot(
+                "app.base_path is a path such as \"/shop\": names of letters, digits and . _ ~ - between slashes",
+            ));
+        }
+        Ok(path.to_owned())
+    }
+
     pub fn strings(&self, key: &str) -> Vec<String> {
         self.get(key)
             .and_then(Value::as_array)

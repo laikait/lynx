@@ -179,6 +179,8 @@ pub struct Urls {
     named: HashMap<String, Vec<Part>>,
     // The site's own address, such as `https://example.com`.
     address: Option<String>,
+    // Where under its host the site is, such as `/shop`: before every path made here.
+    base: String,
 }
 
 enum Part {
@@ -216,7 +218,24 @@ impl Urls {
                 Some((route.name.clone()?, parts))
             })
             .collect();
-        Self { named, address: None }
+        Self {
+            named,
+            address: None,
+            base: String::new(),
+        }
+    }
+
+    /// Where under its host the site is served, `/shop` or nothing: put before
+    /// every path [`Urls::to`] makes. `Config::base_path` is what checks it.
+    pub fn under(mut self, base: &str) -> Self {
+        self.base = base.to_owned();
+        self
+    }
+
+    /// The path of a page of this application that is not a named route, such as
+    /// `/login` written out: with the base before it. Not for another site's.
+    pub fn path(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
     }
 
     /// Sets the site's address, which [`Urls::full`] puts before a path:
@@ -288,7 +307,7 @@ impl Urls {
             .filter(|(k, _)| !used.contains(k))
             .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
             .collect();
-        let path = format!("/{}", path.join("/"));
+        let path = format!("{}/{}", self.base, path.join("/"));
         Ok(match query.is_empty() {
             true => path,
             false => format!("{path}?{}", query.join("&")),

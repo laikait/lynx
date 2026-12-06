@@ -37,10 +37,25 @@ pub struct RequestInfo {
     pub path: Arc<str>,
 }
 
+/// Left in the context of every request when the application is served under a
+/// base path (`/shop`), for code that writes a path out by hand.
+#[derive(Debug, Clone)]
+pub struct BasePath(pub String);
+
+// The path without the base, if it begins with it as a whole name.
+fn inside(base: &str, path: &str) -> Option<String> {
+    let rest = path.strip_prefix(base)?;
+    match rest {
+        "" => Some("/".to_owned()),
+        _ if rest.starts_with('/') => Some(rest.to_owned()),
+        _ => None,
+    }
+}
+
 /// Left in the context when a browser's request for a page (a GET accepting
 /// HTML) fails, so that an `error.response` filter can act on where it was going.
 pub struct PageRequest {
-    /// The path, encoded, with its query string.
+    /// The path as the browser wrote it, base path included, encoded, with its query string.
     pub target: String,
 }
 
@@ -52,12 +67,12 @@ const PATH: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-fn page_request(request: &Request) -> Option<PageRequest> {
+fn page_request(request: &Request, base: &str) -> Option<PageRequest> {
     let accept = request.headers.get(ACCEPT)?.to_str().ok()?;
     if request.method != Method::GET || !accept.contains("text/html") {
         return None;
     }
-    let mut target = utf8_percent_encode(&request.path, PATH).to_string();
+    let mut target = format!("{base}{}", utf8_percent_encode(&request.path, PATH));
     if let Some(query) = &request.query {
         target.push('?');
         target.push_str(query);
@@ -82,6 +97,7 @@ pub struct HttpApp {
     proxies: TrustedProxies,
     headers: SecurityHeaders,
     files: Option<Files>,
+    base_path: String,
 }
 
 impl HttpApp {
@@ -95,7 +111,16 @@ impl HttpApp {
             proxies: TrustedProxies::default(),
             headers: SecurityHeaders::default(),
             files: None,
+            base_path: String::new(),
         }
+    }
+
+    /// Serves the application under `base` (`/shop`): a path that begins with it
+    /// is routed without it, and one that does not is routed as it is, for a proxy
+    /// that has taken the prefix off. Links the application makes carry it.
+    pub fn under(mut self, base: &str) -> Self {
+        self.base_path = base.to_owned();
+        self
     }
 
     pub fn guarded(mut self, guard: Guard) -> Self {
@@ -137,8 +162,14 @@ impl HttpApp {
     }
 
     /// Always produces a response: failures and panics become error documents.
-    pub async fn handle(&self, request: Request) -> Response {
+    pub async fn handle(&self, mut request: Request) -> Response {
         let ctx = request.ctx.clone();
+        if !self.base_path.is_empty() {
+            if let Some(inside) = inside(&self.base_path, &request.path) {
+                request.path = inside;
+            }
+            ctx.insert(BasePath(self.base_path.clone()));
+        }
         let mut secure = false;
         if let Some(peer) = request.peer {
             ctx.set_client_ip(self.proxies.client(peer, &request.headers));
@@ -172,7 +203,7 @@ impl HttpApp {
         let page = self
             .filters
             .has(ERROR_RESPONSE)
-            .then(|| page_request(&request))
+            .then(|| page_request(&request, &self.base_path))
             .flatten();
 
         let outcome = AssertUnwindSafe(self.run(request)).catch_unwind().await;

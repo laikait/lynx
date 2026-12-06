@@ -39,6 +39,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1113,6 +1115,7 @@ dependencies = [
  "lynx-core",
  "lynx-database",
  "lynx-http",
+ "lynx-log",
  "lynx-mail",
  "lynx-migration",
  "lynx-module",
@@ -1129,7 +1132,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1256,6 +1258,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lynx-log"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "lynx-core",
+ "lynx-database",
+ "lynx-migration",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "lynx-mail"
 version = "0.1.0"
 dependencies = [
@@ -1292,6 +1308,7 @@ dependencies = [
  "lynx-core",
  "lynx-database",
  "lynx-http",
+ "lynx-log",
  "lynx-mail",
  "lynx-migration",
  "lynx-queue",

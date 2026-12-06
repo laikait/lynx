@@ -228,7 +228,12 @@ impl Maintenance {
             .unwrap_or_default();
         // One leading "/", whatever the path began with: "//evil" and "/\evil" are
         // both read by browsers as a link to another host.
-        let path = format!("/{}", request.path.trim_start_matches(['/', '\\']));
+        let base = request.ctx.get::<lynx_http::BasePath>().map(|base| base.0.clone());
+        let path = format!(
+            "{}/{}",
+            base.unwrap_or_default(),
+            request.path.trim_start_matches(['/', '\\'])
+        );
         let mut location = utf8_percent_encode(&path, PATH).to_string();
         if !rest.is_empty() {
             let mut query = form_urlencoded::Serializer::new(String::new());

@@ -151,8 +151,11 @@ impl Assets {
                 .as_u64()
                 .ok_or_else(|| Error::boot(format!("{key} must be a whole number"))),
         };
+        // Files are served by this application, under its base path, unless something
+        // else (a CDN) is said to serve them.
+        let own = config.base_path()?;
         let base = match config.get("assets.url") {
-            None => "",
+            None => own.as_str(),
             Some(url) => url.as_str().ok_or_else(|| Error::boot("assets.url must be a string"))?,
         };
         let compiled = |files: ModuleFiles| {

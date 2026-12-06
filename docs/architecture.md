@@ -712,6 +712,15 @@ On a `local` disk:
 
 A disk with `url` set can say where a browser fetches a file from (`disk.url(path)`). **This application does not serve a disk.** Without a `url`, files are private and only code reads them; serve them through a route that decides who may have which, or let a web server or CDN serve a folder.
 
+### Base path
+
+`app.base_path` (or `APP_BASE_PATH`) says where under its host the application is served, for one that shares a host: `base_path = "/shop"` for `https://example.com/shop/`. It is a path of letters, digits and `. _ ~ -` between slashes, and anything else stops the boot.
+
+- **Coming in:** a path that begins with the base, as a whole name, is routed without it (`/shop/notes` is `/notes`; `/shopping` is not under it). A path that does not begin with it is routed as it is, so a proxy may strip the prefix or pass it. If a route of your own is called `/shop/...` and the proxy strips the prefix, that path is ambiguous: change one of them.
+- **Going out:** `Urls::to` and `Urls::full`, so `url("name")` in templates, put the base in front. So do asset URLs, unless `assets.url` names another origin (a CDN), and the login redirect of a protected page, whose `next` is the address the browser used, base included. Code that writes a path of its own by hand uses `urls.path("/login")`, or `BasePath` from the request context in a filter. `Response::redirect` is not changed: it can lead anywhere.
+- **Cookies** stay on `Path=/`, which the `__Host-` prefix of the session and CSRF cookies demands. Two applications under different prefixes of one host therefore see each other's cookies: give them different `session.cookie.name`s. The CSRF cookie's name is fixed, so two applications that sign tokens with different keys would overwrite each other's token on the same host: for those, use different hosts.
+- **Not supported:** `X-Forwarded-Prefix`. A proxy cannot change the base from one request to the next, so it is a setting, not a header.
+
 ### Request limits and route replacement
 
 The server reads a request body before it routes the request, so bodies are bounded there: `http.max_body_bytes` (1 MiB) each, past it a 413, and `http.max_buffered_bytes` (128 MiB) for all requests in progress, past it a 503. Slow clients can use up the second for as long as `http.request_timeout` allows; it bounds memory, not who gets it.
@@ -898,7 +907,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, signed URLs, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
-| HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, byte ranges, request id headers |
+| HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges, request id headers |
 | Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |

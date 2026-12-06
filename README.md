@@ -208,6 +208,8 @@ To change something the web must not see half done, run `down --retry=120 --mess
 
 Files are kept on a named disk, so that code says where in a file and `config/storage.toml` says which folder: `storage.default_disk()?.put("reports/may.csv", bytes).await?`, or `UploadPolicy::images().store_on(&file, &disk, "avatars")` for an upload. `local` keeps them in a folder below `storage/` that no path can leave, `memory` is for tests, and S3 is not built. See [Storage disks](docs/architecture.md#storage-disks).
 
+To serve the application under a prefix of a host it shares, set `app.base_path = "/shop"` (or `APP_BASE_PATH`): links, redirects and asset URLs carry it, and a request is routed with or without it, so a proxy may strip the prefix or leave it. See [Base path](docs/architecture.md#base-path).
+
 Work that runs at set times is declared with `m.schedules(..)`, as a command, a job or a function with a cron expression or `daily_at("03:00")` and the like. Have one cron line or timer call `schedule:run` every minute, and see `schedule:list` for what is due when. See [Scheduler](docs/architecture.md#scheduler).
 
 A client slow to read a response is disconnected. It has `write_timeout` seconds (30) from when the server first has to wait, plus the time the response takes at `min_write_rate` bytes a second (8192).

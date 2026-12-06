@@ -393,7 +393,7 @@ async fn notes_are_read_by_anyone_and_added_only_after_logging_in() {
     let page = browser.get(&booted, "/notes").await;
     assert_eq!(page.status, StatusCode::OK);
     assert!(!body(&page).contains("<form"), "{}", body(&page));
-    assert!(body(&page).contains("href=\"/login?next=/notes\""));
+    assert!(body(&page).contains("href=\"/login?next=%2Fnotes\""));
     // With a good CSRF token, so that it is the login that is missing.
     browser.get(&booted, "/login").await;
     let refused = browser.post(&booted, "/notes", "title=Uninvited").await;

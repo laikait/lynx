@@ -521,7 +521,11 @@ pub fn module(m: &mut ModuleContext) {
             match ctx.get::<PageRequest>() {
                 Some(page) if response.status == StatusCode::UNAUTHORIZED => {
                     let next: String = form_urlencoded::byte_serialize(page.target.as_bytes()).collect();
-                    Response::redirect(&format!("{LOGIN_PATH}?next={next}"))
+                    let base = ctx
+                        .get::<lynx::BasePath>()
+                        .map(|base| base.0.clone())
+                        .unwrap_or_default();
+                    Response::redirect(&format!("{base}{LOGIN_PATH}?next={next}"))
                 }
                 _ => Ok(response),
             }

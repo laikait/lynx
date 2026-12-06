@@ -1,0 +1,52 @@
+# Where what the application says about itself is written. Code logs with the
+# `tracing` macros; this file decides what happens to it.
+#
+# Fields named like a secret (password, token, secret, authorization, cookie,
+# api_key, ...) are never written, long values are cut, and a line break in a
+# message is written as \n, so that nothing logged can pass for a line of its own.
+# An event's channel is its `target:` when that is a plain name
+# (`tracing::info!(target: "audit", ...)`), and `app` otherwise.
+
+# error, warn, info, debug or trace: this and anything more serious is written.
+# LOG_LEVEL overrides it. Without it: debug while app.env is not "production",
+# info in production.
+# level = "info"
+
+# Any of "stderr", "file" and "database".
+#   stderr    standard error: a terminal, a container or a service manager takes it.
+#   file      one file a day, <prefix>-<date>.log by UTC, in logging.file.path.
+#   database  the logs table (run `migrate`), written in batches by a task of
+#             its own, so that no request waits for it. If the queue is full a
+#             record is dropped, and counted.
+# A writer that fails five times in a row is stopped; `log:status` says so.
+writers = ["stderr"]
+
+# "text" (2026-12-06T10:00:00Z info [app] message key="value") or "json", one
+# object a line, for stderr and file.
+format = "text"
+
+# More field names to hide, besides the built-in ones. A name that contains one
+# of these, in any case, is hidden.
+# redact = ["ssn", "iban"]
+
+# A writer may ask for less than the whole, never for more.
+# [stderr]
+# level = "warn"
+
+[file]
+# Where the files go. A relative path is below the application's storage/
+# folder; the default is storage/logs.
+# path = "logs"
+prefix = "app"
+# Files older than this many days are deleted, as a new day's is opened and by
+# `log:prune`. 0 keeps all.
+retention_days = 14
+# level = "info"
+
+[database]
+# The connection holding the logs table, if not the default one.
+# connection = "default"
+retention_days = 30
+# How many records may wait to be written.
+# queue = 10000
+# level = "warn"

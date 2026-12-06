@@ -11,7 +11,7 @@
 <button>Add note</button>
 </form>
 {% else %}
-<p><a href="/login?next=/notes">Log in</a> to add a note.</p>
+<p><a href="{{ url("login", next=url("notes.index")) }}">Log in</a> to add a note.</p>
 {% endif %}
 <ul class="notes">
 {% for note in notes.items %}

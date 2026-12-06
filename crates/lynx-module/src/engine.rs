@@ -156,6 +156,11 @@ impl Engine {
             },
             Owned {
                 module: ENGINE,
+                name: lynx_log::MIGRATION_NAME,
+                item: lynx_log::MIGRATION,
+            },
+            Owned {
+                module: ENGINE,
                 name: lynx_queue::MIGRATION_NAME,
                 item: lynx_queue::MIGRATION,
             },
@@ -317,7 +322,8 @@ impl Engine {
             embedded_templates,
             slots,
         )?;
-        let mut urls = Urls::new(&routes);
+        let base_path = config.base_path()?;
+        let mut urls = Urls::new(&routes).under(&base_path);
         if let Some(address) = config.str("app.url").filter(|a| !a.is_empty()) {
             urls = urls.at(address)?;
         }
@@ -461,7 +467,7 @@ impl Engine {
         info.extend(inactive);
 
         let auth = services.get::<Auth>()?;
-        let mut http = HttpApp::new(router, hooks, filters);
+        let mut http = HttpApp::new(router, hooks, filters).under(&base_path);
         if let Some(maintenance) = maintenance {
             http = http.intercepting(Box::new(move |request| maintenance.intercept(request)));
         }

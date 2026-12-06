@@ -20,10 +20,11 @@ pub use lynx_database::{
     reseal, store,
 };
 pub use lynx_http::{
-    Bearer, Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp, PageRequest, REQUEST_FAILED,
-    REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestInfo, Response, SameSite, ServerOptions,
-    UploadedFile, serve,
+    BasePath, Bearer, Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp, PageRequest,
+    REQUEST_FAILED, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestInfo, Response, SameSite,
+    ServerOptions, UploadedFile, serve,
 };
+pub use lynx_log::{LogLayer, LogSettings, Logs, Record as LogRecord, Writer as LogWriter};
 pub use lynx_mail::{MAIL_MESSAGE, MAIL_SENT, Mail, Mailer, Outgoing, Sent};
 pub use lynx_migration::{Migration, Migrator, Owned, Seeder, seed};
 pub use lynx_module::{Booted, Embedded, Engine, ModuleContext};
@@ -45,5 +46,6 @@ pub use lynx_storage::{Disk, Driver, LocalDriver, MAX_LISTED, MemoryDriver, Stor
 pub use lynx_template::Views;
 pub use lynx_webhook::{Delivery, Webhooks, standard_signature};
 pub use run::run;
+pub use tracing;
 
 pub use http::{Method, StatusCode, header};

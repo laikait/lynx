@@ -4,3 +4,10 @@
 # The site's address as visitors type it, for links that leave a page, such as those in
 # mail. APP_URL overrides it. Without it there is no "Forgot your password?".
 # url = "https://example.com"
+
+# Where under its host the application is served, when it shares the host with
+# others: "/shop" for https://example.com/shop/. Links, redirects and asset URLs
+# the application makes begin with it, and a request whose path begins with it is
+# routed without it. A path that does not begin with it is routed as it is, so a
+# proxy may take the prefix off or leave it. APP_BASE_PATH overrides it.
+# base_path = "/shop"

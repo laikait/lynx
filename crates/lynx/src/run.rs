@@ -12,6 +12,7 @@ use lynx_console::{Commands, Input};
 use lynx_core::{Config, Error, RequestContext, Result, Services};
 use lynx_database::{Connections, Database};
 use lynx_http::{HttpApp, ServerOptions};
+use lynx_log::{LogSettings, Logs, Record};
 use lynx_mail::{Mail, Mailer};
 use lynx_migration::{Migrator, seed};
 use lynx_module::{Booted, Engine};
@@ -26,11 +27,12 @@ const ENGINE: &str = "Engine";
 
 /// Loads `config/`, boots the modules `install` adds, and runs one command.
 /// `LYNX_DATABASE_URL` overrides the default connection, `APP_ENV` overrides
-/// `app.env`, `APP_URL` `app.url`, `APP_KEY` overrides `security.key`, `APP_PREVIOUS_KEYS` (comma separated)
+/// `app.env`, `APP_URL` `app.url`, `APP_BASE_PATH` `app.base_path`, `APP_KEY` overrides `security.key`, `APP_PREVIOUS_KEYS` (comma separated)
 /// `security.previous_keys`, `MAIL_PASSWORD` `mail.smtp.password`, `QUEUE_STORE`
 /// `queue.store` and `CACHE_STORE` `cache.store`.
 pub fn run(base: impl AsRef<Path>, install: impl FnOnce(Engine) -> Engine) -> ExitCode {
-    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
+    // Until the settings are read, errors go to standard error as text.
+    let logs = Logs::install();
     let base = base.as_ref().to_owned();
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -42,18 +44,21 @@ pub fn run(base: impl AsRef<Path>, install: impl FnOnce(Engine) -> Engine) -> Ex
         }
     };
     let status = runtime.block_on(async {
-        match start(&base, install) {
+        let status = match start(&base, install, &logs) {
             Ok((commands, services)) => commands.dispatch(&args, services).await,
             Err(error) => {
                 eprintln!("{error}");
                 lynx_console::FAILURE
             }
-        }
+        };
+        // What the database writer still holds is written before the process ends.
+        logs.shutdown().await;
+        status
     });
     ExitCode::from(u8::try_from(status).unwrap_or(1))
 }
 
-fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Arc<Commands>, Services)> {
+fn start(base: &Path, install: impl FnOnce(Engine) -> Engine, logs: &Logs) -> Result<(Arc<Commands>, Services)> {
     let mut config = Config::load(&base.join("config"))?;
     if let Ok(url) = std::env::var("LYNX_DATABASE_URL") {
         let name = config.str("database.default").unwrap_or("default").to_owned();
@@ -64,6 +69,9 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Arc<Com
     }
     if let Ok(url) = std::env::var("APP_URL") {
         config.set("app.url", url);
+    }
+    if let Ok(path) = std::env::var("APP_BASE_PATH") {
+        config.set("app.base_path", path);
     }
     if let Ok(key) = std::env::var("APP_KEY") {
         config.set("security.key", key);
@@ -81,13 +89,18 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine) -> Result<(Arc<Com
     if let Ok(store) = std::env::var("CACHE_STORE") {
         config.set("cache.store", store);
     }
+    if let Ok(level) = std::env::var("LOG_LEVEL") {
+        config.set("logging.level", level);
+    }
+    logs.configure(&LogSettings::from_config(&config, Some(&base.join("storage")))?);
     let engine = Engine::new(config, base.join("templates"))
         .public(base.join("public/assets"))
         .runtime(base.join("system/runtime"))
         .storage(base.join("storage"));
     let booted = install(engine).boot()?;
     let services = booted.services.clone();
-    let mut commands = with_builtins(booted, base)?;
+    logs.attach_database(services.get::<Connections>()?)?;
+    let mut commands = with_builtins(booted, base, logs)?;
     // `schedule:run` runs commands, this one's siblings, so it is handed them
     // once they are all there.
     let all: Arc<OnceLock<Weak<Commands>>> = Arc::default();
@@ -139,7 +152,7 @@ fn require_signing(config: &Config, csrf: &Csrf) -> Result<()> {
     Ok(())
 }
 
-fn with_builtins(booted: Booted, base: &Path) -> Result<Commands> {
+fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
     let Booted {
         http,
         mut commands,
@@ -277,6 +290,59 @@ fn with_builtins(booted: Booted, base: &Path) -> Result<Commands> {
             Ok(())
         })?
         .describe("Delete expired entries from the cache.");
+
+    let status_logs = logs.clone();
+    commands
+        .add("log:status", ENGINE, move |input: Input| {
+            let logs = status_logs.clone();
+            async move {
+                let before = logs.status();
+                println!("level   {} and above", before.level.as_str().to_ascii_lowercase());
+                for (writer, working) in &before.writers {
+                    println!("writer  {writer}{}", if *working { "" } else { "  STOPPED" });
+                }
+                if input.flag("write") {
+                    // Through the real writers, at a level they all take.
+                    logs.record(
+                        Record::new(before.level, "app", "log:status test record").field("written_by", "console"),
+                    );
+                    logs.flush().await;
+                }
+                let after = logs.status();
+                if input.flag("write") {
+                    let reached = after.written > before.written;
+                    println!(
+                        "test    {}",
+                        if reached {
+                            "written"
+                        } else {
+                            "NOT WRITTEN: no writer took it"
+                        }
+                    );
+                }
+                for failure in &after.failures {
+                    println!("failure {failure}");
+                }
+                let healthy = after.failures.is_empty() && after.writers.iter().all(|(_, working)| *working);
+                match healthy && (!input.flag("write") || after.written > before.written) {
+                    true => Ok(()),
+                    false => Err(Error::internal("logging is not working as it should")),
+                }
+            }
+        })?
+        .flag("write", None)
+        .describe("Say where logs go, and with --write send a record through to prove it.");
+    let prune_logs = logs.clone();
+    commands
+        .add("log:prune", ENGINE, move |_: Input| {
+            let logs = prune_logs.clone();
+            async move {
+                let (files, rows) = logs.prune().await?;
+                println!("{files} log file(s) and {rows} log row(s) deleted");
+                Ok(())
+            }
+        })?
+        .describe("Delete log files and rows older than logging.*.retention_days.");
 
     commands
         .add(
@@ -765,7 +831,11 @@ mod tests {
             });
         }
         let boot = |declare| {
-            let started = start(Path::new("no-such-directory"), |e| e.module("Probe", declare));
+            let started = start(
+                Path::new("no-such-directory"),
+                |e| e.module("Probe", declare),
+                &Logs::new(),
+            );
             started.map(drop).map_err(|e| e.to_string())
         };
 
