@@ -1,15 +1,19 @@
 //! Small tools that keep a multi-step change honest: an audit trail that commits
-//! or rolls back with the change it describes, and a webhook inbox that hands each
-//! delivery to the queue exactly once. As in LPHP.
+//! or rolls back with the change it describes, a webhook inbox that hands each
+//! delivery to the queue exactly once, and CSV imports that run in the background,
+//! reject bad rows into a report and carry on after a retry. As in LPHP.
 //!
 //! Optimistic locking is `Model::VERSION` in `lynx-database`; claiming a key once
 //! is `Transaction::insert_unique` there; pushing a job inside a transaction is
 //! `Queue::push_in`.
 
 mod audit;
+mod csv;
+mod imports;
 mod inbox;
 
 pub use audit::{Audit, Change, Entry};
+pub use imports::{Import, ImportSettings, Imports, RowHandler, RunImport, Status as ImportStatus};
 pub use inbox::Inbox;
 
 use lynx_migration::Migration;
@@ -30,6 +34,7 @@ pub const MIGRATION: Migration = Migration::new(|tables| {
         t.text("after_data");
         t.index(&["entity", "entity_id", "occurred_at"]);
     });
+    imports::migrate(tables);
     tables.create(inbox::TABLE, |t| {
         t.string("id").unique();
         t.string("source");
@@ -37,6 +42,7 @@ pub const MIGRATION: Migration = Migration::new(|tables| {
     });
 })
 .reversible(|tables| {
+    imports::unmigrate(tables);
     tables.drop(inbox::TABLE);
     tables.drop(audit::TABLE);
 });

@@ -1517,6 +1517,8 @@ dependencies = [
  "lynx-log",
  "lynx-migration",
  "lynx-queue",
+ "lynx-schema",
+ "lynx-storage",
  "lynx-webhook",
  "serde",
  "serde_json",

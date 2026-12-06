@@ -434,9 +434,27 @@ impl Engine {
         let mut jobs = vec![Handler::new(ENGINE, |mail: Mail, mailer: Arc<Mailer>| async move {
             mailer.send(&RequestContext::new(), mail).await.map(drop)
         })];
+        jobs.push(Handler::new(
+            ENGINE,
+            |job: lynx_workflow::RunImport, imports: Arc<lynx_workflow::Imports>| async move {
+                imports.run(job.import).await
+            },
+        ));
+        let mut imports = Vec::new();
         for context in &mut contexts {
             jobs.append(&mut context.jobs);
+            imports.append(&mut context.imports);
         }
+        let import_settings = lynx_workflow::ImportSettings::from_config(&config);
+        builder.singleton(move |b| {
+            lynx_workflow::Imports::new(
+                imports,
+                import_settings,
+                b.get::<Connections>()?,
+                b.get::<lynx_storage::Storage>()?,
+                b.get::<Queue>()?,
+            )
+        });
 
         let mut schedules = Vec::new();
         for context in &mut contexts {

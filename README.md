@@ -222,6 +222,8 @@ A payment that the client sends twice after a timeout should run once: mark the 
 
 A change that spans steps can leave an audit trail in its own transaction (`audit.record(&mut tx, AuditChange::new(..))`), and a webhook can be handed to the queue exactly once with `inbox.accept(&ctx, &delivery, &job)`. See [Audit history and the webhook inbox](docs/architecture.md#audit-history-and-the-webhook-inbox).
 
+A CSV file on a storage disk can be imported in the background: each row is checked against a schema and written in its own transaction, rejected rows go to a downloadable report, and a retry carries on after the last row done (`imports.start(&ctx, "people", "uploads", "people.csv")`). See [CSV imports](docs/architecture.md#csv-imports).
+
 Work that runs at set times is declared with `m.schedules(..)`, as a command, a job or a function with a cron expression or `daily_at("03:00")` and the like. Have one cron line or timer call `schedule:run` every minute, and see `schedule:list` for what is due when. See [Scheduler](docs/architecture.md#scheduler).
 
 A client slow to read a response is disconnected. It has `write_timeout` seconds (30) from when the server first has to wait, plus the time the response takes at `min_write_rate` bytes a second (8192).

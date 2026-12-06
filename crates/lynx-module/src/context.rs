@@ -70,6 +70,7 @@ pub struct ModuleContext {
     pub(crate) routes: Routes,
     pub(crate) commands: CommandDeclarations,
     pub(crate) jobs: Vec<Handler>,
+    pub(crate) imports: Vec<lynx_workflow::Import>,
     pub(crate) schedules: ScheduleDeclarations,
     pub(crate) slots: Vec<SlotDeclaration>,
     pub(crate) hooks: HookDeclarations,
@@ -93,6 +94,7 @@ impl ModuleContext {
             routes: Vec::new(),
             commands: Vec::new(),
             jobs: Vec::new(),
+            imports: Vec::new(),
             schedules: Vec::new(),
             slots: Vec::new(),
             hooks: Vec::new(),
@@ -177,6 +179,13 @@ impl ModuleContext {
     /// any services as `Arc<Service>`; an error means try again later.
     pub fn job<J: Job, Args>(&mut self, handler: impl Inject<J, Result<()>, Args>) -> &mut Self {
         self.jobs.push(Handler::new(self.id, handler));
+        self
+    }
+
+    /// Declares a kind of CSV import this module can run. Start one with
+    /// `Imports::start`; see `lynx_workflow::Import`.
+    pub fn import(&mut self, import: lynx_workflow::Import) -> &mut Self {
+        self.imports.push(import);
         self
     }
 

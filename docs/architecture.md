@@ -243,7 +243,7 @@ LPHP's documentation reports 1.7 ms to bootstrap and boot every module, on its a
 
 ## 7. Scope the plan does not list
 
-LPHP also has: model and repository layer, schema validation, MCP server, OpenAPI, webhooks, rate limiting, CSRF, two-factor and social login, CSV imports, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
+LPHP also has: model and repository layer, schema validation, MCP server, OpenAPI, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
 
 Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update in particular does not carry over to a compiled application in its current form.
 
@@ -813,6 +813,28 @@ Two more tools for changes that take several steps, as in LPHP.
 **Webhook inbox.** `Webhooks::receive` remembers deliveries in the cache, which can lose them. `inbox.accept(&ctx, &delivery, &job)` takes a delivery from `Webhooks::verify` and, in one transaction, claims its key in `webhook_inbox` and writes the job to the queue (`push_in`). It returns `true` for a new delivery and `false` for a duplicate, which should be answered 200. A crash leaves neither a claim without a job nor a job without a claim. Under the `sync` queue the claim is committed, the job runs, and if it fails the claim is let go so the sender's retry is a new delivery. Old rows can be deleted by age (`received_at`) once the sender has stopped retrying.
 
 `Transaction::insert_unique(table, row)` is the building block: it inserts behind a savepoint and returns `false` for a duplicate key, leaving the transaction usable (PostgreSQL otherwise refuses every statement after a failed one).
+
+### CSV imports
+
+A module declares a kind of import, and any code can start one on a file that sits on a storage disk:
+
+```rust
+m.import(Import::new("people", schema, |row, tx| Box::pin(async move {
+    Query::table("people").insert(tx, vec![("name", row["name"].as_str().unwrap_or_default().into())]).await.map(drop)
+})));
+
+let id = imports.start(&ctx, "people", "uploads", "people.csv").await?;
+imports.status(id).await?;   // state, total, processed, accepted, rejected
+imports.report(id).await?;   // the rejected rows, as a CSV
+```
+
+`start` reads the file once and refuses what no row could fix, with a 422 safe to show: not UTF-8, quoting that never closes, an empty header name, a header name twice, a required column of the schema missing, or a file over `imports.max_mb` (100). It then records the import with a fingerprint of the file and pushes the job `workflow.import`. A queue of `sync` runs it before `start` returns.
+
+The job reads each row from the first one not yet done, builds a form from the header and the cells (a blank cell is absent, columns the schema does not name are ignored), and checks it with the schema. A row that fails the schema, or that the handler refuses with `Error::Invalid` or a duplicate (a unique key), is written to `csv_import_rejections` with its line and the reason, and the import goes on. Anything else the handler returns stops the import with an error, which the queue retries.
+
+Each row is committed in its own transaction together with the progress counters, and what the handler wrote for a refused row is rolled back to a savepoint. A retry therefore continues after the last committed row and never imports one twice. It first checks the file's fingerprint: if the file was replaced, the import is marked `failed` ("The file changed after the import started") and not retried, because the rows done could no longer be told. The handler's transaction and the progress tables use `imports.connection` (the default connection if unset).
+
+The report has the columns `line`, `problem`, then the file's own header, so the sender can fix the rows and send them again. A cell that starts with `=`, `+`, `-` or `@` and is not a number is written with a leading `'`, because a spreadsheet would run it as a formula. The `error` of a failed import says only that it stopped on an error; the cause is in the log. Nothing deletes finished imports or their rejections, and the file stays on its disk until you delete it.
 
 ### Idempotency
 

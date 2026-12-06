@@ -320,6 +320,15 @@ impl Schema {
         self
     }
 
+    /// The names of the fields that have to be there: not optional, and with no default.
+    pub fn required(&self) -> Vec<&str> {
+        self.fields
+            .iter()
+            .filter(|f| f.required && f.default.is_none())
+            .map(|f| f.name.as_str())
+            .collect()
+    }
+
     /// The data converted and cleaned, or everything wrong with it.
     pub fn validate(&self, data: &Value) -> Result<Value, Invalid> {
         let mut problems = Invalid::default();
