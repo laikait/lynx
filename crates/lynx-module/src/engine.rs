@@ -15,9 +15,7 @@ use lynx_migration::{Migration, Owned, Seeder};
 use lynx_queue::{Handler, Queue, QueueSettings};
 use lynx_routing::{Router, Urls};
 use lynx_schedule::{ScheduleCollector, ScheduleSettings, Scheduler};
-use lynx_security::{
-    Csrf, CsrfExempt, Encrypter, KnownDevices, Maintenance, RateLimiter, SignedUrls, client_key,
-};
+use lynx_security::{Csrf, CsrfExempt, Encrypter, KnownDevices, Maintenance, RateLimiter, SignedUrls, client_key};
 use lynx_session::Sessions;
 use lynx_template::{Slots, Views};
 

@@ -36,12 +36,20 @@ fn a_link_signed_here_is_accepted_and_one_changed_is_not() {
         url.replace("news", "spam"),
         format!("{url}&admin=1"),
         url.replace("list=news&", ""),
-        format!("{}&signature={}", url.split("&signature=").next().unwrap(), "A".repeat(43)),
+        format!(
+            "{}&signature={}",
+            url.split("&signature=").next().unwrap(),
+            "A".repeat(43)
+        ),
     ] {
         assert_eq!(status(signed.verify(&request(&changed))), Some(403), "{changed}");
     }
     // No signature, an empty one, two.
-    for bad in ["/unsubscribe/7", "/unsubscribe/7?signature=", &format!("{url}&signature=x")] {
+    for bad in [
+        "/unsubscribe/7",
+        "/unsubscribe/7?signature=",
+        &format!("{url}&signature=x"),
+    ] {
         assert_eq!(status(signed.verify(&request(bad))), Some(403), "{bad}");
     }
 }
@@ -161,8 +169,13 @@ fn a_link_to_a_route_comes_from_its_name() {
     let signed = service(&[("app.base_path", "/shop")]);
     let link = signed.to(&urls, "unsubscribe", &[("id", "7")], None).unwrap();
     assert!(link.starts_with("/shop/unsubscribe/7?signature="), "{link}");
-    let full = signed.full(&urls, "unsubscribe", &[("id", "7")], Some(Duration::from_secs(60))).unwrap();
-    assert!(full.starts_with("https://example.com/shop/unsubscribe/7?expires="), "{full}");
+    let full = signed
+        .full(&urls, "unsubscribe", &[("id", "7")], Some(Duration::from_secs(60)))
+        .unwrap();
+    assert!(
+        full.starts_with("https://example.com/shop/unsubscribe/7?expires="),
+        "{full}"
+    );
     assert!(
         signed
             .full(&Urls::new(&routes), "unsubscribe", &[("id", "7")], None)

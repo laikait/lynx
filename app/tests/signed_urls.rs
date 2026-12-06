@@ -29,7 +29,9 @@ fn boot(key: bool, base: Option<&str>) -> lynx::Result<Booted> {
         config.set("app.base_path", base);
     }
     let templates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../templates");
-    app::install(Engine::new(config, templates)).module("Probe", probe).boot()
+    app::install(Engine::new(config, templates))
+        .module("Probe", probe)
+        .boot()
 }
 
 fn get(target: &str) -> Request {
@@ -42,7 +44,9 @@ async fn a_signed_route_wants_the_link_it_was_given() {
     let signed = booted.services.get::<SignedUrls>().unwrap();
     let urls = booted.services.get::<Urls>().unwrap();
 
-    let link = signed.to(&urls, "unsubscribe", &[("id", "7")], Some(Duration::from_secs(600))).unwrap();
+    let link = signed
+        .to(&urls, "unsubscribe", &[("id", "7")], Some(Duration::from_secs(600)))
+        .unwrap();
     let response = booted.http.handle(get(&link)).await;
     assert_eq!(response.status, StatusCode::OK, "{link}");
     assert_eq!(response.body, "unsubscribed 7");

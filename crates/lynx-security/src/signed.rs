@@ -35,7 +35,12 @@ pub const SIGNATURE: &str = "signature";
 pub const EXPIRES: &str = "expires";
 
 const PURPOSE: &[u8] = b"signed-url\0";
-const PATH: &AsciiSet = &NON_ALPHANUMERIC.remove(b'/').remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+const PATH: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'/')
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 const MAX_URL: usize = 8192;
 
 /// The signed URL service. Settings are `security.key`, `security.previous_keys`
@@ -89,9 +94,10 @@ impl SignedUrls {
     /// `expires` when `expires_at` is given, and the `signature`. An `expires` or
     /// `signature` it already had is replaced. Fails without a key.
     pub fn sign(&self, url: &str, expires_at: Option<i64>) -> Result<String> {
-        let key = self.keys.first().ok_or_else(|| {
-            Error::internal("signed URLs need security.key; make one with security:key")
-        })?;
+        let key = self
+            .keys
+            .first()
+            .ok_or_else(|| Error::internal("signed URLs need security.key; make one with security:key"))?;
         if url.len() > MAX_URL || !url.starts_with('/') {
             return Err(Error::internal("a URL to sign is a path that begins with /"));
         }
@@ -108,7 +114,9 @@ impl SignedUrls {
             .map_err(|_| Error::internal("a URL to sign is not UTF-8"))?;
         let signature = self.signature(key, &decoded, &pairs);
         pairs.push((SIGNATURE.to_owned(), signature));
-        let query = form_urlencoded::Serializer::new(String::new()).extend_pairs(&pairs).finish();
+        let query = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&pairs)
+            .finish();
         Ok(format!("{path}?{query}"))
     }
 
@@ -120,13 +128,7 @@ impl SignedUrls {
 
     /// A signed link to the route called `name`, under the base path. `lifetime`
     /// is how long it works; `None` is for ever.
-    pub fn to(
-        &self,
-        urls: &Urls,
-        name: &str,
-        values: &[(&str, &str)],
-        lifetime: Option<Duration>,
-    ) -> Result<String> {
+    pub fn to(&self, urls: &Urls, name: &str, values: &[(&str, &str)], lifetime: Option<Duration>) -> Result<String> {
         let url = urls.to(name, values)?;
         match lifetime {
             Some(lifetime) => self.sign_for(&url, lifetime),
@@ -135,13 +137,7 @@ impl SignedUrls {
     }
 
     /// [`SignedUrls::to`] as a whole address, for a link in a mail. It needs `app.url`.
-    pub fn full(
-        &self,
-        urls: &Urls,
-        name: &str,
-        values: &[(&str, &str)],
-        lifetime: Option<Duration>,
-    ) -> Result<String> {
+    pub fn full(&self, urls: &Urls, name: &str, values: &[(&str, &str)], lifetime: Option<Duration>) -> Result<String> {
         let address = urls
             .address()
             .ok_or_else(|| Error::internal("a whole address needs app.url"))?;
@@ -170,9 +166,7 @@ impl SignedUrls {
                 false => pairs.push((name.into_owned(), value.into_owned())),
             }
         }
-        let given = given
-            .and_then(|text| ENCODING.decode(text).ok())
-            .ok_or_else(refused)?;
+        let given = given.and_then(|text| ENCODING.decode(text).ok()).ok_or_else(refused)?;
         let canonical = canonical(&request.path, &pairs);
         // Any of the keys, the one that matches is not told.
         let valid = self.keys.iter().any(|key| {
