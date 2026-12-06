@@ -243,7 +243,7 @@ LPHP's documentation reports 1.7 ms to bootstrap and boot every module, on its a
 
 ## 7. Scope the plan does not list
 
-LPHP also has: model and repository layer, schema validation, MCP server, OpenAPI, webhooks, rate limiting, CSRF, two-factor and social login, outbox, idempotency and optimistic locking, CSV imports, feature flags, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
+LPHP also has: model and repository layer, schema validation, MCP server, OpenAPI, webhooks, rate limiting, CSRF, two-factor and social login, idempotency and optimistic locking, CSV imports, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
 
 Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update in particular does not carry over to a compiled application in its current form.
 
@@ -802,6 +802,35 @@ The framework renders no language picker.
 
 Not built: a MaxMind database as a country source (the header is the only one), a `CountryResolver` to replace it, a language subdirectory such as `lang/admin/`, `setLocale` that is not per call (pass the language to `get`), numbers and dates in a locale's format, translations kept in the database, and right-to-left handling.
 
+### Feature flags
+
+`lynx-feature` follows LPHP: code switched on for some people before everyone, without a deployment in between. Flags are `config/features.toml`:
+
+```toml
+dark-mode = true
+old-search = false
+new-checkout = { roles = ["staff"], percent = 10 }
+```
+
+A flag is `true`, `false`, or a table of rules, **any one of which** switches it on:
+
+| Rule | On for |
+|---|---|
+| `accounts` | these identity ids |
+| `roles` | identities holding any of these roles, declared by a module or kept by the provider |
+| `percent` | that share of signed-in identities, 0 to 100 |
+
+**A percentage is stable.** Who is in is decided by a hash of the flag's name and the identity's id (SHA-256, the first four bytes, modulo 100: the number LPHP computes, so nobody changes sides in a move from it). The same person is in or out on every request and on every machine, raising the number only adds people, and two flags at 10% reach different tenths. A guest has no id to hash or to list, so a percentage and `accounts` never include guests; a role can (`Identity::guest()` has none, as guest roles are not built).
+
+**A flag nobody wrote is off.** Rules that do not parse (an unknown key, a `percent` of 120 or 10.5, a role given as a string, a name with a space) stop the boot, naming the flag and not what it held, so that a typo cannot quietly switch a feature off. So does a route behind a flag that is not in `features.toml`: add it as `false` to leave it off, or have the module that owns the route give it that default with `m.config`.
+
+- **On a route:** `r.get("/checkout/v2", handler).feature("new-checkout")` answers 404 while the flag is off for the caller. It is checked after the route's rate limit and before the login, so that a page that is switched off looks like no page at all, also to a guest. **The CSRF check comes first**, so an unsafe request without a token is a 403 even for a page that does not exist for it.
+- **In a template:** `{% if feature("new-checkout") %}…{% endif %}`. A template cannot wait for the lookup of who the request is, so when there are flags at all, every render first works them all out for the request (the identity is looked up once and kept) and gives the page a `features` table; `feature("x")` reads it, and a flag that is not there is off. Without flags nothing is looked up.
+- **In Rust:** take `Arc<Features>`: `features.active(&request.ctx, "new-checkout").await?` for the caller, `active_for(&ctx, name, &identity)` for somebody else, `all(&ctx)` for every flag. `feature:list` shows the flags and their rules.
+- **The last word** belongs to the filter `FEATURE_ACTIVE` (`feature.active`), which receives a `Feature { name, identity, active }` with what the rules said and returns it, changed or not: an override kept in a database, a switch for staff. It sees every answer, including that of a flag nobody wrote.
+
+Not built: flags that change while the application runs (they are read at boot, so a change is a restart, or a filter that reads a table), flags per tenant or per request, a flag's history, and guest roles to which a rule could apply.
+
 ### Request limits and route replacement
 
 The server reads a request body before it routes the request, so bodies are bounded there: `http.max_body_bytes` (1 MiB) each, past it a 413, and `http.max_buffered_bytes` (128 MiB) for all requests in progress, past it a 503. Slow clients can use up the second for as long as `http.request_timeout` allows; it bounds memory, not who gets it.
@@ -909,6 +938,8 @@ Pass an id and read the row when the job runs: it may have changed. Pushing a jo
 - `sync`, the default: the job runs inside `push`, and its error is the caller's. Nothing else is needed. A delay is ignored.
 - `database`: it waits in the `jobs` table, which `migrate` makes, until a worker takes it. `connection` names another database connection for the table.
 
+**Outbox.** `queue.push_in(&mut tx, &job)` (and `later_in` with a delay) writes the job as a row of the caller's transaction: it is queued if the transaction commits and never existed if it rolls back or is dropped. An order and its confirmation mail are saved together or not at all. The transaction must be on the queue's connection. Under `sync` nothing can wait for a commit, so it is refused; it needs `store = "database"`. `job.queued` is not announced, because the job is not queued until the commit.
+
 **Workers.** `queue:work` takes one job at a time from one queue (`--queue`, `default` unless said) until it is interrupted or sent `SIGTERM`, finishing the job in hand first. Run more processes to do more at once. `--max-jobs`, `--max-time` (seconds) and `--until-empty` bound a run, and it exits 1 if it gave up on a job. Any number of workers, on any number of machines, may share the table: a job is claimed by one `UPDATE` that only succeeds if it is still as it was read.
 
 **Failure.** A job that returns an error or panics is tried again after 5 s, then 10 s, doubling up to ten minutes. After `tries` attempts (3) it is kept as failed: `queue:failed` lists these, `--retry <id>` or `--retry-all` queues them again with their attempts reset, and `--forget <id>` deletes one. With the default 3 attempts, an outage of more than a few seconds puts jobs on that list, to be retried by hand. `queue:status` counts each queue.
@@ -929,7 +960,7 @@ Differences from LPHP:
 - The data is encrypted, where LPHP signs it.
 - The queue is a property of the job's type, not an argument of `push`.
 - The `jobs` table is made whichever store is set.
-- Not built: the transactional outbox, backoff jitter, a memory limit for workers, and `system:systemd:install`.
+- Not built: backoff jitter, a memory limit for workers, and `system:systemd:install`.
 
 ### Scheduler
 
@@ -994,7 +1025,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Console | "Did you mean", option and argument descriptions in help |
 | Mail | `sendmail`, transports for provider APIs, inline images |
 | HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; sending webhooks with retries |
-| Queue | Pushing a job inside a transaction (outbox), `file` and `memory` stores, backoff jitter, a worker memory limit |
+| Queue | `file` and `memory` stores, backoff jitter, a worker memory limit |
 | Scheduler | Conditions on a task (`when`), keeping what a task printed, `file` and `redis` lock stores, `--dry-run`, installing the cron line or timer |
 | Storage | An S3 driver, streaming a file in or out, signed temporary URLs (a disk's own; routes have `SignedUrls`), `storage:*` commands, serving a disk |
 | Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |

@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use lynx_core::{Cipher, Config, Error, HookKey, Hooks, RequestContext, Result, Services};
-use lynx_database::{Connections, Database};
+use lynx_database::{Connections, Database, Executor};
 
 pub use job::{Handler, Job};
 pub use store::{Count, Failed, MIGRATION, MIGRATION_NAME};
@@ -258,6 +258,35 @@ impl Queue {
         self.announce(JOB_QUEUED, ctx, &event(J::NAME, J::QUEUE, Some(id), 0))
             .await;
         Ok(())
+    }
+
+    /// [`Queue::push`] inside a transaction of the caller's: the job is a row of
+    /// that transaction, so it is queued if the transaction commits and never
+    /// existed if it rolls back. No job leaves for a mail that was not sent
+    /// because the order was not saved, and no order is saved without its mail.
+    ///
+    /// The transaction must be on the queue's connection (`queue.connection`, else
+    /// the default one). Nothing can wait for a commit under `sync`, so this
+    /// refuses there. `job.queued` is not announced: the job is not queued yet.
+    pub async fn push_in<J: Job>(&self, on: &mut dyn Executor, job: &J) -> Result<()> {
+        self.later_in(on, Duration::ZERO, job).await
+    }
+
+    /// [`Queue::push_in`], not before `delay` has passed after it commits.
+    pub async fn later_in<J: Job>(&self, on: &mut dyn Executor, delay: Duration, job: &J) -> Result<()> {
+        self.accepted(job)?;
+        if !self.settings.deferred {
+            return Err(Error::internal(
+                "a job pushed inside a transaction needs queue.store = \"database\": under sync it would run before the commit",
+            ));
+        }
+        let data = serde_json::to_string(job)
+            .map_err(|_| Error::internal(format!("the job \"{}\" cannot be written", J::NAME)))?;
+        let data = match &self.cipher {
+            Some(cipher) => cipher.seal(&data, &purpose(J::NAME))?,
+            None => data,
+        };
+        store::insert(on, J::QUEUE, J::NAME, data, delay).await.map(drop)
     }
 
     // What is read back is what a worker would be given.

@@ -4,7 +4,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lynx_core::{Error, Result};
-use lynx_database::{Aggregate, Database, Query, Value};
+use lynx_database::{Aggregate, Database, Executor, Query, Value};
 use lynx_migration::Migration;
 use serde::Deserialize;
 
@@ -85,7 +85,7 @@ fn reservation() -> Result<String> {
 }
 
 pub(crate) async fn insert(
-    database: &mut Database,
+    database: &mut dyn Executor,
     queue: &str,
     name: &str,
     payload: String,

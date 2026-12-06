@@ -198,7 +198,7 @@ Files sent by a form with `enctype="multipart/form-data"` are read with `request
 
 Mail is built with `Mail` and sent with the `Mailer` service. It is only logged until `config/mail.toml` says `transport = "smtp"`; give the password in `MAIL_PASSWORD` and check with `mail:test you@example.com`. See [Mail](docs/architecture.md#mail).
 
-Work that should not make a visitor wait is a job: a type holding its data, run by a handler a module declares with `m.job(..)` and pushed with `queue.push(&request.ctx, &job)`. A `Mail` is a job too. By default it runs at once; with `store = "database"` in `config/queue.toml`, run `migrate` and keep `queue:work` running. A failed job is tried again, then listed by `queue:failed`. See [Queue](docs/architecture.md#queue).
+Work that should not make a visitor wait is a job: a type holding its data, run by a handler a module declares with `m.job(..)` and pushed with `queue.push(&request.ctx, &job)`. A `Mail` is a job too. By default it runs at once; with `store = "database"` in `config/queue.toml`, run `migrate` and keep `queue:work` running. `queue.push_in(&mut tx, &job)` queues it inside a database transaction, so it exists only if the transaction commits. A failed job is tried again, then listed by `queue:failed`. See [Queue](docs/architecture.md#queue).
 
 Values worth keeping for a while go in the `Cache` service, and `cache.lock(..)` makes work run on one instance at a time. `config/cache.toml` keeps them in memory, in the database for every instance, or nowhere; `rate_limits = "shared"` counts rate limits in the database too. See [Cache](docs/architecture.md#cache).
 
@@ -215,6 +215,8 @@ Code logs with the `tracing` macros, and `config/logging.toml` says where it goe
 To make a link that only this application can have made, such as an unsubscribe link or a download good for ten minutes, add `.signed()` to the route and make the link with `SignedUrls`: a changed link is a 403 and an expired one a 410. See [Signed URLs](docs/architecture.md#signed-urls).
 
 Words that vary by language are messages in `lang/en.toml`, `lang/bn.toml` and so on (a module's are in its `Lang/` folder), written `{{ "home.title"|local }}` or `{{ "greeting"|local(name=user.name) }}` in a template. The files are the list of languages; a request gets the one in its `language` cookie, its country's, or its browser's, and `lang:check` shows what a language lacks. See [Translations](docs/architecture.md#translations).
+
+Code can be switched on for some people before everyone: put `new-checkout = { roles = ["staff"], percent = 10 }` in `config/features.toml`, then ask with `{% if feature("new-checkout") %}` in a template, `features.active(&ctx, "new-checkout")` in Rust, or `.feature("new-checkout")` on a route, which is a 404 while it is off. See [Feature flags](docs/architecture.md#feature-flags).
 
 Work that runs at set times is declared with `m.schedules(..)`, as a command, a job or a function with a cron expression or `daily_at("03:00")` and the like. Have one cron line or timer call `schedule:run` every minute, and see `schedule:list` for what is due when. See [Scheduler](docs/architecture.md#scheduler).
 

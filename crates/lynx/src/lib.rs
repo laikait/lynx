@@ -19,6 +19,7 @@ pub use lynx_database::{
     Model, Page, Query, Row, Table, Tables, Tracked, Transaction, Value, delete, find, group_by, index_by, load,
     reseal, store,
 };
+pub use lynx_feature::{FEATURE_ACTIVE, Feature, Features, Flag, Flags};
 pub use lynx_http::{
     BasePath, Bearer, Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp, PageRequest,
     REQUEST_FAILED, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestInfo, Response, SameSite,

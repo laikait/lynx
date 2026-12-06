@@ -282,3 +282,51 @@ fn two_jobs_of_one_name_or_an_unknown_store_stop_the_boot() {
     config.set("queue.store", "memory");
     assert!(Engine::new(config, "no-such-directory").boot().is_err());
 }
+
+#[tokio::test]
+async fn a_job_pushed_in_a_transaction_is_queued_only_if_it_commits() {
+    let booted = boot(&[("queue.store", "database")]).await;
+    let queue = queue(&booted);
+    let db = database(&booted);
+
+    // Rolled back: the job never existed.
+    let mut tx = db.begin().await.unwrap();
+    queue.push_in(&mut tx, &Say("lost".to_owned())).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(Query::table("jobs").count(&mut database(&booted)).await.unwrap(), 0);
+
+    // Dropped without a commit, as a failed request leaves it: the same.
+    let mut tx = db.begin().await.unwrap();
+    queue.push_in(&mut tx, &Say("dropped".to_owned())).await.unwrap();
+    drop(tx);
+    assert_eq!(Query::table("jobs").count(&mut database(&booted)).await.unwrap(), 0);
+
+    // Committed: it is there, delayed or not, and a worker runs it.
+    let mut tx = db.begin().await.unwrap();
+    queue.push_in(&mut tx, &Say("kept".to_owned())).await.unwrap();
+    queue
+        .later_in(&mut tx, Duration::from_secs(3600), &Say("later".to_owned()))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(Query::table("jobs").count(&mut database(&booted)).await.unwrap(), 2);
+    assert!(queue.run_next("default").await.unwrap().is_some());
+    assert!(queue.run_next("default").await.unwrap().is_none());
+    assert_eq!(said(&booted), ["kept"]);
+
+    // A job nobody declared is refused here, and so is one in a transaction.
+    let mut tx = db.begin().await.unwrap();
+    assert!(queue.push_in(&mut tx, &Unknown).await.is_err());
+}
+
+#[tokio::test]
+async fn under_sync_a_job_cannot_wait_for_a_commit_and_is_refused() {
+    let booted = boot(&[]).await;
+    let mut tx = database(&booted).begin().await.unwrap();
+    let error = queue(&booted)
+        .push_in(&mut tx, &Say("early".to_owned()))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("queue.store"), "{error}");
+    assert!(said(&booted).is_empty());
+}

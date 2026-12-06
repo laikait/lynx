@@ -11,6 +11,7 @@ use lynx_cache::Cache;
 use lynx_console::{Commands, Input};
 use lynx_core::{Config, Error, RequestContext, Result, Services};
 use lynx_database::{Connections, Database};
+use lynx_feature::{Features, Flag};
 use lynx_http::{HttpApp, ServerOptions};
 use lynx_i18n::Translator;
 use lynx_log::{LogSettings, Logs, Record};
@@ -401,6 +402,31 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
         .describe("End maintenance mode.");
 
     commands
+        .add("feature:list", ENGINE, |_: Input, features: Arc<Features>| async move {
+            let flags = features.flags();
+            if flags.is_empty() {
+                println!("No feature flags: add them to config/features.toml.");
+            }
+            for name in flags.names() {
+                let rule = match flags.get(name) {
+                    Some(Flag::On) => "on".to_owned(),
+                    Some(Flag::Rules {
+                        accounts,
+                        roles,
+                        percent,
+                    }) => format!(
+                        "{} accounts, roles [{}], {percent}% of signed-in users",
+                        accounts.len(),
+                        roles.join(", ")
+                    ),
+                    _ => "off".to_owned(),
+                };
+                println!("{name:<28} {rule}");
+            }
+            Ok(())
+        })?
+        .describe("Show the feature flags and who each is on for.");
+    commands
         .add(
             "lang:list",
             ENGINE,
@@ -469,12 +495,17 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
                     };
                     let exempt = if route.csrf { "" } else { "  (no CSRF check)" };
                     let signed = if route.signed { "  (signed link)" } else { "" };
+                    let flagged = route
+                        .feature
+                        .as_deref()
+                        .map(|f| format!("  (feature {f})"))
+                        .unwrap_or_default();
                     let limited = match &route.rate_limit {
                         Some(Ok(limit)) => format!("  ({} per {}s)", limit.attempts, limit.window.as_secs()),
                         _ => String::new(),
                     };
                     println!(
-                        "{:<7} {:<24} {:<14} {access:<7} {name}{exempt}{signed}{limited}",
+                        "{:<7} {:<24} {:<14} {access:<7} {name}{exempt}{signed}{flagged}{limited}",
                         route.method, route.path, route.module
                     );
                 }

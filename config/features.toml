@@ -1,0 +1,16 @@
+# Feature flags: code switched on for some people before everyone. A flag is
+# true, false, or rules, any ONE of which switches it on:
+#   accounts  identity ids
+#   roles     role names the identity holds
+#   percent   0-100 of signed-in identities, by a hash of the flag's name and the
+#             id: the same person stays in or out on every request and every
+#             machine, raising the number only adds people. A guest has no id, so
+#             a percentage never includes guests.
+# A flag nobody wrote is off. Use it in a template with {% if feature("name") %},
+# in Rust with `features.active(&ctx, "name").await?`, and on a route with
+# `.feature("name")`, which answers 404 while it is off. `feature:list` shows them.
+# A route behind a flag that is not here stops the boot.
+#
+# dark-mode = true
+# old-search = false
+# new-checkout = { roles = ["staff"], percent = 10 }

@@ -1123,6 +1123,7 @@ dependencies = [
  "lynx-console",
  "lynx-core",
  "lynx-database",
+ "lynx-feature",
  "lynx-http",
  "lynx-i18n",
  "lynx-log",
@@ -1246,6 +1247,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lynx-feature"
+version = "0.1.0"
+dependencies = [
+ "lynx-auth",
+ "lynx-core",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
 name = "lynx-http"
 version = "0.1.0"
 dependencies = [
@@ -1330,6 +1342,7 @@ dependencies = [
  "lynx-console",
  "lynx-core",
  "lynx-database",
+ "lynx-feature",
  "lynx-http",
  "lynx-i18n",
  "lynx-log",

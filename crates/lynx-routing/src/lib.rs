@@ -62,6 +62,8 @@ pub struct Route<H> {
     pub csrf: bool,
     /// Off unless the route asks: the link must have been signed here.
     pub signed: bool,
+    /// The feature flag the route is behind: a 404 while it is off for the caller.
+    pub feature: Option<String>,
     /// Off unless the route asks: somebody must be logged in.
     pub auth: bool,
     /// Capabilities the caller must hold, all of them.
@@ -81,6 +83,7 @@ impl<H> Route<H> {
             handler,
             csrf: true,
             signed: false,
+            feature: None,
             auth: false,
             can: Vec::new(),
             rate_limit: None,
@@ -98,6 +101,7 @@ impl<H> Route<H> {
             module: self.module,
             csrf: self.csrf,
             signed: self.signed,
+            feature: self.feature,
             auth: self.auth,
             can: self.can,
             rate_limit: self.rate_limit,
@@ -115,6 +119,15 @@ impl<H> Route<H> {
     /// `SignedUrls`. The boot stops without `security.key`.
     pub fn signed(&mut self) -> &mut Self {
         self.signed = true;
+        self
+    }
+
+    /// Answers 404 unless the feature flag `name` is on for the caller, so that a
+    /// page that is switched off looks like no page at all. It is checked after the
+    /// rate limit and before the login, and the boot stops if no such flag is
+    /// configured (`features.toml`; a module may give it a default with `false`).
+    pub fn feature(&mut self, name: impl Into<String>) -> &mut Self {
+        self.feature = Some(name.into());
         self
     }
 

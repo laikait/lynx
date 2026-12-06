@@ -79,6 +79,13 @@ pub type AssetLinker = dyn Fn(&str) -> Result<String> + Send + Sync;
 /// The URL of a file of the templates, or of the theme named.
 pub type TemplateAssetLinker = dyn Fn(Option<&str>, &str) -> Result<String> + Send + Sync;
 
+/// Something that must be waited for before a template renders, such as who the
+/// request is. It may only add to the request's context.
+pub type Prepare = dyn Fn(RequestContext) -> lynx_core::BoxFuture<'static, Result<()>> + Send + Sync;
+
+/// A value every template sees, as data of any shape.
+pub type ProvidedValue = Box<dyn Fn(&RequestContext) -> Option<serde_json::Value> + Send + Sync>;
+
 /// The text of a key in a language, with `(parameter, value)` pairs filled in.
 pub type Translate = dyn Fn(&str, &str, &[(&str, &str)]) -> String + Send + Sync;
 
@@ -88,6 +95,8 @@ pub struct Views {
     themes: HashMap<String, Environment<'static>>,
     slots: Slots,
     provided: Vec<(&'static str, Provided)>,
+    provided_values: Vec<(&'static str, ProvidedValue)>,
+    prepare: Vec<Arc<Prepare>>,
 }
 
 impl Views {
@@ -110,6 +119,8 @@ impl Views {
             themes: themes.iter().map(|t| (t.clone(), build(Some(t)))).collect(),
             slots,
             provided: Vec::new(),
+            provided_values: Vec::new(),
+            prepare: Vec::new(),
         })
     }
 
@@ -143,10 +154,26 @@ impl Views {
         self.provided.push((name, value));
     }
 
+    /// Like [`Views::provide`] for a value that is not text, such as a table.
+    pub fn provide_value(&mut self, name: &'static str, value: ProvidedValue) {
+        self.provided_values.push((name, value));
+    }
+
+    /// Runs `step` before every render, waiting for it. For what a template needs
+    /// that cannot be had without waiting, which it then reads from the context.
+    pub fn prepare_with(&mut self, step: Arc<Prepare>) {
+        self.prepare.push(step);
+    }
+
     fn provided(&self, ctx: &RequestContext) -> Result<Value> {
         let mut values = std::collections::BTreeMap::new();
         for (name, provide) in &self.provided {
             if let Some(value) = provide(ctx)? {
+                values.insert(*name, serde_json::Value::String(value));
+            }
+        }
+        for (name, provide) in &self.provided_values {
+            if let Some(value) = provide(ctx) {
                 values.insert(*name, value);
             }
         }
@@ -188,6 +215,14 @@ impl Views {
         }
     }
 
+    // What `prepare_with` was given, waited for in turn.
+    async fn prepared(&self, ctx: &RequestContext) -> Result<()> {
+        for step in &self.prepare {
+            step(ctx.clone()).await?;
+        }
+        Ok(())
+    }
+
     /// `name` has no extension: `home`, `@Notes/index`. `ctx` reaches the slots' data functions.
     pub fn render(
         &self,
@@ -195,10 +230,14 @@ impl Views {
         name: &str,
         data: impl Serialize,
     ) -> impl Future<Output = Result<String>> + Send {
-        // The template renders now, so `data` is not held across the await.
+        // `data` is not held across an await: it is turned into a value now.
         let data = Value::from(minijinja::value::Serde(&data));
-        let first = self.render_one(&self.default, ctx, name, data);
-        self.fill(&self.default, ctx.clone(), first)
+        let (ctx, name) = (ctx.clone(), name.to_owned());
+        async move {
+            self.prepared(&ctx).await?;
+            let first = self.render_one(&self.default, &ctx, &name, data);
+            self.fill(&self.default, ctx, first).await
+        }
     }
 
     pub fn render_themed(
@@ -208,15 +247,17 @@ impl Views {
         name: &str,
         data: impl Serialize,
     ) -> impl Future<Output = Result<String>> + Send {
-        let environment = self.themes.get(theme);
-        let first = match environment {
-            Some(environment) => {
-                let data = Value::from(minijinja::value::Serde(&data));
-                self.render_one(environment, ctx, name, data)
-            }
-            None => Err(Error::internal(format!("no theme \"{theme}\" is registered"))),
-        };
-        self.fill(environment.unwrap_or(&self.default), ctx.clone(), first)
+        let data = Value::from(minijinja::value::Serde(&data));
+        let (ctx, theme, name) = (ctx.clone(), theme.to_owned(), name.to_owned());
+        async move {
+            self.prepared(&ctx).await?;
+            let environment = self.themes.get(&theme);
+            let first = match environment {
+                Some(environment) => self.render_one(environment, &ctx, &name, data),
+                None => Err(Error::internal(format!("no theme \"{theme}\" is registered"))),
+            };
+            self.fill(environment.unwrap_or(&self.default), ctx, first).await
+        }
     }
 
     // Fills the slots a template asked for, loading only those partials' data.
@@ -281,6 +322,15 @@ fn environment(
     environment.set_auto_escape_callback(|name| match name.ends_with(".txt") {
         true => AutoEscape::None,
         false => AutoEscape::Html,
+    });
+
+    // `{% if feature("new-checkout") %}`: what the page's own `features` table says
+    // for whoever the request is. A flag that is not there is off.
+    environment.add_function("feature", |state: &minijinja::State, name: String| -> bool {
+        state
+            .lookup("features")
+            .and_then(|flags| flags.get_item(&Value::from(name)).ok())
+            .is_some_and(|on| on.is_true())
     });
 
     let root = root.to_owned();

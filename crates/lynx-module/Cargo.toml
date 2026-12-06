@@ -22,6 +22,7 @@ lynx-mail.workspace = true
 lynx-cache.workspace = true
 lynx-log.workspace = true
 lynx-i18n.workspace = true
+lynx-feature.workspace = true
 lynx-storage.workspace = true
 lynx-client.workspace = true
 lynx-webhook.workspace = true

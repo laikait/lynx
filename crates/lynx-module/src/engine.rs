@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use lynx_asset::Assets;
 use lynx_auth::{Access, Auth, Authorizer, NoUsers, Passwords, Role, Throttle};
@@ -9,6 +9,7 @@ use lynx_client::Client;
 use lynx_console::Commands;
 use lynx_core::{Cipher, Config, Error, Filters, Hooks, RequestContext, Result, ServiceBuilder, Services};
 use lynx_database::Connections;
+use lynx_feature::{Features, Flags};
 use lynx_http::{ASSET_PREFIX, HttpApp, RESPONSE_INSTANCE, Response, SecurityHeaders, TrustedProxies};
 use lynx_i18n::Translator;
 use lynx_mail::{Mail, MailSettings, Mailer};
@@ -270,6 +271,11 @@ impl Engine {
                 None => auth,
             })
         });
+        // Read here, not when first asked for, so that a mistake stops the boot.
+        let flags = Flags::from_config(&config)?;
+        let any_flags = !flags.is_empty();
+        let known_flags = flags.clone();
+        builder.singleton(move |b| Ok(Features::new(flags.clone(), b.get::<Auth>()?, b.get::<Filters>()?)));
         let access = access(&mut contexts)?;
         builder.singleton(move |b| Authorizer::new(access, b.get::<Filters>()?));
         // Both are made here, not when first asked for, so that a mistake in
@@ -371,6 +377,22 @@ impl Engine {
         views.translate_with(Arc::new(move |locale, key, params| {
             translating.get(locale, key, params)
         }));
+        // `feature("name")` in a template: who the request is is worked out before it
+        // renders, since a template cannot wait for it. Only with flags to ask about.
+        let late_features: Arc<OnceLock<Arc<Features>>> = Arc::default();
+        if any_flags {
+            let ready = late_features.clone();
+            views.prepare_with(Arc::new(move |ctx| {
+                let features = ready.get().cloned();
+                Box::pin(async move {
+                    match features {
+                        Some(features) => features.prepare(&ctx).await,
+                        None => Ok(()),
+                    }
+                })
+            }));
+            views.provide_value("features", Box::new(Features::evaluated));
+        }
         let views = Arc::new(views);
         builder.shared(views.clone());
 
@@ -452,8 +474,15 @@ impl Engine {
         builder.shared(hooks.clone());
         builder.shared(filters.clone());
         let services = builder.build()?;
+        let _ = late_features.set(services.get::<Features>()?);
 
         for route in &routes {
+            if let Some(name) = route.feature.as_deref().filter(|name| !known_flags.has(name)) {
+                return Err(Error::boot(format!(
+                    "route {} {} (module {}) is behind the feature flag \"{name}\", which is not in                      config/features.toml: add it, as false to leave it off",
+                    route.method, route.path, route.module
+                )));
+            }
             if route.signed && !signed.is_configured() {
                 return Err(Error::boot(format!(
                     "route {} {} (module {}) wants a signed link, which needs security.key; make one with security:key",
@@ -511,6 +540,7 @@ impl Engine {
         info.extend(inactive);
 
         let auth = services.get::<Auth>()?;
+        let features = services.get::<Features>()?;
         let mut http = HttpApp::new(router, hooks, filters).under(&base_path);
         if let Some(maintenance) = maintenance {
             http = http.intercepting(Box::new(move |request| maintenance.intercept(request)));
@@ -557,15 +587,23 @@ impl Engine {
                         } else {
                             request.ctx.insert(CsrfExempt);
                         }
-                        if !route.auth && counted.is_none() {
+                        if !route.auth && counted.is_none() && route.feature.is_none() {
                             return Ok(None);
                         }
                         let (auth, ctx) = (auth.clone(), request.ctx.clone());
+                        let (features, feature) = (features.clone(), route.feature.clone());
                         let (authorizer, can) = (authorizer.clone(), route.can.clone());
                         let (limiter, needs_login) = (limiter.clone(), route.auth);
                         Ok(Some(Box::pin(async move {
                             if let Some((key, limit)) = counted {
                                 limiter.attempt(&key, limit).await?;
+                            }
+                            // After the limit and before the login: a page that is
+                            // switched off looks like no page at all.
+                            if let Some(name) = feature
+                                && !features.active(&ctx, &name).await?
+                            {
+                                return Err(Error::not_found());
                             }
                             if !needs_login {
                                 return Ok(());
