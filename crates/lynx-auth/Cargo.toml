@@ -14,7 +14,11 @@ lynx-session.workspace = true
 argon2.workspace = true
 getrandom.workspace = true
 serde.workspace = true
+hmac = "0.13"
+percent-encoding.workspace = true
+sha1 = "0.11"
 sha2.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

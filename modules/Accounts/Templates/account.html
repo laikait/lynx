@@ -28,6 +28,8 @@
 <label>New password again <input name="password_confirmation" type="password" autocomplete="new-password" minlength="{{ minimum }}" required></label>
 <button>Change password</button>
 </form>
+{% if can_two_factor %}<p><a href="{{ url("account.two-factor") }}">Two-factor login</a></p>
+{% endif %}
 <form method="post" action="{{ url("logout") }}">
 {{ csrf_field() }}
 <button>Log out</button>

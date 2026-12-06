@@ -13,6 +13,7 @@ path = "src/lib.rs"
 lynx.workspace = true
 form_urlencoded.workspace = true
 getrandom.workspace = true
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true

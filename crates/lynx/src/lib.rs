@@ -6,7 +6,7 @@ mod run;
 pub use lynx_asset::Assets;
 pub use lynx_auth::{
     AUTH_FAILED, AUTH_LOGIN, AUTH_LOGOUT, AUTH_THROTTLED, AUTHORIZATION_DECISION, Account, Auth, Authorizer, Decision,
-    Identity, Passwords, TokenProvider, UserProvider, generate_token, token_fingerprint,
+    Identity, Passwords, TokenProvider, UserProvider, generate_token, token_fingerprint, totp,
 };
 pub use lynx_console::{Command, Input};
 pub use lynx_core::{

@@ -8,9 +8,10 @@
 mod reset;
 mod roles;
 mod tokens;
+mod two_factor;
 mod verification;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,6 +26,7 @@ use serde::{Deserialize, Serialize};
 pub use reset::PasswordReset;
 pub use roles::StoredRole;
 pub use tokens::ListedToken;
+pub use two_factor::{Enrolment, TwoFactor};
 pub use verification::{EmailVerification, PendingEmail};
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
@@ -103,6 +105,8 @@ pub struct Listed {
     pub active: bool,
     /// Whether the address has been proven to be the owner's.
     pub verified: bool,
+    /// Whether a code is asked for after the password.
+    pub two_factor: bool,
     pub roles: Vec<String>,
     /// Seconds since 1970.
     pub created_at: i64,
@@ -214,6 +218,14 @@ impl Accounts {
             held.sort();
             held.dedup();
         }
+        let mut two_factor = HashSet::new();
+        for row in Query::table(two_factor::SECRETS)
+            .select(&["account_id"])
+            .get(&mut db)
+            .await?
+        {
+            two_factor.insert(row.int("account_id")?);
+        }
         let query = Query::table(TABLE).select(STORED).order_by("email");
         let stored: Vec<Stored> = query.get_as(&mut db).await?;
         Ok(stored
@@ -224,6 +236,7 @@ impl Accounts {
                 name: a.name,
                 active: a.active,
                 verified: a.verified_at.is_some(),
+                two_factor: two_factor.contains(&a.id),
                 created_at: a.created_at,
             })
             .collect())
@@ -392,6 +405,8 @@ pub fn module(m: &mut ModuleContext) {
     m.config("reset_minutes", 60);
     // And one to confirm an email address.
     m.config("verification_minutes", 1440);
+    // The name an authenticator app shows for this application.
+    m.config("issuer", "LYNX");
 
     m.services(|s| {
         s.singleton(|b| {
@@ -422,6 +437,15 @@ pub fn module(m: &mut ModuleContext) {
                 b.get::<Config>()?.u64("Accounts.verification_minutes", 1440),
             ))
         });
+        s.singleton(|b| {
+            let issuer = b.get::<Config>()?.str("Accounts.issuer").unwrap_or("LYNX").to_owned();
+            Ok(TwoFactor::new(
+                b.get::<Accounts>()?,
+                b.get::<Encrypter>()?,
+                b.get::<RateLimiter>()?,
+                issuer,
+            ))
+        });
     });
     m.user_provider::<Accounts>();
     m.token_provider::<Accounts>();
@@ -448,12 +472,33 @@ pub fn module(m: &mut ModuleContext) {
     m.routes(|r| {
         r.get(LOGIN_PATH, form).name("login");
         r.post(LOGIN_PATH, log_in);
+        r.get("/login/code", two_factor::code_form).name("login.code");
+        r.post("/login/code", two_factor::code).rate_limit("15/1m");
         r.post("/logout", log_out).name("logout");
         r.get("/account", home).name("account").auth();
         r.post("/account/password", change_own_password)
             .name("account.password")
             .auth()
             .rate_limit("10/1m");
+        r.get("/account/two-factor", two_factor::settings)
+            .name("account.two-factor")
+            .auth();
+        r.post("/account/two-factor/begin", two_factor::begin)
+            .name("account.two-factor.begin")
+            .auth()
+            .rate_limit("5/1m");
+        r.post("/account/two-factor/confirm", two_factor::confirm)
+            .name("account.two-factor.confirm")
+            .auth()
+            .rate_limit("10/1m");
+        r.post("/account/two-factor/disable", two_factor::disable)
+            .name("account.two-factor.disable")
+            .auth()
+            .rate_limit("5/1m");
+        r.post("/account/two-factor/recovery", two_factor::recovery)
+            .name("account.two-factor.recovery")
+            .auth()
+            .rate_limit("5/1m");
         r.post("/account/email", change_email)
             .name("account.email")
             .auth()
@@ -506,6 +551,9 @@ pub fn module(m: &mut ModuleContext) {
             .describe("Take a role away from an account.")
             .argument("email", true)
             .argument("role", true);
+        c.add("accounts:two-factor:off", two_factor::turn_off)?
+            .describe("Turn off two-factor login for an account, for whoever lost the phone and the codes.")
+            .argument("email", true);
         c.add("accounts:role:set", roles::set)?
             .describe("Make or change a database role; capabilities are separated by commas.")
             .argument("role", true)
@@ -546,12 +594,24 @@ async fn form(
     Ok(Response::html(page))
 }
 
-async fn log_in(request: Request, auth: Arc<Auth>, sessions: Arc<Sessions>, urls: Arc<Urls>) -> Result<Response> {
+async fn log_in(
+    request: Request,
+    auth: Arc<Auth>,
+    sessions: Arc<Sessions>,
+    urls: Arc<Urls>,
+    two_factor: Arc<TwoFactor>,
+) -> Result<Response> {
     let login = request.input("login").unwrap_or_default();
     let password = request.input("password").unwrap_or_default();
     // The form carries it, so it is checked again.
     let next = request.input("next").filter(|n| is_local(n));
-    if auth.attempt(&request.ctx, &login, &password).await?.is_some() {
+    if let Some(account) = auth.verify(&request.ctx, &login, &password).await? {
+        // The password alone logs nobody in who has asked for a code too.
+        if two_factor.enabled(id_of(&account)?).await? {
+            two_factor::wait_for_code(&sessions.open(&request.ctx).await?, &account, next)?;
+            return Response::redirect(&urls.to("login.code", &[])?);
+        }
+        auth.login(&request.ctx, &account).await?;
         return match next {
             Some(next) => Response::redirect(&next),
             None => Response::redirect(&urls.to("account", &[])?),
@@ -576,6 +636,7 @@ async fn home(
     sessions: Arc<Sessions>,
     accounts: Arc<Accounts>,
     verification: Arc<EmailVerification>,
+    two_factor: Arc<TwoFactor>,
 ) -> Result<Response> {
     let user = auth.identity(&request.ctx).await?;
     let status = sessions.open(&request.ctx).await?.get::<String>("status");
@@ -586,6 +647,7 @@ async fn home(
         "email": email,
         "verified": verified,
         "can_verify": verification.available(),
+        "can_two_factor": two_factor.available(),
         "status": status,
         "minimum": MINIMUM_PASSWORD,
     });
@@ -866,8 +928,9 @@ async fn list(_: Input, accounts: Arc<Accounts>) -> Result<()> {
     for account in accounts.list().await? {
         let state = if account.active { "active" } else { "suspended" };
         let address = if account.verified { "confirmed" } else { "unconfirmed" };
+        let second = if account.two_factor { "2fa" } else { "-" };
         println!(
-            "{:<32} {:<20} {state:<9} {address:<11} {} UTC  {}",
+            "{:<32} {:<20} {state:<9} {address:<11} {second:<4} {} UTC  {}",
             account.email,
             account.name,
             utc(account.created_at),

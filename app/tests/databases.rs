@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime};
 use lynx::{
     Aggregate, Booted, CommandRunner, Config, Connections, Count, Database, Engine, Error, Executor, ForeignAction,
     Job, Mailer, Method, Migration, Migrator, ModuleContext, Outcome, Owned, Query, Queue, Request, RequestContext,
-    ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider, UserProvider, Value, header, seed,
+    ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider, UserProvider, Value, header, seed, totp,
 };
-use module_accounts::{Accounts, EmailVerification};
+use module_accounts::{Accounts, EmailVerification, TwoFactor};
 use serde::{Deserialize, Serialize};
 
 const PASSWORD: &str = "correct horse battery";
@@ -165,6 +165,7 @@ async fn the_application_migrates_seeds_logs_in_and_rolls_back() {
         assert_eq!(response.headers[header::LOCATION], "/account", "{url}");
 
         verify_addresses(&booted, &url).await;
+        use_codes_once(&booted, &url).await;
 
         migrator.rollback(1).await.unwrap();
         assert!(migrator.status().await.unwrap().iter().all(|m| m.batch.is_none()));
@@ -211,6 +212,44 @@ async fn verify_addresses(booted: &Booted, url: &str) {
     let listed = accounts.list().await.unwrap();
     let shared = listed.iter().filter(|a| a.email == "shared@example.test" && a.verified);
     assert_eq!(shared.count(), 1, "{url}");
+}
+
+// The same code, or the same recovery code, used by two requests at once gets
+// one of them in.
+async fn use_codes_once(booted: &Booted, url: &str) {
+    let accounts: Arc<Accounts> = booted.services.get().unwrap();
+    let two_factor: Arc<TwoFactor> = booted.services.get().unwrap();
+    let id: i64 = accounts
+        .by_login("shared@example.test")
+        .await
+        .unwrap()
+        .unwrap()
+        .identity
+        .id
+        .parse()
+        .unwrap();
+    let sealed = two_factor.begin(id).unwrap();
+    let secret = two_factor.show(id, &sealed, "ada").unwrap().unwrap().secret;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let code = |steps: u64| totp::code(&secret, now + steps * totp::PERIOD).unwrap();
+    let codes = two_factor.confirm(id, &sealed, &code(0)).await.unwrap().unwrap();
+    assert_eq!(codes.len(), 10, "{url}");
+    assert!(
+        two_factor.confirm(id, &sealed, &code(1)).await.unwrap().is_none(),
+        "on already: {url}"
+    );
+
+    let next = code(1);
+    let (a, b) = tokio::join!(two_factor.challenge(id, &next), two_factor.challenge(id, &next));
+    assert!(a.unwrap() != b.unwrap(), "{url}");
+    let (a, b) = tokio::join!(two_factor.challenge(id, &codes[0]), two_factor.challenge(id, &codes[0]));
+    assert!(a.unwrap() != b.unwrap(), "{url}");
+    assert_eq!(two_factor.codes_left(id).await.unwrap(), 9, "{url}");
+    assert!(
+        two_factor.disable(id).await.unwrap() && !two_factor.disable(id).await.unwrap(),
+        "{url}"
+    );
+    assert_eq!(two_factor.codes_left(id).await.unwrap(), 0, "{url}");
 }
 
 fn items() -> [Owned<Migration>; 1] {

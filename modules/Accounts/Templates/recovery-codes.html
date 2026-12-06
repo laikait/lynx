@@ -1,0 +1,11 @@
+{% extends "layout" %}
+{% block title %}Your recovery codes{% endblock %}
+{% block content %}
+<h1>Your recovery codes</h1>
+{% if status %}<p role="status">{{ status }}</p>{% endif %}
+<p>Keep these somewhere safe. Each works once, if you lose your phone. They cannot be shown again.</p>
+<ul>
+{% for code in codes %}<li><code>{{ code }}</code></li>
+{% endfor %}</ul>
+<p><a href="{{ url("account.two-factor") }}">Done</a></p>
+{% endblock %}

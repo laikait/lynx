@@ -13,6 +13,7 @@ mod access;
 mod password;
 mod throttle;
 mod token;
+pub mod totp;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};

@@ -1,0 +1,40 @@
+{% extends "layout" %}
+{% block title %}Two-factor login{% endblock %}
+{% block content %}
+<h1>Two-factor login</h1>
+{% if status %}<p role="status">{{ status }}</p>{% endif %}
+{% if enabled %}
+<p>It is on: after your password, you type a code from your authenticator app. You have {{ codes_left }} recovery codes left.</p>
+<h2>Replace your recovery codes</h2>
+<form method="post" action="{{ url("account.two-factor.recovery") }}">
+{{ csrf_field() }}
+<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+<label>Code from your app <input name="code" autocomplete="one-time-code" maxlength="32" required></label>
+<button>Make new recovery codes</button>
+</form>
+<h2>Turn it off</h2>
+<form method="post" action="{{ url("account.two-factor.disable") }}">
+{{ csrf_field() }}
+<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+<label>Code from your app, or a recovery code <input name="code" autocomplete="one-time-code" maxlength="32" required></label>
+<button>Turn off two-factor login</button>
+</form>
+{% elif qr %}
+<p>Scan this with an authenticator app, or type the key into it. Then type the six digits it shows.</p>
+<figure role="img" aria-label="QR code for your authenticator app">{{ qr|safe }}</figure>
+<p>Key: <code>{{ secret }}</code></p>
+<form method="post" action="{{ url("account.two-factor.confirm") }}">
+{{ csrf_field() }}
+<label>Code from your app <input name="code" autocomplete="one-time-code" inputmode="numeric" maxlength="12" required></label>
+<button>Turn on</button>
+</form>
+{% else %}
+<p>It is off. When it is on, your password alone no longer logs you in: you also type a code from an authenticator app on your phone.</p>
+<form method="post" action="{{ url("account.two-factor.begin") }}">
+{{ csrf_field() }}
+<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+<button>Set it up</button>
+</form>
+{% endif %}
+<p><a href="{{ url("account") }}">Back to your account</a></p>
+{% endblock %}

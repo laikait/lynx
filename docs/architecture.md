@@ -337,12 +337,18 @@ Differences from LPHP:
 - An address is changed on `/account`, which LPHP's starter cannot do. The current password is asked for, the link goes to the new address, and until it is confirmed the old one stays. Confirming logs the account out everywhere, ends reset links sent to the old address and tells the old address. The link works once, and a new password or suspension ends it.
 - Asking for a change does not say whether the address is taken; the link to a taken one does not work. An account may have 3 links in 15 minutes, resends and changes together.
 - Nothing is refused to an unconfirmed account. Code that needs a confirmed address asks `Accounts::email_verified`. There is no `auth.email_verified` hook.
+- Two-factor login follows LPHP's `TwoFactor`: TOTP (HMAC-SHA1, six digits, 30 seconds, a step either side of now), ten recovery codes, and a password that alone logs nobody in. The account waits in the session for 5 minutes and 5 tries; after the fifth wrong code the password is typed again. An account also takes only 10 codes in 15 minutes however many sessions it uses, and past that even a right code gets a 429. The count is kept in the process, like every limit here.
+- It is turned on in two steps, so that a secret nobody scanned locks nobody out: the secret and its QR code are shown (an SVG made with the `qrcode` crate, where LPHP draws its own), and it is stored when a code from the app is typed. Turning it off, and new recovery codes, ask for the current password and a code.
+- A code works once. The time step is stored in the database and claimed by an `UPDATE` that only a later step can win, so that two requests carrying one code cannot both log in, on any database; LPHP claims it in the rate-limit store. A recovery code is a SHA-256 hash deleted by the request that uses it: they are 50 random bits, which is why a fast hash will do where LPHP uses Argon2.
+- The secret is encrypted with `APP_KEY`, bound to its account; without a key there is no two-factor and the pages answer 404. If the key changes the secrets cannot be read, and `accounts:two-factor:off` is the way back.
+- API tokens do not ask for a code, as in LPHP. Logging in with a password is the only way in that asks for one, since there is no other first factor yet; when social login comes it has to ask too.
+- Not built: events (`auth.two_factor_*`), and "remember this browser".
 - As with a reset, LPHP puts verification in the engine, behind an `EmailVerifiable` provider; here it is the `EmailVerification` service of `Accounts`. The token is encrypted rather than signed. With a queue the mail is a job; under `sync` the request waits for it.
 - API tokens follow LPHP: the token goes before the session, one that stands for nobody leaves the session to speak (except on a route without the CSRF check, where the session never does), and only a fingerprint is stored. A token has all its account's roles; there are no narrower scopes. A new password does not end it.
 - `TokenProvider` is declared with `token_provider`, apart from the user provider, where LPHP's extends it. The token reaches `Auth` as `Bearer` in the request context.
 - LPHP leaves storing tokens to the application. `Accounts` does it here, with commands only: there is no page or endpoint where users make their own. A token expires after 90 days unless told otherwise.
 
-Not yet: two-factor and social login. `accounts:password` also sets a password, for whoever has no mail.
+Not yet: social login. `accounts:password` also sets a password, for whoever has no mail.
 
 ### Capabilities and roles
 
@@ -756,7 +762,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Guest roles, pages to manage roles, API token scopes and self-service, two-factor and social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
+| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, signed URLs, webhooks, shared rate-limit stores, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; savepoints, isolation levels, retries; `OR` in `having` and join conditions, raw expressions, right joins, upsert, row locks; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, base path, bodies streamed to or from disk, storage disks such as S3, byte ranges, maintenance mode, request id headers |

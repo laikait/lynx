@@ -77,6 +77,14 @@ impl Session {
         Ok(())
     }
 
+    /// For the engine: forgets a key application code cannot write.
+    #[doc(hidden)]
+    pub fn forget_reserved(&self, key: &str) {
+        let mut state = self.state();
+        state.data.remove(key);
+        state.changes.push(Change::Forget(key.to_owned()));
+    }
+
     /// Keep an id here and load the object it names: stored objects go stale.
     /// Keys beginning with `_` are the engine's, so that a key taken from user
     /// input cannot say who is logged in.
