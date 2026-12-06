@@ -10,6 +10,7 @@ use lynx_console::Commands;
 use lynx_core::{Cipher, Config, Error, Filters, Hooks, RequestContext, Result, ServiceBuilder, Services};
 use lynx_database::Connections;
 use lynx_http::{ASSET_PREFIX, HttpApp, RESPONSE_INSTANCE, Response, SecurityHeaders, TrustedProxies};
+use lynx_i18n::Translator;
 use lynx_mail::{Mail, MailSettings, Mailer};
 use lynx_migration::{Migration, Owned, Seeder};
 use lynx_queue::{Handler, Queue, QueueSettings};
@@ -33,6 +34,7 @@ pub struct Engine {
     public: Option<PathBuf>,
     runtime: Option<PathBuf>,
     storage: Option<PathBuf>,
+    lang: Option<PathBuf>,
     modules: Vec<(&'static str, Declare)>,
 }
 
@@ -62,6 +64,7 @@ impl Engine {
             public: None,
             runtime: None,
             storage: None,
+            lang: None,
             modules: Vec::new(),
         }
     }
@@ -77,6 +80,13 @@ impl Engine {
     /// Without one, a local disk must give an absolute `root`.
     pub fn storage(mut self, folder: impl Into<PathBuf>) -> Self {
         self.storage = Some(folder.into());
+        self
+    }
+
+    /// The folder of the application's own translations, `en.toml`, `bn.toml` and so
+    /// on. Without one only the modules' are there.
+    pub fn lang(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.lang = Some(folder.into());
         self
     }
 
@@ -99,6 +109,7 @@ impl Engine {
             public,
             runtime,
             storage,
+            lang,
             modules,
         } = self;
         let disabled = config.strings("modules.disabled");
@@ -143,6 +154,7 @@ impl Engine {
         }
 
         let mut embedded_templates = HashMap::new();
+        let mut embedded_translations = Vec::new();
         let mut migrations = vec![
             Owned {
                 module: ENGINE,
@@ -181,6 +193,9 @@ impl Engine {
             }
             for (name, source) in embedded.templates {
                 embedded_templates.insert(format!("{module}/{name}"), source);
+            }
+            for (tag, text) in embedded.translations {
+                embedded_translations.push((module, tag, text));
             }
             migrations.extend(
                 embedded
@@ -230,6 +245,7 @@ impl Engine {
         // counters out.
         let login_limiter = Arc::new(new_limiter());
         let proxies = TrustedProxies::parse(&config.strings("http.trusted_proxies"))?;
+        let trusted = proxies.clone();
         let throttle = Throttle::from_config(&config)?;
         let headers = SecurityHeaders::from_config(&config)?;
         let devices = Arc::new(KnownDevices::from_config(&config)?);
@@ -318,6 +334,8 @@ impl Engine {
                 slots.add(&d.slot, context.id, &d.template, d.priority, d.data);
             }
         }
+        let translator = Arc::new(Translator::new(&config, lang.as_deref(), &embedded_translations)?);
+        builder.shared(translator.clone());
         let mut views = Views::new(
             templates,
             &config.strings("templates.themes"),
@@ -339,6 +357,20 @@ impl Engine {
         );
         let tokens = csrf.clone();
         views.provide("csrf_token", Box::new(move |ctx| tokens.token(ctx)));
+        // `locale` is also what `local` reads. A page made with it depends on what
+        // chose it, which the response then says.
+        let chosen = translator.clone();
+        views.provide(
+            "locale",
+            Box::new(move |ctx| {
+                chosen.used(ctx);
+                Ok(Some(chosen.locale_of(ctx)))
+            }),
+        );
+        let translating = translator.clone();
+        views.translate_with(Arc::new(move |locale, key, params| {
+            translating.get(locale, key, params)
+        }));
         let views = Arc::new(views);
         builder.shared(views.clone());
 
@@ -395,6 +427,10 @@ impl Engine {
         let tokens = csrf.clone();
         filters.add(RESPONSE_INSTANCE, i32::MAX, ENGINE, move |ctx, response| {
             tokens.commit(ctx, response)
+        })?;
+        let varying = translator.clone();
+        filters.add(RESPONSE_INSTANCE, i32::MAX, ENGINE, move |ctx, response| {
+            Ok(varying.vary(ctx, response))
         })?;
         filters.add_async(
             RESPONSE_INSTANCE,
@@ -494,6 +530,7 @@ impl Engine {
                         })
                     }))
                     .guarded(Box::new(move |request, route| {
+                        translator.choose(request, &trusted);
                         // Before CSRF, so that requests it would refuse are counted too.
                         // Where counts are shared the store is waited for, and then
                         // only what passes the CSRF check is counted.

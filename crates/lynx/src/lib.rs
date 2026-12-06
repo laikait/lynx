@@ -24,6 +24,7 @@ pub use lynx_http::{
     REQUEST_FAILED, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestInfo, Response, SameSite,
     ServerOptions, UploadedFile, serve,
 };
+pub use lynx_i18n::{Comparison, Locale, Translator, canonical as language_tag};
 pub use lynx_log::{LogLayer, LogSettings, Logs, Record as LogRecord, Writer as LogWriter};
 pub use lynx_mail::{MAIL_MESSAGE, MAIL_SENT, Mail, Mailer, Outgoing, Sent};
 pub use lynx_migration::{Migration, Migrator, Owned, Seeder, seed};

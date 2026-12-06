@@ -1,30 +1,30 @@
 {% extends "layout" %}
-{% block title %}Notes{% endblock %}
+{% block title %}{{ "Notes.title"|local }}{% endblock %}
 {% block head %}<link rel="stylesheet" href="{{ asset("@Notes/css/notes.css") }}">{% endblock %}
 {% block content %}
-<h1>Notes</h1>
+<h1>{{ "Notes.title"|local }}</h1>
 {% if status %}<p role="status">{{ status }}</p>{% endif %}
 {% if signed_in %}
 <form method="post" action="{{ url("notes.store") }}">
 {{ csrf_field() }}
-<label>Title <input name="title" required maxlength="200"></label>
-<button>Add note</button>
+<label>{{ "Notes.title_label"|local }} <input name="title" required maxlength="200"></label>
+<button>{{ "Notes.add"|local }}</button>
 </form>
 {% else %}
-<p><a href="{{ url("login", next=url("notes.index")) }}">Log in</a> to add a note.</p>
+<p><a href="{{ url("login", next=url("notes.index")) }}">{{ "Notes.log_in"|local }}</a> {{ "Notes.to_add"|local }}</p>
 {% endif %}
 <ul class="notes">
 {% for note in notes.items %}
 <li><a href="{{ url("notes.show", id=note.id) }}">{{ note.title }}</a></li>
 {% else %}
-<li>No notes yet.</li>
+<li>{{ "Notes.empty"|local }}</li>
 {% endfor %}
 </ul>
 {% if notes.pages > 1 %}
-<nav aria-label="Pages">
-{% if notes.page > 1 %}<a href="{{ url("notes.index", page=notes.page - 1) }}">Newer</a>{% endif %}
-Page {{ notes.page }} of {{ notes.pages }}
-{% if notes.page < notes.pages %}<a href="{{ url("notes.index", page=notes.page + 1) }}">Older</a>{% endif %}
+<nav aria-label="{{ "Notes.pages"|local }}">
+{% if notes.page > 1 %}<a href="{{ url("notes.index", page=notes.page - 1) }}">{{ "Notes.newer"|local }}</a>{% endif %}
+{{ "Notes.page_of"|local(page=notes.page, pages=notes.pages) }}
+{% if notes.page < notes.pages %}<a href="{{ url("notes.index", page=notes.page + 1) }}">{{ "Notes.older"|local }}</a>{% endif %}
 </nav>
 {% endif %}
 {% endblock %}

@@ -1,5 +1,5 @@
 //! Called from a module's `build.rs`. Finds the module's migrations, seeders,
-//! templates and assets and embeds them, so that adding the file is enough.
+//! templates, translations and assets and embeds them, so that adding the file is enough.
 
 use std::env;
 use std::fmt::Write as _;
@@ -44,6 +44,11 @@ pub fn module() {
         writeln!(templates, "        ({name:?}, include_str!({:?})),", slashed(&path)).unwrap();
     }
 
+    let mut translations = String::new();
+    for (name, path) in files(&root.join("Lang"), "toml") {
+        writeln!(translations, "        ({name:?}, include_str!({:?})),", slashed(&path)).unwrap();
+    }
+
     let mut assets = String::new();
     for (name, path) in published(&root.join("assets")) {
         writeln!(
@@ -58,18 +63,19 @@ pub fn module() {
         "{modules}\npub fn embedded() -> ::lynx::Embedded {{\n    ::lynx::Embedded {{\n        \
          migrations: vec![\n{migrations}        ],\n        seeders: vec![\n{seeders}        ],\n        \
          templates: vec![\n{templates}        ],\n        \
+         translations: vec![\n{translations}        ],\n        \
          assets: vec![\n{assets}        ],\n    }}\n}}\n"
     );
     fs::write(out.join("embedded.rs"), code).expect("write embedded.rs");
 
     println!("cargo::rerun-if-changed=build.rs");
     // A missing directory is watched through its parent, so creating it is noticed.
-    for directory in ["Database", "Templates", "assets"] {
+    for directory in ["Database", "Templates", "Lang", "assets"] {
         if !root.join(directory).exists() {
             println!("cargo::rerun-if-changed={}", root.display());
         }
     }
-    for directory in ["Database", "Templates", "assets"] {
+    for directory in ["Database", "Templates", "Lang", "assets"] {
         watch(&root.join(directory));
     }
 }

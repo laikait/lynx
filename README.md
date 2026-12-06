@@ -214,6 +214,8 @@ Code logs with the `tracing` macros, and `config/logging.toml` says where it goe
 
 To make a link that only this application can have made, such as an unsubscribe link or a download good for ten minutes, add `.signed()` to the route and make the link with `SignedUrls`: a changed link is a 403 and an expired one a 410. See [Signed URLs](docs/architecture.md#signed-urls).
 
+Words that vary by language are messages in `lang/en.toml`, `lang/bn.toml` and so on (a module's are in its `Lang/` folder), written `{{ "home.title"|local }}` or `{{ "greeting"|local(name=user.name) }}` in a template. The files are the list of languages; a request gets the one in its `language` cookie, its country's, or its browser's, and `lang:check` shows what a language lacks. See [Translations](docs/architecture.md#translations).
+
 Work that runs at set times is declared with `m.schedules(..)`, as a command, a job or a function with a cron expression or `daily_at("03:00")` and the like. Have one cron line or timer call `schedule:run` every minute, and see `schedule:list` for what is due when. See [Scheduler](docs/architecture.md#scheduler).
 
 A client slow to read a response is disconnected. It has `write_timeout` seconds (30) from when the server first has to wait, plus the time the response takes at `min_write_rate` bytes a second (8192).

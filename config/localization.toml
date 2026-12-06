@@ -1,0 +1,30 @@
+# Which language a page is in. The files are the list of languages: lang/de.toml
+# is what makes "de" available (a module's are in its Lang/ folder), and nothing is
+# listed here. Files are read when the application starts.
+#
+# A request is given the first of these that names a language there is a file for:
+#   1. the cookie below, which a page of your own sets for a visitor who chose;
+#   2. the visitor's country, from a header a trusted proxy sends, through [countries];
+#   3. the browser's Accept-Language, most wanted first;
+#   4. `locale`.
+# Each is tried from the most to the least specific form, so "bn-BD" finds bn.toml.
+
+# The language when nothing else says, and for any message a language does not have.
+# Without it: "en" if there is a lang/en.toml, otherwise the first file.
+# locale = "en"
+
+# The cookie of the visitor's choice. `Translator::remember("bn")` makes it.
+# cookie = "language"
+# cookie_secure = true     # follows session.cookie.secure
+# cookie_lifetime = 31536000
+
+# The header a proxy puts the visitor's country in, such as CF-IPCountry. It is read
+# only from a proxy listed in http.trusted_proxies, since from anybody else it is
+# whatever the client wrote. LOCALIZATION_COUNTRY_HEADER overrides it.
+# country_header = "CF-IPCountry"
+
+# What a country reads: this is the application's policy, not a claim that a country
+# has one language.
+# [countries]
+# BD = "bn"
+# DE = "de"

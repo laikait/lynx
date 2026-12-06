@@ -50,6 +50,8 @@ pub struct Embedded {
     pub migrations: Vec<(&'static str, Migration)>,
     pub seeders: Vec<(&'static str, Seeder)>,
     pub templates: Vec<(&'static str, &'static str)>,
+    /// `(language, TOML text)`: `Lang/en.toml` is `("en", ...)`.
+    pub translations: Vec<(&'static str, &'static str)>,
     pub assets: Vec<(&'static str, &'static [u8])>,
 }
 

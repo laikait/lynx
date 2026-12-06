@@ -1,0 +1,6 @@
+# The application's own messages. A module's are in its Lang/ folder, and a key here
+# named like one of its keys (`[Notes]` and `title`) takes its place.
+
+[home]
+title = "Welcome"
+running = "Your application is running"

@@ -79,6 +79,9 @@ pub type AssetLinker = dyn Fn(&str) -> Result<String> + Send + Sync;
 /// The URL of a file of the templates, or of the theme named.
 pub type TemplateAssetLinker = dyn Fn(Option<&str>, &str) -> Result<String> + Send + Sync;
 
+/// The text of a key in a language, with `(parameter, value)` pairs filled in.
+pub type Translate = dyn Fn(&str, &str, &[(&str, &str)]) -> String + Send + Sync;
+
 /// One compiled environment per theme, so a theme's layout is never cached for another.
 pub struct Views {
     default: Environment<'static>,
@@ -114,6 +117,16 @@ impl Views {
     pub fn link_with(&mut self, linker: Arc<Linker>) {
         for environment in std::iter::once(&mut self.default).chain(self.themes.values_mut()) {
             add_url(environment, linker.clone());
+        }
+    }
+
+    /// Gives templates `{{ "key"|local(name=user.name) }}`, and the same as the
+    /// function `local("key", name=...)`. The language is the template variable
+    /// `locale`, which is whatever [`Views::provide`] gives it; without one the
+    /// translation is asked for an empty language and may answer with the key.
+    pub fn translate_with(&mut self, translate: Arc<Translate>) {
+        for environment in std::iter::once(&mut self.default).chain(self.themes.values_mut()) {
+            add_translate(environment, translate.clone());
         }
     }
 
@@ -362,6 +375,40 @@ fn add_url(environment: &mut Environment<'static>, linker: Arc<Linker>) {
             })
         },
     );
+}
+
+fn add_translate(environment: &mut Environment<'static>, translate: Arc<Translate>) {
+    let function = {
+        let translate = translate.clone();
+        move |state: &minijinja::State, key: String, passed: Kwargs| local(&*translate, state, &key, &passed)
+    };
+    environment.add_function("local", function);
+    environment.add_filter("local", move |state: &minijinja::State, key: String, passed: Kwargs| {
+        local(&*translate, state, &key, &passed)
+    });
+}
+
+fn local(
+    translate: &Translate,
+    state: &minijinja::State,
+    key: &str,
+    passed: &Kwargs,
+) -> std::result::Result<String, minijinja::Error> {
+    let mut values = Vec::new();
+    for name in passed.args() {
+        let value: Value = passed.get(name)?;
+        if !value.is_undefined() && !value.is_none() {
+            values.push((name, value.to_string()));
+        }
+    }
+    let values: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let locale = state.lookup("locale");
+    // The result is text, and is escaped like any other value.
+    Ok(translate(
+        locale.as_ref().and_then(Value::as_str).unwrap_or_default(),
+        key,
+        &values,
+    ))
 }
 
 fn add_assets(environment: &mut Environment<'static>, asset: Arc<AssetLinker>, template: Arc<TemplateAssetLinker>) {

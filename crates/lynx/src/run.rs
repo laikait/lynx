@@ -12,6 +12,7 @@ use lynx_console::{Commands, Input};
 use lynx_core::{Config, Error, RequestContext, Result, Services};
 use lynx_database::{Connections, Database};
 use lynx_http::{HttpApp, ServerOptions};
+use lynx_i18n::Translator;
 use lynx_log::{LogSettings, Logs, Record};
 use lynx_mail::{Mail, Mailer};
 use lynx_migration::{Migrator, seed};
@@ -80,6 +81,9 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine, logs: &Logs) -> Re
         let keys: Vec<&str> = keys.split(',').map(str::trim).filter(|k| !k.is_empty()).collect();
         config.set("security.previous_keys", keys);
     }
+    if let Ok(header) = std::env::var("LOCALIZATION_COUNTRY_HEADER") {
+        config.set("localization.country_header", header);
+    }
     if let Ok(password) = std::env::var("MAIL_PASSWORD") {
         config.set("mail.smtp.password", password);
     }
@@ -96,7 +100,8 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine, logs: &Logs) -> Re
     let engine = Engine::new(config, base.join("templates"))
         .public(base.join("public/assets"))
         .runtime(base.join("system/runtime"))
-        .storage(base.join("storage"));
+        .storage(base.join("storage"))
+        .lang(base.join("lang"));
     let booted = install(engine).boot()?;
     let services = booted.services.clone();
     logs.attach_database(services.get::<Connections>()?)?;
@@ -394,6 +399,53 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
             Ok(())
         })?
         .describe("End maintenance mode.");
+
+    commands
+        .add(
+            "lang:list",
+            ENGINE,
+            |_: Input, translator: Arc<Translator>| async move {
+                println!("The default language is {}.", translator.default_locale());
+                let languages = translator.available();
+                if languages.is_empty() {
+                    println!("There are no translation files: put one at lang/en.toml.");
+                }
+                for locale in languages {
+                    println!("{locale:<12} {} messages", translator.count(locale));
+                }
+                Ok(())
+            },
+        )?
+        .describe("Show the languages there are translation files for.");
+    commands
+        .add(
+            "lang:check",
+            ENGINE,
+            |_: Input, translator: Arc<Translator>| async move {
+                let mut problems = 0;
+                for found in translator.compare() {
+                    let lists = [
+                        ("has no", &found.missing),
+                        ("has, and the default does not,", &found.extra),
+                        ("writes other :placeholders in", &found.placeholders),
+                    ];
+                    for (what, keys) in lists {
+                        for key in keys {
+                            println!("{} {what} {key}", found.locale);
+                            problems += 1;
+                        }
+                    }
+                }
+                match problems {
+                    0 => {
+                        println!("Every language has the messages of {}.", translator.default_locale());
+                        Ok(())
+                    }
+                    n => Err(Error::internal(format!("{n} differences between the languages"))),
+                }
+            },
+        )?
+        .describe("Say which messages a language lacks that the default has, and the reverse.");
 
     // Prints and does not write: replacing a live key by accident ends every token it signed.
     commands

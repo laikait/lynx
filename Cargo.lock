@@ -953,6 +953,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "intl_pluralrules"
+version = "7.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "078ea7b7c29a2b4df841a7f6ac8775ff6074020c6776d48491ce2268e068f972"
+dependencies = [
+ "unic-langid",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1115,6 +1124,7 @@ dependencies = [
  "lynx-core",
  "lynx-database",
  "lynx-http",
+ "lynx-i18n",
  "lynx-log",
  "lynx-mail",
  "lynx-migration",
@@ -1258,6 +1268,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lynx-i18n"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "intl_pluralrules",
+ "lynx-core",
+ "lynx-http",
+ "toml",
+ "tracing",
+ "unic-langid",
+]
+
+[[package]]
 name = "lynx-log"
 version = "0.1.0"
 dependencies = [
@@ -1308,6 +1331,7 @@ dependencies = [
  "lynx-core",
  "lynx-database",
  "lynx-http",
+ "lynx-i18n",
  "lynx-log",
  "lynx-mail",
  "lynx-migration",
@@ -2359,6 +2383,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a"
 dependencies = [
  "displaydoc",
+ "serde_core",
  "zerovec",
 ]
 
@@ -2552,6 +2577,24 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unic-langid"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a28ba52c9b05311f4f6e62d5d9d46f094bd6e84cb8df7b3ef952748d752a7d05"
+dependencies = [
+ "unic-langid-impl",
+]
+
+[[package]]
+name = "unic-langid-impl"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dce1bf08044d4b7a94028c93786f8566047edc11110595914de93362559bc658"
+dependencies = [
+ "tinystr",
+]
 
 [[package]]
 name = "unicode-bidi"
@@ -2904,6 +2947,7 @@ version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40"
 dependencies = [
+ "serde",
  "yoke",
  "zerofrom",
  "zerovec-derive",

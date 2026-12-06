@@ -761,6 +761,47 @@ let in_mail = signed.full(&urls, "unsubscribe", &[("id", "7")], None)?;   // nee
 - **A link is a bearer credential:** anybody who has it can use it until it expires, and it is in browser history, logs and `Referer`. Keep lifetimes short, and let the handler check anything that matters (that the account still exists, that the download is still allowed). `route:list` marks a signed route.
 - **Not built:** a link that works once (that needs a place to remember it), and a template function: make the link in Rust and pass it to the template.
 
+### Translations
+
+`lynx-i18n` follows LPHP's localization, with TOML files in place of PHP arrays. The application's messages are `lang/<tag>.toml`, and a module's are `Lang/<tag>.toml` in its folder, embedded like its templates. **The files are the list of languages**: `lang/de.toml` is what makes `de` available, and there is no list to keep in step. A file is named by its canonical tag (`en`, `pt-BR`, `zh-Hant`, `es-419`); `pt_BR.toml` or `EN.toml` stops the boot rather than being skipped. Files are read once, when the application starts, so an edit shows after a restart (LPHP read them on each request).
+
+```toml
+updated = "Updated"
+greeting = "Hello, :name"
+
+[cart]                         # a table whose keys are all plural forms is one message
+"=0" = "Your cart is empty"
+one = ":count item in your cart"
+other = ":count items in your cart"
+
+[billing]                      # any other table is a group: billing.paid
+paid = "Paid"
+```
+
+- **In a template:** `{{ "updated"|local }}`, `{{ "greeting"|local(name=user.name) }}` or the function `local("cart", count=cart.size)`. The result is text and is escaped like any other value, so a parameter holding `<script>` prints as `&lt;script&gt;`, and so does HTML written into a message: there is no way to mark a message as trusted HTML. The page's language is the variable `locale` (`<html lang="{{ locale }}">`); a handler that passes its own `locale` replaces it, and then `local` reads that.
+- **In Rust:** take `Arc<Translator>`: `translator.get_for(&request.ctx, "greeting", &[("name", name)])`, or `get(locale, key, params)` for a language you chose, as for a mail in the recipient's. `has`, `available`, `default_locale`. A command or a job has no request and gets the default language.
+- **Placeholders** are `:name`, replaced in one pass: a value holding `:other` is not read again, a `:name` without a parameter stays as written, and `12:30` is not a placeholder.
+- **Plurals:** a `count` parameter chooses the form by the language's own CLDR rules (`zero`, `one`, `two`, `few`, `many`, `other`; Russian has `few` and `many`, Bengali counts 0 as `one`). `"=0"`, `"=1"` match exactly and are tried first. `other` is required, and is used when there is no count or it is not a whole number. A language the rules do not know reads as English does. A message found in the fallback language is pluralised by *that* language's rules.
+- **Modules:** a module's key is prefixed with its name, `Notes.title`, so no two modules collide and a removed one takes its keys with it. The application's `lang/en.toml` may change one by writing `[Notes]` and the key: it is read after the modules'.
+- **A missing key** is looked up in the language, then each less specific form of it (`bn-BD`, `bn`), then the default language, and if all miss the key is shown, so that it is visible on the page. It is logged at `debug` on the channel `i18n`.
+
+**Which language a request has**, the first that names one there is a file for: the `language` cookie (the visitor chose), then the visitor's country, then `Accept-Language` in its order of preference (at most 1 KiB and 20 entries are read), then `localization.locale`, then `en`, then the first file. Each is tried from the most to the least specific form, and a value that is not a language tag at all (`../../config`) is skipped. With one language nothing is chosen and nothing is done. The country is the value of the header `localization.country_header` names (`CF-IPCountry`), **read only when the request came from a proxy in `http.trusted_proxies`** (anybody else could write their own), mapped to a language by `[countries]` in `config/localization.toml`, the application's policy for visitors from each country: a visitor in Bangladesh whose browser is in English sees Bengali until they choose otherwise. `Translator::remember("bn")` makes the cookie, and a 400 for a language there is not a file for, so a form's value can be passed to it as it is:
+
+```rust
+r.post("/language", |request: Request, translator: Arc<Translator>| async move {
+    let cookie = translator.remember(&request.input("locale").unwrap_or_default())?;
+    Response::redirect("/")?.with_cookie(&cookie)
+});
+```
+
+The framework renders no language picker.
+
+**Caches:** a response whose page was made with the visitor's language says `Vary: cookie, accept-language` (and the country header, when one is set), so that a CDN keeps one copy of it for each. Every page rendered by a template counts, since each is given `locale`; a response that rendered no template does not. A country that is found some other way, such as from an address, has no header to name, so do not put a shared page cache in front of pages localized that way.
+
+`lang:list` shows the languages and how many messages each has; `lang:check` lists what each language lacks that the default has, what it has that the default does not, and placeholders that differ (a `:name` dropped or invented), and exits with an error if there is any.
+
+Not built: a MaxMind database as a country source (the header is the only one), a `CountryResolver` to replace it, a language subdirectory such as `lang/admin/`, `setLocale` that is not per call (pass the language to `get`), numbers and dates in a locale's format, translations kept in the database, and right-to-left handling.
+
 ### Request limits and route replacement
 
 The server reads a request body before it routes the request, so bodies are bounded there: `http.max_body_bytes` (1 MiB) each, past it a 413, and `http.max_buffered_bytes` (128 MiB) for all requests in progress, past it a 503. Slow clients can use up the second for as long as `http.request_timeout` allows; it bounds memory, not who gets it.
@@ -948,7 +989,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges, request id headers |
-| Templates | Themes selected by route; module template filters and functions; translations. Slot data for the same partial is loaded again on every page; nothing caches it |
+| Templates | Themes selected by route; module template filters and functions. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
 | Mail | `sendmail`, transports for provider APIs, inline images |
@@ -956,6 +997,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Queue | Pushing a job inside a transaction (outbox), `file` and `memory` stores, backoff jitter, a worker memory limit |
 | Scheduler | Conditions on a task (`when`), keeping what a task printed, `file` and `redis` lock stores, `--dry-run`, installing the cron line or timer |
 | Storage | An S3 driver, streaming a file in or out, signed temporary URLs (a disk's own; routes have `SignedUrls`), `storage:*` commands, serving a disk |
+| Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |
 | Observability | Request ids, profiling, query diagnostics; shipping logs to another service, `syslog` |
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |

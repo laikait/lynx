@@ -93,6 +93,12 @@ impl TrustedProxies {
         self.0.contains(address)
     }
 
+    /// Whether `peer` is a proxy that is trusted: what it forwards, such as a
+    /// visitor's country, is believed. Anything else is whatever the client wrote.
+    pub fn trusts(&self, peer: IpAddr) -> bool {
+        self.contains(peer.to_canonical())
+    }
+
     /// Whether a trusted proxy says the request reached it over HTTPS. The server
     /// itself speaks plain HTTP, so nothing else can tell.
     pub fn https(&self, peer: IpAddr, headers: &HeaderMap) -> bool {
