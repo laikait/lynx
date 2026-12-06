@@ -364,6 +364,61 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
 
     commands
         .add(
+            "workflow:prune",
+            ENGINE,
+            |_: Input,
+             inbox: Arc<lynx_workflow::Inbox>,
+             audit: Arc<lynx_workflow::Audit>,
+             imports: Arc<lynx_workflow::Imports>,
+             connections: Arc<Connections>,
+             config: Arc<Config>| async move {
+                let retention = lynx_workflow::Retention::from_config(&config);
+                let (mut inboxed, mut audited, mut imported) = (0, 0, 0);
+                if retention.inbox > 0 {
+                    inboxed = inbox.prune(retention.inbox).await?;
+                }
+                if retention.audit > 0 {
+                    audited = audit.prune(&connections, retention.audit).await?;
+                }
+                if retention.imports > 0 {
+                    imported = imports.prune(retention.imports).await?;
+                }
+                println!(
+                    "{inboxed} webhook delivery record(s), {audited} audit entr(ies) and {imported} import(s) deleted"
+                );
+                Ok(())
+            },
+        )?
+        .describe("Delete webhook inbox, audit and import records older than workflow.*_days.");
+
+    commands
+        .add(
+            "openapi:export",
+            ENGINE,
+            |input: Input, description: Arc<lynx_module::ApiDescription>| async move {
+                match input.value("file") {
+                    Some(file) => {
+                        std::fs::write(
+                            file,
+                            format!(
+                                "{}
+",
+                                description.json()
+                            ),
+                        )
+                        .map_err(Error::internal)?;
+                        println!("the API description is written to {file}");
+                    }
+                    None => println!("{}", description.json()),
+                }
+                Ok(())
+            },
+        )?
+        .option("file", None, None)
+        .describe("Print the OpenAPI description of the routes that have an operation, or write it to --file.");
+
+    commands
+        .add(
             "down",
             ENGINE,
             |input: Input, maintenance: Arc<Maintenance>| async move {

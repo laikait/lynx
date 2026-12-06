@@ -29,6 +29,16 @@ impl Inbox {
         Self { queue }
     }
 
+    /// Forgets deliveries received more than `days` ago. A sender that repeats a
+    /// delivery later than that would have it handled again, so keep this longer
+    /// than its retries last.
+    pub async fn prune(&self, days: u64) -> Result<u64> {
+        Query::table(TABLE)
+            .filter("received_at", "<", crate::audit::cutoff(days))
+            .delete(&mut self.queue.database()?)
+            .await
+    }
+
     /// Queues `job` for a delivery that `Webhooks::verify` accepted, unless this
     /// delivery was accepted before. `true` for a new one; `false` for a duplicate,
     /// which should be answered 200 and nothing more.

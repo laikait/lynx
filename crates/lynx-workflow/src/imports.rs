@@ -346,6 +346,33 @@ impl Imports {
         Ok(Some(out))
     }
 
+    /// Deletes the imports that finished (or failed) more than `days` ago, with their
+    /// rejections. The files stay on their disks.
+    pub async fn prune(&self, days: u64) -> Result<u64> {
+        let mut db = self.database()?;
+        let old: Vec<i64> = Query::table(TABLE)
+            .filter_in("state", ["done", "failed"])
+            .filter("finished_at", "<", crate::audit::cutoff(days))
+            .column(&mut db, "id")
+            .await?
+            .iter()
+            .filter_map(|v| if let Sql::Int(id) = v { Some(*id) } else { None })
+            .collect();
+        for chunk in old.chunks(500) {
+            let mut tx = db.begin().await?;
+            Query::table(REJECTIONS)
+                .filter_in("import_id", chunk.iter().copied())
+                .delete(&mut tx)
+                .await?;
+            Query::table(TABLE)
+                .filter_in("id", chunk.iter().copied())
+                .delete(&mut tx)
+                .await?;
+            tx.commit().await?;
+        }
+        Ok(old.len() as u64)
+    }
+
     async fn stop(&self, id: i64, state: &str, error: Option<&str>) {
         let changes = vec![
             ("state", state.into()),

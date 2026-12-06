@@ -243,7 +243,7 @@ LPHP's documentation reports 1.7 ms to bootstrap and boot every module, on its a
 
 ## 7. Scope the plan does not list
 
-LPHP also has: model and repository layer, schema validation, MCP server, OpenAPI, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
+LPHP also has: model and repository layer, schema validation, MCP server, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
 
 Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update in particular does not carry over to a compiled application in its current form.
 
@@ -814,6 +814,35 @@ Two more tools for changes that take several steps, as in LPHP.
 
 `Transaction::insert_unique(table, row)` is the building block: it inserts behind a savepoint and returns `false` for a duplicate key, leaving the transaction usable (PostgreSQL otherwise refuses every statement after a failed one).
 
+### OpenAPI
+
+The API is described as an OpenAPI 3.1 document, built once at boot from what the routes declare. A route is listed only if it says so with `.document(Operation)`, so a page or a login form never appears by accident:
+
+```rust
+r.get("/customers/{id}", show)
+    .name("customers.show")
+    .auth()
+    .document(
+        Operation::new()
+            .summary("One customer")
+            .path(Schema::new().field(Field::int("id").described("The customer id.")))
+            .respond(200, ApiResponse::new("The customer").item(customer()))
+            .respond(404, ApiResponse::new("No such customer")),
+    );
+```
+
+An operation can set `summary`, `description`, `tag` (default: the module), `operation_id` (default: the route name with `_` for `.`), `path`, `query`, `headers`, `body`, `body_type`, `respond(status, ..)`, `respond_otherwise`, `secured` and `deprecated`. A response's body is `.json(schema)`, `.list(schema)`, `.item(schema)` (`{"data": ..}`) or `.collection(schema)` (`{"data": [..], "meta": {..}}`). A path parameter nobody described is a string with the route's `constrain` pattern.
+
+The framework adds what its guards answer before a handler runs, in the error document's shape (`status`, `title`, `message`, `fields`): a 401 and bearer security for a route with `auth` or `can`, a 403 for `can`, a 429 for `rate_limit`. A response you declare yourself wins. `/reports/{year?}` is listed as two paths, because OpenAPI has no optional segment.
+
+Schemas become JSON Schema: types, lengths, ranges, `enum`, `default`, nullable, nesting and `described` words. A `check` closure cannot be handed on, so its expectation is added to the field's description ("Must be kind."). A `pattern` is passed on, anchored, only when a JavaScript-style validator would read it the same way; one that uses flags (`(?i)`), POSIX classes, `\p{..}`, `\A`, `\z`, possessive quantifiers and the like becomes words instead, because a client that checks different input than the server is worse than none.
+
+Handlers are not run, so responses are never guessed: a route without `respond` lists only what the framework adds. Nothing is checked against the document either: `body` describes the request, and the handler still validates it.
+
+A mistake (a described path parameter the path does not have, an operation id used twice, two documented routes at one method and path, a header OpenAPI describes itself) stops the boot with a message naming the route. The same routes give the same bytes, so the file can be committed and diffed. `servers` is `app.url` plus the base path, never read from a request.
+
+`openapi:export` prints the document, or `--file=openapi.json` writes it. Setting `openapi.route = "/openapi.json"` serves it too, with an `ETag` and a 304. It is an ordinary route, so `openapi.auth = true` or `openapi.can = "capability"` guards it, and **in production the boot refuses `openapi.route` with neither**, since the document maps the whole API. `openapi.title` (default `app.name`, else `API`), `openapi.version` (`1.0.0`) and `openapi.description` fill `info`. Not built: the Swagger UI page, the console switches, and `components.schemas` for named schemas, which are written inline.
+
 ### CSV imports
 
 A module declares a kind of import, and any code can start one on a file that sits on a storage disk:
@@ -834,7 +863,9 @@ The job reads each row from the first one not yet done, builds a form from the h
 
 Each row is committed in its own transaction together with the progress counters, and what the handler wrote for a refused row is rolled back to a savepoint. A retry therefore continues after the last committed row and never imports one twice. It first checks the file's fingerprint: if the file was replaced, the import is marked `failed` ("The file changed after the import started") and not retried, because the rows done could no longer be told. The handler's transaction and the progress tables use `imports.connection` (the default connection if unset).
 
-The report has the columns `line`, `problem`, then the file's own header, so the sender can fix the rows and send them again. A cell that starts with `=`, `+`, `-` or `@` and is not a number is written with a leading `'`, because a spreadsheet would run it as a formula. The `error` of a failed import says only that it stopped on an error; the cause is in the log. Nothing deletes finished imports or their rejections, and the file stays on its disk until you delete it.
+The report has the columns `line`, `problem`, then the file's own header, so the sender can fix the rows and send them again. A cell that starts with `=`, `+`, `-` or `@` and is not a number is written with a leading `'`, because a spreadsheet would run it as a formula. The `error` of a failed import says only that it stopped on an error; the cause is in the log. The file stays on its disk until you delete it.
+
+`workflow:prune` (put it on the schedule) deletes what has outlived its retention: `workflow.inbox_days` for webhook inbox records (default 30; keep it longer than the sender retries, or a late repeat is handled again), `workflow.audit_days` for audit entries (default 0, which keeps them for ever; they are pruned on `audit.connection`, the default connection if unset, so set it if the changes are written elsewhere) and `workflow.imports_days` for finished or failed imports with their rejections (default 0, keep). A setting of 0 deletes nothing.
 
 ### Idempotency
 

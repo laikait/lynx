@@ -3,7 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lynx_core::{Config, Error, Result};
-use lynx_database::{Executor, Query, Transaction};
+use lynx_database::{Connections, Executor, Query, Transaction};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -76,6 +76,15 @@ impl Change {
 /// rules of the log (`logging.redact` names more).
 pub struct Audit {
     redact: Vec<String>,
+    connection: Option<String>,
+}
+
+pub(crate) fn cutoff(days: u64) -> i64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    i64::try_from(now.saturating_sub(days.saturating_mul(86_400))).unwrap_or(i64::MAX)
 }
 
 fn reference() -> Result<String> {
@@ -93,7 +102,21 @@ impl Audit {
                 .map(|word| word.to_ascii_lowercase())
                 .filter(|word| !word.is_empty())
                 .collect(),
+            connection: config
+                .str("audit.connection")
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned),
         }
+    }
+
+    /// Deletes entries older than `days`, from `audit.connection` (the default
+    /// one if unset), which should be the connection the changes are written on.
+    pub async fn prune(&self, connections: &Connections, days: u64) -> Result<u64> {
+        let mut db = connections.get(self.connection.as_deref())?;
+        Query::table(TABLE)
+            .filter("occurred_at", "<", cutoff(days))
+            .delete(&mut db)
+            .await
     }
 
     /// Writes an entry as a part of `tx`, so that it exists if the change commits

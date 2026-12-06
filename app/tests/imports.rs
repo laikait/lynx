@@ -225,3 +225,82 @@ async fn a_file_that_cannot_be_imported_is_refused_when_it_is_started() {
     assert!(imports.report(99).await.unwrap().is_none());
     let _ = json!(null);
 }
+
+#[tokio::test]
+async fn old_records_are_pruned_and_recent_ones_stay() {
+    let booted = boot(100).await;
+    let mut db = booted.services.get::<Connections>().unwrap().get(None).unwrap();
+    let fresh = i64::MAX / 2;
+    for (state, finished) in [("done", 0), ("failed", 0), ("running", 0), ("done", fresh)] {
+        let id = Query::table("csv_imports")
+            .insert_id(
+                &mut db,
+                vec![
+                    ("kind", "people".into()),
+                    ("disk", "scratch".into()),
+                    ("file", "f.csv".into()),
+                    ("fingerprint", "x".into()),
+                    ("headers", "[]".into()),
+                    ("state", state.into()),
+                    ("total", 0.into()),
+                    ("processed", 0.into()),
+                    ("accepted", 0.into()),
+                    ("rejected", 0.into()),
+                    ("created_at", 0.into()),
+                    ("finished_at", finished.into()),
+                ],
+            )
+            .await
+            .unwrap();
+        let row = vec![
+            ("import_id", id.into()),
+            ("line", 2.into()),
+            ("problem", "p".into()),
+            ("cells", "[]".into()),
+        ];
+        Query::table("csv_import_rejections")
+            .insert(&mut db, row)
+            .await
+            .unwrap();
+    }
+    let imports = booted.services.get::<Imports>().unwrap();
+    assert_eq!(imports.prune(1).await.unwrap(), 2);
+    assert_eq!(Query::table("csv_imports").count(&mut db).await.unwrap(), 2);
+    assert_eq!(Query::table("csv_import_rejections").count(&mut db).await.unwrap(), 2);
+
+    for (table, column, id) in [
+        ("webhook_inbox", "received_at", Some("a")),
+        ("audit_history", "occurred_at", None),
+    ] {
+        for at in [0, fresh] {
+            let mut row = vec![(column, at.into())];
+            match id {
+                Some(_) => row.extend([("id", format!("i{at}").into()), ("source", "s".into())]),
+                None => row.extend([
+                    ("reference", format!("r{at}").into()),
+                    ("actor", "a".into()),
+                    ("action", "a".into()),
+                    ("entity", "e".into()),
+                    ("entity_id", "1".into()),
+                    ("before_data", "null".into()),
+                    ("after_data", "null".into()),
+                ]),
+            }
+            Query::table(table).insert(&mut db, row).await.unwrap();
+        }
+    }
+    let connections = booted.services.get::<Connections>().unwrap();
+    assert_eq!(booted.services.get::<lynx::Inbox>().unwrap().prune(1).await.unwrap(), 1);
+    assert_eq!(
+        booted
+            .services
+            .get::<lynx::Audit>()
+            .unwrap()
+            .prune(&connections, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(Query::table("webhook_inbox").count(&mut db).await.unwrap(), 1);
+    assert_eq!(Query::table("audit_history").count(&mut db).await.unwrap(), 1);
+}

@@ -31,7 +31,9 @@ pub use lynx_idempotency::{Keys as IdempotencyKeys, Settings as IdempotencySetti
 pub use lynx_log::{LogLayer, LogSettings, Logs, Record as LogRecord, Writer as LogWriter};
 pub use lynx_mail::{MAIL_MESSAGE, MAIL_SENT, Mail, Mailer, Outgoing, Sent};
 pub use lynx_migration::{Migration, Migrator, Owned, Seeder, seed};
+pub use lynx_module::ApiDescription;
 pub use lynx_module::{Booted, Embedded, Engine, ModuleContext};
+pub use lynx_openapi::{Described as DescribedRoute, Operation, Response as ApiResponse, Settings as OpenApiSettings};
 pub use lynx_queue::{
     Count, Failed, JOB_FAILED, JOB_FINISHED, JOB_QUEUED, JOB_STARTED, Job, JobEvent, Outcome, Queue, WorkOptions,
     Worked,

@@ -73,6 +73,8 @@ pub struct Route<H> {
     pub can: Vec<&'static str>,
     /// Per client address. An unreadable one keeps its text, to stop the boot.
     pub rate_limit: Option<std::result::Result<Limit, String>>,
+    /// What the API description says about the route; without it the route is left out.
+    pub openapi: Option<lynx_openapi::Operation>,
     constraints: HashMap<String, String>,
 }
 
@@ -91,6 +93,7 @@ impl<H> Route<H> {
             auth: false,
             can: Vec::new(),
             rate_limit: None,
+            openapi: None,
             constraints: HashMap::new(),
         }
     }
@@ -110,6 +113,7 @@ impl<H> Route<H> {
             auth: self.auth,
             can: self.can,
             rate_limit: self.rate_limit,
+            openapi: self.openapi,
             constraints: self.constraints,
         })
     }
@@ -170,6 +174,20 @@ impl<H> Route<H> {
     pub fn without_csrf(&mut self) -> &mut Self {
         self.csrf = false;
         self
+    }
+
+    /// Puts the route in the API description (`openapi:export`, and `openapi.route`).
+    /// Only routes that say so are listed.
+    pub fn document(&mut self, operation: lynx_openapi::Operation) -> &mut Self {
+        self.openapi = Some(operation);
+        self
+    }
+
+    /// The patterns of the parameters that have one, by name.
+    pub fn constraints(&self) -> Vec<(String, String)> {
+        let mut all: Vec<_> = self.constraints.iter().map(|(n, p)| (n.clone(), p.clone())).collect();
+        all.sort();
+        all
     }
 
     /// A regular expression one parameter's segment must match in full.

@@ -74,6 +74,7 @@ struct Spec {
     pattern: Option<(Regex, String)>,
     choices: Vec<Value>,
     checks: Vec<(String, Check)>,
+    description: Option<String>,
 }
 
 /// Marks a [`Field`] holding a string.
@@ -120,6 +121,7 @@ fn field<K>(name: &str, kind: Kind) -> Field<K> {
             pattern: None,
             choices: Vec::new(),
             checks: Vec::new(),
+            description: None,
         },
         kind: PhantomData,
     }
@@ -259,6 +261,12 @@ impl<K> Field<K> {
         self
     }
 
+    /// Words for whoever reads the API description; it changes nothing about the checks.
+    pub fn described(mut self, text: &str) -> Self {
+        self.spec.description = Some(text.to_owned());
+        self
+    }
+
     /// The value may be null. Whether the key may be absent is a separate question.
     pub fn nullable(mut self) -> Self {
         self.spec.nullable = true;
@@ -326,6 +334,52 @@ impl Schema {
             .iter()
             .filter(|f| f.required && f.default.is_none())
             .map(|f| f.name.as_str())
+            .collect()
+    }
+
+    /// This schema as a JSON Schema (draft 2020-12, as OpenAPI 3.1 uses): an object
+    /// with one property per field. What a closure decides (`check`) cannot be
+    /// handed on, so its expectation is added to the field's description. A pattern
+    /// is passed on only when it means the same to a JavaScript-style validator.
+    pub fn json_schema(&self) -> Value {
+        let mut properties = Map::new();
+        for spec in &self.fields {
+            properties.insert(spec.name.clone(), spec.json_schema());
+        }
+        let required: Vec<Value> = self
+            .fields
+            .iter()
+            .filter(|f| f.required && f.default.is_none())
+            .map(|f| Value::String(f.name.clone()))
+            .collect();
+        let mut schema = Map::new();
+        schema.insert("type".into(), "object".into());
+        schema.insert("properties".into(), Value::Object(properties));
+        if !required.is_empty() {
+            schema.insert("required".into(), Value::Array(required));
+        }
+        Value::Object(schema)
+    }
+
+    /// Each field as an OpenAPI parameter `in` the given place (`query`, `header`
+    /// or `path`); a path parameter is always required.
+    pub fn parameters(&self, place: &str) -> Vec<Value> {
+        self.fields
+            .iter()
+            .map(|spec| {
+                let mut schema = spec.json_schema();
+                let description = schema.as_object_mut().and_then(|o| o.remove("description"));
+                let mut parameter = Map::new();
+                parameter.insert("name".into(), spec.name.clone().into());
+                parameter.insert("in".into(), place.into());
+                let required = place == "path" || (spec.required && spec.default.is_none());
+                parameter.insert("required".into(), required.into());
+                if let Some(description) = description {
+                    parameter.insert("description".into(), description);
+                }
+                parameter.insert("schema".into(), schema);
+                Value::Object(parameter)
+            })
             .collect()
     }
 
@@ -404,6 +458,33 @@ impl Schema {
         }
         shaped
     }
+}
+
+/// A pattern that must match a whole value, as a JSON Schema `pattern`, or `None`
+/// when a JavaScript-style validator would read it differently.
+pub fn json_pattern(pattern: &str) -> Option<String> {
+    portable(pattern).then(|| format!("^(?:{pattern})$"))
+}
+
+// A pattern that a JavaScript-style validator reads as this crate's regex does:
+// no flags, classes or escapes that only one of them has.
+fn portable(pattern: &str) -> bool {
+    const ESCAPES: &str = "AzZpPxhHQEB";
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if chars.next().is_some_and(|escaped| ESCAPES.contains(escaped)) {
+                    return false;
+                }
+            }
+            '(' if chars.peek() == Some(&'?') => return false,
+            '[' if chars.peek() == Some(&':') => return false,
+            '+' | '*' | '?' if chars.peek() == Some(&'+') => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 fn join(path: &str, name: &str) -> String {
@@ -486,6 +567,89 @@ impl Spec {
         }
         self.measure(&converted, path, problems);
         converted
+    }
+
+    fn json_schema(&self) -> Value {
+        let mut schema = Map::new();
+        let kind = match &self.kind {
+            Kind::Text => "string",
+            Kind::Integer => "integer",
+            Kind::Float => "number",
+            Kind::Boolean => "boolean",
+            Kind::Object(_) => "object",
+            Kind::List(_) => "array",
+        };
+        if self.nullable {
+            schema.insert("type".into(), Value::Array(vec![kind.into(), "null".into()]));
+        } else {
+            schema.insert("type".into(), kind.into());
+        }
+        match &self.kind {
+            Kind::Object(inner) => {
+                if let Value::Object(inner) = inner.json_schema() {
+                    schema.extend(inner.into_iter().filter(|(key, _)| key != "type"));
+                }
+            }
+            Kind::List(element) => {
+                schema.insert("items".into(), element.json_schema());
+            }
+            _ => {}
+        }
+        let (min_key, max_key) = match self.kind {
+            Kind::Text => ("minLength", "maxLength"),
+            Kind::List(_) => ("minItems", "maxItems"),
+            _ => ("", ""),
+        };
+        if !min_key.is_empty() {
+            if let Some(min) = self.min_size {
+                schema.insert(min_key.into(), min.into());
+            }
+            if let Some(max) = self.max_size {
+                schema.insert(max_key.into(), max.into());
+            }
+        }
+        if let Some(min) = self.min_int {
+            schema.insert("minimum".into(), min.into());
+        }
+        if let Some(max) = self.max_int {
+            schema.insert("maximum".into(), max.into());
+        }
+        for (key, bound) in [("minimum", self.min_float), ("maximum", self.max_float)] {
+            if let Some(number) = bound.and_then(Number::from_f64) {
+                schema.insert(key.into(), number.into());
+            }
+        }
+        if !self.choices.is_empty() {
+            schema.insert("enum".into(), Value::Array(self.choices.clone()));
+        }
+        if let Some(default) = &self.default {
+            schema.insert("default".into(), default.clone());
+        }
+        let mut words: Vec<String> = Vec::new();
+        if let Some(description) = &self.description {
+            words.push(description.clone());
+        }
+        if let Some((regex, expectation)) = &self.pattern {
+            // The whole value must match, which a JSON Schema pattern does not say.
+            let source = regex
+                .as_str()
+                .strip_prefix("^(?:")
+                .and_then(|r| r.strip_suffix(")$"))
+                .unwrap_or_else(|| regex.as_str());
+            match json_pattern(source) {
+                Some(pattern) => {
+                    schema.insert("pattern".into(), pattern.into());
+                }
+                None => words.push(format!("Must be {expectation}.")),
+            }
+        }
+        for (expectation, _) in &self.checks {
+            words.push(format!("Must be {expectation}."));
+        }
+        if !words.is_empty() {
+            schema.insert("description".into(), words.join(" ").into());
+        }
+        Value::Object(schema)
     }
 
     fn measure(&self, value: &Value, path: &str, problems: &mut Invalid) {
@@ -658,5 +822,44 @@ mod tests {
     #[should_panic(expected = "the default of a field")]
     fn a_default_that_breaks_its_own_rules_panics() {
         let _ = Schema::new().field(Field::int("n").range(1..).default(0));
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::*;
+
+    #[test]
+    fn a_pattern_only_this_crate_reads_becomes_words() {
+        let schema = Schema::new()
+            .field(Field::string("a").pattern("[a-z]+", "lower case"))
+            .field(Field::string("b").pattern("(?i)[a-z]+", "letters"))
+            .field(Field::string("c").pattern(r"\p{L}+", "letters of any script"));
+        let json = schema.json_schema();
+        assert_eq!(json["properties"]["a"]["pattern"], "^(?:[a-z]+)$");
+        for name in ["b", "c"] {
+            assert!(json["properties"][name].get("pattern").is_none());
+            assert!(
+                json["properties"][name]["description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Must be letters")
+            );
+        }
+        assert_eq!(json["required"], serde_json::json!(["a", "b", "c"]));
+    }
+
+    #[test]
+    fn nested_objects_and_lists_keep_their_shape() {
+        let inner = Schema::new().field(Field::int("n").range(0..=9));
+        let schema = Schema::new()
+            .field(Field::object("o", inner.clone()))
+            .field(Field::list("l", Field::int("x")).size(1..=3))
+            .field(Field::collection("c", inner));
+        let json = schema.json_schema();
+        assert_eq!(json["properties"]["o"]["properties"]["n"]["maximum"], 9);
+        assert_eq!(json["properties"]["l"]["items"]["type"], "integer");
+        assert_eq!(json["properties"]["l"]["maxItems"], 3);
+        assert_eq!(json["properties"]["c"]["type"], "array");
     }
 }

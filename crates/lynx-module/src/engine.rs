@@ -15,7 +15,7 @@ use lynx_i18n::Translator;
 use lynx_mail::{Mail, MailSettings, Mailer};
 use lynx_migration::{Migration, Owned, Seeder};
 use lynx_queue::{Handler, Queue, QueueSettings};
-use lynx_routing::{Router, Urls};
+use lynx_routing::{Route, Router, Urls};
 use lynx_schedule::{ScheduleCollector, ScheduleSettings, Scheduler};
 use lynx_security::{Csrf, CsrfExempt, Encrypter, KnownDevices, Maintenance, RateLimiter, SignedUrls, client_key};
 use lynx_session::Sessions;
@@ -372,6 +372,35 @@ impl Engine {
             slots,
         )?;
         let base_path = config.base_path()?;
+        // Served like any route, so its own guards apply. It is built from the routes
+        // of the modules only: the route that serves it is not in it.
+        let description = Arc::new(crate::openapi::ApiDescription::build(&config, &base_path, &routes)?);
+        builder.shared(description.clone());
+        if let Some(path) = config.str("openapi.route").filter(|p| !p.is_empty()) {
+            let mut served = Route::new(
+                "GET",
+                path,
+                ENGINE,
+                lynx_core::binder(
+                    |request: lynx_http::Request, description: Arc<crate::openapi::ApiDescription>| async move {
+                        Ok(description.respond(&request))
+                    },
+                ),
+            );
+            served.name = Some("openapi".to_owned());
+            // It maps the whole API: in production somebody has to be named to read it.
+            let can = config.str("openapi.can").filter(|c| !c.is_empty());
+            served.auth = can.is_some() || config.bool("openapi.auth", false);
+            if let Some(can) = can {
+                served.can.push(Box::leak(can.to_owned().into_boxed_str()));
+            }
+            if !served.auth && config.str("app.env").unwrap_or("production") == "production" {
+                return Err(Error::boot(
+                    "openapi.route is set in production without openapi.auth or openapi.can: the description maps the whole API",
+                ));
+            }
+            routes.push(served);
+        }
         let mut urls = Urls::new(&routes).under(&base_path);
         if let Some(address) = config.str("app.url").filter(|a| !a.is_empty()) {
             urls = urls.at(address)?;

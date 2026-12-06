@@ -35,6 +35,7 @@ lynx-security = { path = "crates/lynx-security" }
 lynx-auth = { path = "crates/lynx-auth" }
 lynx-asset = { path = "crates/lynx-asset" }
 lynx-mail = { path = "crates/lynx-mail" }
+lynx-openapi = { path = "crates/lynx-openapi" }
 lynx-queue = { path = "crates/lynx-queue" }
 lynx-schedule = { path = "crates/lynx-schedule" }
 

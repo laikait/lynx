@@ -16,6 +16,25 @@ pub use audit::{Audit, Change, Entry};
 pub use imports::{Import, ImportSettings, Imports, RowHandler, RunImport, Status as ImportStatus};
 pub use inbox::Inbox;
 
+/// How long each table of this crate is kept, in days; 0 keeps it for ever.
+/// `workflow.inbox_days` (30), `workflow.audit_days` (0), `workflow.imports_days` (0).
+#[derive(Debug, Clone, Copy)]
+pub struct Retention {
+    pub inbox: u64,
+    pub audit: u64,
+    pub imports: u64,
+}
+
+impl Retention {
+    pub fn from_config(config: &lynx_core::Config) -> Self {
+        Self {
+            inbox: config.u64("workflow.inbox_days", 30),
+            audit: config.u64("workflow.audit_days", 0),
+            imports: config.u64("workflow.imports_days", 0),
+        }
+    }
+}
+
 use lynx_migration::Migration;
 
 pub const MIGRATION_NAME: &str = "2026_12_08_000000_create_workflow_tables";

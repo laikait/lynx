@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 lynx-core.workspace = true
+lynx-openapi.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true
 unicode-normalization.workspace = true

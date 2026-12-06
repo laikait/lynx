@@ -4,9 +4,11 @@
 
 mod context;
 mod engine;
+mod openapi;
 mod resolve;
 
 pub use context::{
     CommandCollector, Embedded, FilterCollector, HandlerBinder, HookCollector, ModuleContext, RouteCollector,
 };
 pub use engine::{Booted, Engine, ModuleInfo};
+pub use openapi::ApiDescription;
