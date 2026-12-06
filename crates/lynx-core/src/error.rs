@@ -17,6 +17,10 @@ pub enum Error {
     /// A row that had to be unique was there already. A 409; the message is
     /// logged, never sent to a client.
     Duplicate(String),
+    /// A row was changed, or deleted, by somebody else after it was read, and a
+    /// write that would have overwritten that was refused. A 409: the client is
+    /// told to reload and try again. The message is logged.
+    Stale(String),
     /// Anything else. The message is logged, never sent to a client.
     Internal(String),
 }
@@ -51,7 +55,7 @@ impl fmt::Display for Error {
             Self::Http { status, message } => write!(f, "{status} {message}"),
             Self::Throttled { retry_after, .. } => write!(f, "429 retry after {retry_after}s"),
             Self::Invalid(problems) => problems.fmt(f),
-            Self::Duplicate(message) | Self::Internal(message) => f.write_str(message),
+            Self::Duplicate(message) | Self::Stale(message) | Self::Internal(message) => f.write_str(message),
         }
     }
 }

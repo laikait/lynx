@@ -193,6 +193,27 @@ impl Transaction {
         self.point("RELEASE SAVEPOINT", name).await
     }
 
+    /// Inserts a row that may already be there, and says whether it was new. A
+    /// duplicate of a unique key leaves the transaction usable: the insert runs
+    /// behind a savepoint, because PostgreSQL refuses everything after a failed
+    /// statement. This is how to claim a key, such as a delivery id, once.
+    pub async fn insert_unique(&mut self, table: &str, row: Vec<(&str, Value)>) -> Result<bool> {
+        const POINT: &str = "unique_claim";
+        self.savepoint(POINT).await?;
+        match Query::table(table).insert(self, row).await {
+            Ok(_) => {
+                self.release(POINT).await?;
+                Ok(true)
+            }
+            Err(Error::Duplicate(_)) => {
+                self.rollback_to(POINT).await?;
+                self.release(POINT).await?;
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn point(&mut self, statement: &str, name: &str) -> Result<()> {
         let name = self.inner.dialect().alias(name)?;
         self.inner

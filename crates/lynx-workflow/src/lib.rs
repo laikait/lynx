@@ -1,0 +1,42 @@
+//! Small tools that keep a multi-step change honest: an audit trail that commits
+//! or rolls back with the change it describes, and a webhook inbox that hands each
+//! delivery to the queue exactly once. As in LPHP.
+//!
+//! Optimistic locking is `Model::VERSION` in `lynx-database`; claiming a key once
+//! is `Transaction::insert_unique` there; pushing a job inside a transaction is
+//! `Queue::push_in`.
+
+mod audit;
+mod inbox;
+
+pub use audit::{Audit, Change, Entry};
+pub use inbox::Inbox;
+
+use lynx_migration::Migration;
+
+pub const MIGRATION_NAME: &str = "2026_12_08_000000_create_workflow_tables";
+
+pub const MIGRATION: Migration = Migration::new(|tables| {
+    tables.create(audit::TABLE, |t| {
+        t.id();
+        // Random, for a link or a reference that does not count entries.
+        t.string("reference").unique();
+        t.string("actor");
+        t.string("action");
+        t.string("entity");
+        t.string("entity_id");
+        t.big_integer("occurred_at");
+        t.text("before_data");
+        t.text("after_data");
+        t.index(&["entity", "entity_id", "occurred_at"]);
+    });
+    tables.create(inbox::TABLE, |t| {
+        t.string("id").unique();
+        t.string("source");
+        t.big_integer("received_at");
+    });
+})
+.reversible(|tables| {
+    tables.drop(inbox::TABLE);
+    tables.drop(audit::TABLE);
+});

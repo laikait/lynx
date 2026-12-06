@@ -263,3 +263,116 @@ fn related_rows_are_matched_by_key() {
     assert_eq!(notes[&1], [(1, "a"), (1, "c")]);
     assert_eq!(notes.get(&3), None);
 }
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Document {
+    id: Option<i64>,
+    title: String,
+    body: String,
+    version: i64,
+}
+
+impl Model for Document {
+    const TABLE: &'static str = "documents";
+    const VERSION: Option<&'static str> = Some("version");
+
+    fn id_mut(&mut self) -> &mut Option<i64> {
+        &mut self.id
+    }
+
+    fn version_mut(&mut self) -> Option<&mut i64> {
+        Some(&mut self.version)
+    }
+}
+
+async fn documents() -> Database {
+    let mut db = Database::open("sqlite::memory:", 1).unwrap();
+    db.execute(
+        "CREATE TABLE documents (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT, version BIGINT)",
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    db
+}
+
+fn draft() -> Tracked<Document> {
+    Tracked::new(Document {
+        id: None,
+        title: "Plan".to_owned(),
+        body: "first".to_owned(),
+        version: 0,
+    })
+}
+
+#[tokio::test]
+async fn the_second_of_two_editors_is_told_it_is_too_late() {
+    let mut db = documents().await;
+    let mut new = draft();
+    store(&mut db, &mut new).await.unwrap();
+    // A row starts at 1, whatever the field held.
+    assert_eq!(new.version, 1);
+
+    let mut ann = find::<Document>(&mut db, 1).await.unwrap().unwrap();
+    let mut bob = find::<Document>(&mut db, 1).await.unwrap().unwrap();
+    ann.body = "ann's words".to_owned();
+    bob.title = "bob's title".to_owned();
+
+    assert!(store(&mut db, &mut ann).await.unwrap());
+    assert_eq!(ann.version, 2);
+    // Bob read version 1; the row is at 2 now. Nothing of his is written.
+    let error = store(&mut db, &mut bob).await.unwrap_err();
+    assert!(matches!(error, Error::Stale(_)), "{error:?}");
+    let row = find::<Document>(&mut db, 1).await.unwrap().unwrap();
+    assert_eq!(
+        (row.title.as_str(), row.body.as_str(), row.version),
+        ("Plan", "ann's words", 2)
+    );
+
+    // Reloaded, Bob's change goes through, and again after that.
+    let mut bob = find::<Document>(&mut db, 1).await.unwrap().unwrap();
+    bob.title = "bob's title".to_owned();
+    assert!(store(&mut db, &mut bob).await.unwrap());
+    bob.body = "more".to_owned();
+    assert!(store(&mut db, &mut bob).await.unwrap());
+    assert_eq!(bob.version, 4);
+    // Nothing changed: nothing written, and no new version.
+    assert!(!store(&mut db, &mut bob).await.unwrap());
+    assert_eq!(bob.version, 4);
+}
+
+#[tokio::test]
+async fn a_stale_delete_is_refused_and_a_gone_row_is_not_found() {
+    let mut db = documents().await;
+    let mut new = draft();
+    store(&mut db, &mut new).await.unwrap();
+    let mut ann = find::<Document>(&mut db, 1).await.unwrap().unwrap();
+    let late = find::<Document>(&mut db, 1).await.unwrap().unwrap();
+    ann.body = "changed".to_owned();
+    store(&mut db, &mut ann).await.unwrap();
+
+    let error = delete(&mut db, late).await.unwrap_err();
+    assert!(matches!(error, Error::Stale(_)), "{error:?}");
+    assert!(delete(&mut db, ann).await.unwrap());
+
+    // The row is gone: a writer is told so, not that it was changed.
+    let mut gone = draft();
+    store(&mut db, &mut gone).await.unwrap();
+    let mut other = find::<Document>(&mut db, 2).await.unwrap().unwrap();
+    assert!(delete(&mut db, gone).await.unwrap());
+    other.body = "too late".to_owned();
+    let error = store(&mut db, &mut other).await.unwrap_err();
+    assert!(matches!(error, Error::Http { status: 404, .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn the_version_is_not_for_hand_editing() {
+    let mut db = documents().await;
+    let mut new = draft();
+    store(&mut db, &mut new).await.unwrap();
+    let mut doc = find::<Document>(&mut db, 1).await.unwrap().unwrap();
+    doc.version = 99;
+    doc.body = "x".to_owned();
+    let error = store(&mut db, &mut doc).await.unwrap_err();
+    assert!(error.to_string().contains("version"), "{error}");
+}

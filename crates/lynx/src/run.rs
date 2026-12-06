@@ -14,6 +14,7 @@ use lynx_database::{Connections, Database};
 use lynx_feature::{Features, Flag};
 use lynx_http::{HttpApp, ServerOptions};
 use lynx_i18n::Translator;
+use lynx_idempotency::Keys as IdempotencyKeys;
 use lynx_log::{LogSettings, Logs, Record};
 use lynx_mail::{Mail, Mailer};
 use lynx_migration::{Migrator, seed};
@@ -352,6 +353,17 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
 
     commands
         .add(
+            "idempotency:prune",
+            ENGINE,
+            |_: Input, keys: Arc<IdempotencyKeys>| async move {
+                println!("{} expired idempotency key(s) deleted", keys.prune().await?);
+                Ok(())
+            },
+        )?
+        .describe("Delete the Idempotency-Key records older than idempotency.ttl_hours.");
+
+    commands
+        .add(
             "down",
             ENGINE,
             |input: Input, maintenance: Arc<Maintenance>| async move {
@@ -495,6 +507,7 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
                     };
                     let exempt = if route.csrf { "" } else { "  (no CSRF check)" };
                     let signed = if route.signed { "  (signed link)" } else { "" };
+                    let once = if route.idempotent { "  (idempotent)" } else { "" };
                     let flagged = route
                         .feature
                         .as_deref()
@@ -505,7 +518,7 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
                         _ => String::new(),
                     };
                     println!(
-                        "{:<7} {:<24} {:<14} {access:<7} {name}{exempt}{signed}{flagged}{limited}",
+                        "{:<7} {:<24} {:<14} {access:<7} {name}{exempt}{signed}{once}{flagged}{limited}",
                         route.method, route.path, route.module
                     );
                 }

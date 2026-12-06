@@ -243,7 +243,7 @@ LPHP's documentation reports 1.7 ms to bootstrap and boot every module, on its a
 
 ## 7. Scope the plan does not list
 
-LPHP also has: model and repository layer, schema validation, MCP server, OpenAPI, webhooks, rate limiting, CSRF, two-factor and social login, idempotency and optimistic locking, CSV imports, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
+LPHP also has: model and repository layer, schema validation, MCP server, OpenAPI, webhooks, rate limiting, CSRF, two-factor and social login, CSV imports, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
 
 Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update in particular does not carry over to a compiled application in its current form.
 
@@ -523,6 +523,8 @@ Differences from LPHP:
 
 As in LPHP, a model is not an active record: it has no `save` or `delete` of its own and loads nothing by itself. `Model` names a table and the `id` field; `serde` supplies the columns, so no code generator is needed. `Tracked<M>` holds a model with the columns it was loaded with and derefs to it. `find`, `store` and `delete` are what a repository calls: `store` inserts a new model and fills in its id, or updates only the columns that differ. A row that has gone is a 404. A field may be a number, `bool`, text, `Vec<u8>`, an enum without data, or an `Option` of one of these; anything else is refused when stored.
 
+**Optimistic locking.** Two people open the same record and both save: the second would silently undo the first. A model with `const VERSION: Option<&str> = Some("version")` (and `version_mut` giving the field) has an integer column that counts writes. A new row starts at 1. `store` and `delete` change the row only if it still has the version the model was loaded with, and `store` raises it by one, in the model as well as in the row. If somebody got there first the answer is `Error::Stale`, which a request turns into a **409** ("Somebody else changed this. Reload it and try again."); a row that has gone is still a 404. Nothing changed means nothing written and no new version. The version is not edited by hand: a changed one is an error. One database round trip more is spent only when the write found no row, to tell the two cases apart. It covers models, not rows written with `Query`. Hidden form fields can carry the version to the next request: load the row, set the fields the form sent, and give the version it was shown by comparing it before `store`.
+
 Differences from LPHP:
 
 - **No identity map.** Each load is its own copy. Two copies that change one column overwrite each other, and there is no version check.
@@ -801,6 +803,30 @@ The framework renders no language picker.
 `lang:list` shows the languages and how many messages each has; `lang:check` lists what each language lacks that the default has, what it has that the default does not, and placeholders that differ (a `:name` dropped or invented), and exits with an error if there is any.
 
 Not built: a MaxMind database as a country source (the header is the only one), a `CountryResolver` to replace it, a language subdirectory such as `lang/admin/`, `setLocale` that is not per call (pass the language to `get`), numbers and dates in a locale's format, translations kept in the database, and right-to-left handling.
+
+### Audit history and the webhook inbox
+
+Two more tools for changes that take several steps, as in LPHP.
+
+**Audit history.** `audit.record(&mut tx, AuditChange::new(actor, action, entity, entity_id).before(json).after(json))` writes who changed what as a row of the caller's transaction, so the entry exists if the change commits and not if it rolls back. It takes a `Transaction`, so it cannot be called outside one. `before` and `after` are JSON and default to `null`: leave out `before` when the change created the record and `after` when it deleted it. Fields whose names look like secrets (`password`, `token`, `card_number`, and `logging.redact` names more) are stored as `[redacted]`, long text is cut and nesting is limited, by the same rules as the log. `audit.history(db, entity, id, limit)` returns the latest entries, newest first, at most 1000. If record ids are per tenant, put the tenant in `entity`.
+
+**Webhook inbox.** `Webhooks::receive` remembers deliveries in the cache, which can lose them. `inbox.accept(&ctx, &delivery, &job)` takes a delivery from `Webhooks::verify` and, in one transaction, claims its key in `webhook_inbox` and writes the job to the queue (`push_in`). It returns `true` for a new delivery and `false` for a duplicate, which should be answered 200. A crash leaves neither a claim without a job nor a job without a claim. Under the `sync` queue the claim is committed, the job runs, and if it fails the claim is let go so the sender's retry is a new delivery. Old rows can be deleted by age (`received_at`) once the sender has stopped retrying.
+
+`Transaction::insert_unique(table, row)` is the building block: it inserts behind a savepoint and returns `false` for a duplicate key, leaving the transaction usable (PostgreSQL otherwise refuses every statement after a failed one).
+
+### Idempotency
+
+A client that times out and sends the same request again must not pay twice. A route marked `.idempotent()` runs once for each `Idempotency-Key` header; without the header it runs as always.
+
+- The first request runs and its answer is kept for `idempotency.ttl_hours` (24).
+- The same key again, from the same caller, gets that answer back with `Idempotency-Replayed: true`, and the handler does not run.
+- The same key while the first request is still running is a **409**. If that request died, its lock lapses after `idempotency.lock_seconds` (60) and a retry takes the key over.
+- The same key for a different request (another route, query or body) is a **422**.
+- A request that failed (an error, or a 5xx) lets its key go, so retrying runs it again. A 2xx, 3xx or 4xx answer is kept, up to `idempotency.max_body_kb` (1024); a larger one is not kept and the key is released.
+- A key is 1 to 255 printable characters, once. Anything else is a 400.
+
+A key belongs to the logged-in user, or to the client address for a guest, so a key somebody else guessed returns nothing. The key is stored hashed, and the answer is encrypted when there is a `security.key`. `Set-Cookie` is never replayed. `idempotency:prune` deletes what has expired, so run it now and then (a scheduled task does it); `route:list` marks the routes. The table comes with `migrate`.
+
 
 ### Feature flags
 

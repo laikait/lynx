@@ -62,6 +62,9 @@ pub struct Route<H> {
     pub csrf: bool,
     /// Off unless the route asks: the link must have been signed here.
     pub signed: bool,
+    /// Off unless the route asks: a repeated request with the same `Idempotency-Key`
+    /// gets the first answer back and does not run again.
+    pub idempotent: bool,
     /// The feature flag the route is behind: a 404 while it is off for the caller.
     pub feature: Option<String>,
     /// Off unless the route asks: somebody must be logged in.
@@ -83,6 +86,7 @@ impl<H> Route<H> {
             handler,
             csrf: true,
             signed: false,
+            idempotent: false,
             feature: None,
             auth: false,
             can: Vec::new(),
@@ -101,6 +105,7 @@ impl<H> Route<H> {
             module: self.module,
             csrf: self.csrf,
             signed: self.signed,
+            idempotent: self.idempotent,
             feature: self.feature,
             auth: self.auth,
             can: self.can,
@@ -119,6 +124,15 @@ impl<H> Route<H> {
     /// `SignedUrls`. The boot stops without `security.key`.
     pub fn signed(&mut self) -> &mut Self {
         self.signed = true;
+        self
+    }
+
+    /// A request that carries an `Idempotency-Key` header runs once: the same key
+    /// again, by the same caller, gets the first answer back, so a client that
+    /// retries after a timeout does not charge a card twice. Without the header
+    /// the request runs as usual. Needs the `idempotency_keys` table (`migrate`).
+    pub fn idempotent(&mut self) -> &mut Self {
+        self.idempotent = true;
         self
     }
 

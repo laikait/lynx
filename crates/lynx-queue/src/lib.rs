@@ -230,7 +230,8 @@ impl Queue {
         Ok(registered)
     }
 
-    fn database(&self) -> Result<Database> {
+    /// The connection the jobs table is on.
+    pub fn database(&self) -> Result<Database> {
         self.connections.get(self.settings.connection.as_deref())
     }
 

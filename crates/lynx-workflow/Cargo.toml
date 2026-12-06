@@ -1,0 +1,20 @@
+[package]
+name = "lynx-workflow"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lynx-core.workspace = true
+lynx-database.workspace = true
+lynx-log.workspace = true
+lynx-migration.workspace = true
+lynx-queue.workspace = true
+lynx-webhook.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true

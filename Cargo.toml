@@ -26,6 +26,8 @@ lynx-storage = { path = "crates/lynx-storage" }
 lynx-log = { path = "crates/lynx-log" }
 lynx-i18n = { path = "crates/lynx-i18n" }
 lynx-feature = { path = "crates/lynx-feature" }
+lynx-idempotency = { path = "crates/lynx-idempotency" }
+lynx-workflow = { path = "crates/lynx-workflow" }
 lynx-client = { path = "crates/lynx-client" }
 lynx-webhook = { path = "crates/lynx-webhook" }
 lynx-session = { path = "crates/lynx-session" }

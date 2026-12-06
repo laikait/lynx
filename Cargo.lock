@@ -1126,6 +1126,7 @@ dependencies = [
  "lynx-feature",
  "lynx-http",
  "lynx-i18n",
+ "lynx-idempotency",
  "lynx-log",
  "lynx-mail",
  "lynx-migration",
@@ -1139,6 +1140,7 @@ dependencies = [
  "lynx-storage",
  "lynx-template",
  "lynx-webhook",
+ "lynx-workflow",
  "serde",
  "serde_json",
  "tokio",
@@ -1293,6 +1295,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "lynx-idempotency"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "lynx-auth",
+ "lynx-core",
+ "lynx-database",
+ "lynx-http",
+ "lynx-migration",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
+]
+
+[[package]]
 name = "lynx-log"
 version = "0.1.0"
 dependencies = [
@@ -1345,6 +1363,7 @@ dependencies = [
  "lynx-feature",
  "lynx-http",
  "lynx-i18n",
+ "lynx-idempotency",
  "lynx-log",
  "lynx-mail",
  "lynx-migration",
@@ -1356,6 +1375,7 @@ dependencies = [
  "lynx-storage",
  "lynx-template",
  "lynx-webhook",
+ "lynx-workflow",
  "serde_json",
  "tokio",
 ]
@@ -1485,6 +1505,23 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tokio",
+]
+
+[[package]]
+name = "lynx-workflow"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "lynx-core",
+ "lynx-database",
+ "lynx-log",
+ "lynx-migration",
+ "lynx-queue",
+ "lynx-webhook",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tracing",
 ]
 
 [[package]]

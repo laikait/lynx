@@ -179,6 +179,16 @@ impl Engine {
             },
             Owned {
                 module: ENGINE,
+                name: lynx_idempotency::MIGRATION_NAME,
+                item: lynx_idempotency::MIGRATION,
+            },
+            Owned {
+                module: ENGINE,
+                name: lynx_workflow::MIGRATION_NAME,
+                item: lynx_workflow::MIGRATION,
+            },
+            Owned {
+                module: ENGINE,
                 name: lynx_schedule::MIGRATION_NAME,
                 item: lynx_schedule::MIGRATION,
             },
@@ -218,6 +228,7 @@ impl Engine {
         builder.shared(encrypter.clone());
         // A queued job's data is encrypted whenever there is a key to do it with.
         let sealer = encrypter.is_configured().then(|| encrypter.clone() as Arc<dyn Cipher>);
+        let sealed = sealer.clone();
         builder.instance(Connections::from_config(&config).with_cipher(encrypter));
         let queue = QueueSettings::from_config(&config)?;
         builder.singleton(move |b| Ok(Queue::new(queue, b.get::<Connections>()?, b.get::<Hooks>()?, sealer)));
@@ -275,6 +286,18 @@ impl Engine {
         let flags = Flags::from_config(&config)?;
         let any_flags = !flags.is_empty();
         let known_flags = flags.clone();
+        let audit = Arc::new(lynx_workflow::Audit::from_config(&config));
+        builder.shared(audit);
+        builder.singleton(|b| Ok(lynx_workflow::Inbox::new(b.get::<Queue>()?)));
+        let keys = lynx_idempotency::Settings::from_config(&config);
+        builder.singleton(move |b| {
+            Ok(lynx_idempotency::Keys::new(
+                keys.clone(),
+                b.get::<Connections>()?,
+                b.get::<Auth>()?,
+                sealed.clone(),
+            ))
+        });
         builder.singleton(move |b| Ok(Features::new(flags.clone(), b.get::<Auth>()?, b.get::<Filters>()?)));
         let access = access(&mut contexts)?;
         builder.singleton(move |b| Authorizer::new(access, b.get::<Filters>()?));
@@ -541,7 +564,9 @@ impl Engine {
 
         let auth = services.get::<Auth>()?;
         let features = services.get::<Features>()?;
-        let mut http = HttpApp::new(router, hooks, filters).under(&base_path);
+        let mut http = HttpApp::new(router, hooks, filters)
+            .under(&base_path)
+            .idempotent(services.get::<lynx_idempotency::Keys>()?);
         if let Some(maintenance) = maintenance {
             http = http.intercepting(Box::new(move |request| maintenance.intercept(request)));
         }

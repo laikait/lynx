@@ -25,7 +25,9 @@ pub use lynx_http::{
     REQUEST_FAILED, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestInfo, Response, SameSite,
     ServerOptions, UploadedFile, serve,
 };
+pub use lynx_http::{Begun, Idempotency};
 pub use lynx_i18n::{Comparison, Locale, Translator, canonical as language_tag};
+pub use lynx_idempotency::{Keys as IdempotencyKeys, Settings as IdempotencySettings};
 pub use lynx_log::{LogLayer, LogSettings, Logs, Record as LogRecord, Writer as LogWriter};
 pub use lynx_mail::{MAIL_MESSAGE, MAIL_SENT, Mail, Mailer, Outgoing, Sent};
 pub use lynx_migration::{Migration, Migrator, Owned, Seeder, seed};
@@ -48,6 +50,7 @@ pub use lynx_session::{Session, Sessions};
 pub use lynx_storage::{Disk, Driver, LocalDriver, MAX_LISTED, MemoryDriver, Storage};
 pub use lynx_template::Views;
 pub use lynx_webhook::{Delivery, Webhooks, standard_signature};
+pub use lynx_workflow::{Audit, Change as AuditChange, Entry as AuditEntry, Inbox};
 pub use run::run;
 pub use tracing;
 

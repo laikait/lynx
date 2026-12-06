@@ -28,6 +28,24 @@ pub type Interceptor = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
 
 pub type Guard = Box<dyn Fn(&Request, &Route<Handler>) -> Result<Option<Pending>> + Send + Sync>;
 
+/// Makes a request that carries an `Idempotency-Key` run once. The engine gives
+/// the pipeline one for routes that ask with `.idempotent()`.
+pub trait Idempotency: Send + Sync {
+    /// Before the handler: run it (and `finish` with the ticket), or answer with
+    /// what the first request got. An error refuses the request.
+    fn begin<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<Begun>>;
+
+    /// After the handler: keep its answer for the key, or let the key go if it failed.
+    fn finish<'a>(&'a self, ticket: i64, outcome: &'a Result<Response>) -> BoxFuture<'a, ()>;
+}
+
+pub enum Begun {
+    /// Run the handler; the ticket, if there is one, goes to `finish`.
+    Run(Option<i64>),
+    /// The first request's answer.
+    Replay(Response),
+}
+
 /// The part of a guard's check that is still running.
 pub type Pending = BoxFuture<'static, Result<()>>;
 
@@ -93,6 +111,7 @@ pub struct HttpApp {
     hooks: Arc<Hooks>,
     filters: Arc<Filters>,
     guard: Option<Guard>,
+    idempotency: Option<Arc<dyn Idempotency>>,
     interceptor: Option<Interceptor>,
     proxies: TrustedProxies,
     headers: SecurityHeaders,
@@ -107,6 +126,7 @@ impl HttpApp {
             hooks,
             filters,
             guard: None,
+            idempotency: None,
             interceptor: None,
             proxies: TrustedProxies::default(),
             headers: SecurityHeaders::default(),
@@ -120,6 +140,12 @@ impl HttpApp {
     /// that has taken the prefix off. Links the application makes carry it.
     pub fn under(mut self, base: &str) -> Self {
         self.base_path = base.to_owned();
+        self
+    }
+
+    /// Routes marked `.idempotent()` run once per `Idempotency-Key`.
+    pub fn idempotent(mut self, idempotency: Arc<dyn Idempotency>) -> Self {
+        self.idempotency = Some(idempotency);
         self
     }
 
@@ -277,7 +303,19 @@ impl HttpApp {
             pending.await?;
         }
         self.fire(DISPATCH_BEFORE, &ctx, &info).await?;
-        let response = (route.handler)(request).await?;
+        let idempotency = self.idempotency.as_ref().filter(|_| route.idempotent);
+        let mut ticket = None;
+        if let Some(idempotency) = idempotency {
+            match idempotency.begin(&request).await? {
+                Begun::Replay(response) => return Ok(response),
+                Begun::Run(given) => ticket = given,
+            }
+        }
+        let outcome = (route.handler)(request).await;
+        if let (Some(idempotency), Some(ticket)) = (idempotency, ticket) {
+            idempotency.finish(ticket, &outcome).await;
+        }
+        let response = outcome?;
         self.fire(DISPATCH_AFTER, &ctx, &info).await?;
         Ok(response)
     }
@@ -298,6 +336,10 @@ impl HttpApp {
             Error::Duplicate(_) => {
                 tracing::warn!(request = ctx.id(), %error, "request refused");
                 (409, "That already exists.".to_owned())
+            }
+            Error::Stale(_) => {
+                tracing::warn!(request = ctx.id(), %error, "request refused");
+                (409, "Somebody else changed this. Reload it and try again.".to_owned())
             }
             _ => {
                 tracing::error!(request = ctx.id(), %error, "request failed");

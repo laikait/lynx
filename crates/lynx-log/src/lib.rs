@@ -29,7 +29,7 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 pub use database::{DatabaseWriter, MIGRATION, MIGRATION_NAME, TABLE, prune as prune_table};
 pub use layer::LogLayer;
-pub use record::{MAX_FIELDS, MAX_STRING, REDACTED, Record, parse_level};
+pub use record::{MAX_FIELDS, MAX_STRING, REDACTED, Record, made_safe, parse_level};
 pub use writers::{FileWriter, Format, StderrWriter};
 
 const GIVE_UP_AFTER: u32 = 5;

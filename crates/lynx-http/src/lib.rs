@@ -14,9 +14,9 @@ pub use headers::SecurityHeaders;
 pub use http::{Method, header};
 pub use message::{Bearer, Request, Response};
 pub use pipeline::{
-    ASSET_PREFIX, BasePath, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, Files, Guard, Handler, HttpApp,
-    Interceptor, PageRequest, Pending, REQUEST_FAILED, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, RequestInfo,
-    document,
+    ASSET_PREFIX, BasePath, Begun, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, Files, Guard, Handler, HttpApp,
+    Idempotency, Interceptor, PageRequest, Pending, REQUEST_FAILED, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED,
+    RequestInfo, document,
 };
 pub use proxy::{IpSet, TrustedProxies};
 pub use server::{ServerOptions, serve};

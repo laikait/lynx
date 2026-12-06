@@ -48,6 +48,14 @@ pub struct Delivery {
     key: String,
 }
 
+impl Delivery {
+    /// What names this delivery for good: the same for every send of it, and
+    /// not the same for another. Safe to store.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Algorithm {
     Sha256,

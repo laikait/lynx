@@ -170,6 +170,12 @@ pub fn day_of(unix: i64) -> String {
         .to_string()
 }
 
+/// A JSON value with the secrets in it hidden and long text cut, by the rules
+/// of a log line. `extra` names more fields to hide, in lowercase.
+pub fn made_safe(value: Value, extra: &[String]) -> Value {
+    tidy(value, 0, extra)
+}
+
 fn sensitive(name: &str, extra: &[String]) -> bool {
     let name = name.to_ascii_lowercase();
     name == "auth" || SENSITIVE.iter().any(|word| name.contains(word)) || extra.iter().any(|word| name.contains(word))

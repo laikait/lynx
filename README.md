@@ -140,7 +140,7 @@ lynx::store(&mut db, &mut customer).await?; // UPDATE "customers" SET "active" =
 lynx::store(&mut db, &mut Tracked::new(another)).await?; // INSERT, filling in the id
 ```
 
-`lynx::delete` removes a loaded model, and `Tracked::loaded` tracks one you read with a query of your own. Nothing loads lazily: fetch related rows with `filter_in` and match them up with `index_by` or `group_by`.
+A model that names a `VERSION` column is saved only if nobody else saved it since it was loaded; the late writer gets `Error::Stale`, a 409. `lynx::delete` removes a loaded model, and `Tracked::loaded` tracks one you read with a query of your own. Nothing loads lazily: fetch related rows with `filter_in` and match them up with `index_by` or `group_by`.
 
 To keep a text field encrypted in the database, name its column in the model:
 
@@ -217,6 +217,10 @@ To make a link that only this application can have made, such as an unsubscribe 
 Words that vary by language are messages in `lang/en.toml`, `lang/bn.toml` and so on (a module's are in its `Lang/` folder), written `{{ "home.title"|local }}` or `{{ "greeting"|local(name=user.name) }}` in a template. The files are the list of languages; a request gets the one in its `language` cookie, its country's, or its browser's, and `lang:check` shows what a language lacks. See [Translations](docs/architecture.md#translations).
 
 Code can be switched on for some people before everyone: put `new-checkout = { roles = ["staff"], percent = 10 }` in `config/features.toml`, then ask with `{% if feature("new-checkout") %}` in a template, `features.active(&ctx, "new-checkout")` in Rust, or `.feature("new-checkout")` on a route, which is a 404 while it is off. See [Feature flags](docs/architecture.md#feature-flags).
+
+A payment that the client sends twice after a timeout should run once: mark the route `.idempotent()` and a request with an `Idempotency-Key` header gets the first answer back the second time (`Idempotency-Replayed: true`), a different request with the same key is a 422, and one still running is a 409. See [Idempotency](docs/architecture.md#idempotency).
+
+A change that spans steps can leave an audit trail in its own transaction (`audit.record(&mut tx, AuditChange::new(..))`), and a webhook can be handed to the queue exactly once with `inbox.accept(&ctx, &delivery, &job)`. See [Audit history and the webhook inbox](docs/architecture.md#audit-history-and-the-webhook-inbox).
 
 Work that runs at set times is declared with `m.schedules(..)`, as a command, a job or a function with a cron expression or `daily_at("03:00")` and the like. Have one cron line or timer call `schedule:run` every minute, and see `schedule:list` for what is due when. See [Scheduler](docs/architecture.md#scheduler).
 
