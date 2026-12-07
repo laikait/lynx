@@ -16,6 +16,7 @@ lynx-migration.workspace = true
 lynx-template.workspace = true
 lynx-module.workspace = true
 lynx-openapi.workspace = true
+lynx-mcp.workspace = true
 lynx-http.workspace = true
 lynx-session.workspace = true
 lynx-security.workspace = true

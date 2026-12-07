@@ -328,6 +328,11 @@ impl Schema {
         self
     }
 
+    /// The names of every field, in the order they were declared.
+    pub fn names(&self) -> Vec<&str> {
+        self.fields.iter().map(|f| f.name.as_str()).collect()
+    }
+
     /// The names of the fields that have to be there: not optional, and with no default.
     pub fn required(&self) -> Vec<&str> {
         self.fields

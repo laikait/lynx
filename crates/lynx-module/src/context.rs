@@ -71,6 +71,7 @@ pub struct ModuleContext {
     pub(crate) commands: CommandDeclarations,
     pub(crate) jobs: Vec<Handler>,
     pub(crate) imports: Vec<lynx_workflow::Import>,
+    pub(crate) mcp: lynx_mcp::Declared,
     pub(crate) schedules: ScheduleDeclarations,
     pub(crate) slots: Vec<SlotDeclaration>,
     pub(crate) hooks: HookDeclarations,
@@ -95,6 +96,7 @@ impl ModuleContext {
             commands: Vec::new(),
             jobs: Vec::new(),
             imports: Vec::new(),
+            mcp: lynx_mcp::Declared::default(),
             schedules: Vec::new(),
             slots: Vec::new(),
             hooks: Vec::new(),
@@ -186,6 +188,24 @@ impl ModuleContext {
     /// `Imports::start`; see `lynx_workflow::Import`.
     pub fn import(&mut self, import: lynx_workflow::Import) -> &mut Self {
         self.imports.push(import);
+        self
+    }
+
+    /// Offers a tool to MCP clients. See `lynx_mcp`.
+    pub fn mcp_tool(&mut self, tool: lynx_mcp::Tool) -> &mut Self {
+        self.mcp.tools.push(tool.owned_by(self.id));
+        self
+    }
+
+    /// Offers a resource to MCP clients.
+    pub fn mcp_resource(&mut self, resource: lynx_mcp::Resource) -> &mut Self {
+        self.mcp.resources.push(resource.owned_by(self.id));
+        self
+    }
+
+    /// Offers a prompt to MCP clients.
+    pub fn mcp_prompt(&mut self, prompt: lynx_mcp::Prompt) -> &mut Self {
+        self.mcp.prompts.push(prompt.owned_by(self.id));
         self
     }
 

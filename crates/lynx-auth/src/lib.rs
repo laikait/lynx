@@ -216,6 +216,18 @@ impl Auth {
             .map(|a| a.identity))
     }
 
+    /// The active account with this login, or else this id, for a session that is
+    /// not a request (`mcp:stdio --user`). `None` for an unknown or inactive one alike.
+    pub async fn find(&self, login: &str) -> Result<Option<Identity>> {
+        let account = match self.users.by_login(login).await? {
+            Some(account) => Some(account),
+            None => self.users.by_id(login).await?,
+        };
+        Ok(account
+            .filter(|a| a.active && !a.identity.is_guest())
+            .map(|a| a.identity))
+    }
+
     /// Whether somebody is logged in.
     pub async fn check(&self, ctx: &RequestContext) -> Result<bool> {
         Ok(!self.identity(ctx).await?.is_guest())

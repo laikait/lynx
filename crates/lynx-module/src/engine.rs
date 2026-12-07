@@ -371,6 +371,25 @@ impl Engine {
             embedded_templates,
             slots,
         )?;
+        let mcp_settings = lynx_mcp::Settings::from_config(&config)?;
+        if mcp_settings.enabled && mcp_settings.http {
+            let mut served = Route::new(
+                "POST",
+                mcp_settings.path.clone(),
+                ENGINE,
+                lynx_core::binder(
+                    |request: lynx_http::Request, server: Arc<lynx_mcp::Server>, auth: Arc<Auth>| async move {
+                        Ok(lynx_mcp::serve_http(&server, &auth, request).await)
+                    },
+                ),
+            );
+            served.name = Some("mcp".to_owned());
+            // A bearer token proves the caller; the session cookie is not asked.
+            served.csrf = false;
+            routes.push(served);
+        }
+        let server_settings = mcp_settings.clone();
+        builder.singleton(move |b| Ok(lynx_mcp::Server::new(server_settings, b.get::<Authorizer>()?)));
         let base_path = config.base_path()?;
         // Served like any route, so its own guards apply. It is built from the routes
         // of the modules only: the route that serves it is not in it.
@@ -470,9 +489,14 @@ impl Engine {
             },
         ));
         let mut imports = Vec::new();
+        let mut mcp = lynx_mcp::Declared::default();
         for context in &mut contexts {
             jobs.append(&mut context.jobs);
             imports.append(&mut context.imports);
+            let declared = std::mem::take(&mut context.mcp);
+            mcp.tools.extend(declared.tools);
+            mcp.resources.extend(declared.resources);
+            mcp.prompts.extend(declared.prompts);
         }
         let import_settings = lynx_workflow::ImportSettings::from_config(&config);
         builder.singleton(move |b| {
@@ -590,6 +614,7 @@ impl Engine {
         let router = Router::compile(routes)?;
         views.bind(&services)?;
         services.get::<Queue>()?.register(jobs, &services)?;
+        services.get::<lynx_mcp::Server>()?.register(mcp, &services)?;
         services.get::<Scheduler>()?.register(schedules, &services)?;
         commands.check(&services)?;
 

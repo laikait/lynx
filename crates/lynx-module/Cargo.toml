@@ -17,6 +17,7 @@ lynx-http.workspace = true
 bytes.workspace = true
 http.workspace = true
 lynx-openapi.workspace = true
+lynx-mcp.workspace = true
 lynx-session.workspace = true
 lynx-security.workspace = true
 lynx-auth.workspace = true

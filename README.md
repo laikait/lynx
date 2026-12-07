@@ -222,6 +222,8 @@ A payment that the client sends twice after a timeout should run once: mark the 
 
 A change that spans steps can leave an audit trail in its own transaction (`audit.record(&mut tx, AuditChange::new(..))`), and a webhook can be handed to the queue exactly once with `inbox.accept(&ctx, &delivery, &job)`. See [Audit history and the webhook inbox](docs/architecture.md#audit-history-and-the-webhook-inbox).
 
+Modules can offer MCP tools, resources and prompts to AI clients (`m.mcp_tool(McpTool::new(..).permission("invoice.read"))`), served over STDIO (`mcp:stdio --user=ada`) and, if switched on, over HTTP with bearer tokens. A caller without the permission cannot tell a capability exists. See [MCP](docs/architecture.md#mcp).
+
 A route that says `.document(Operation::new()...)` is described in an OpenAPI 3.1 file built from its schemas (`openapi:export`, or `openapi.route` behind a login). See [OpenAPI](docs/architecture.md#openapi).
 
 A CSV file on a storage disk can be imported in the background: each row is checked against a schema and written in its own transaction, rejected rows go to a downloadable report, and a retry carries on after the last row done (`imports.start(&ctx, "people", "uploads", "people.csv")`). See [CSV imports](docs/architecture.md#csv-imports).

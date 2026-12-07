@@ -243,7 +243,7 @@ LPHP's documentation reports 1.7 ms to bootstrap and boot every module, on its a
 
 ## 7. Scope the plan does not list
 
-LPHP also has: model and repository layer, schema validation, MCP server, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
+LPHP also has: model and repository layer, schema validation, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
 
 Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update in particular does not carry over to a compiled application in its current form.
 
@@ -813,6 +813,40 @@ Two more tools for changes that take several steps, as in LPHP.
 **Webhook inbox.** `Webhooks::receive` remembers deliveries in the cache, which can lose them. `inbox.accept(&ctx, &delivery, &job)` takes a delivery from `Webhooks::verify` and, in one transaction, claims its key in `webhook_inbox` and writes the job to the queue (`push_in`). It returns `true` for a new delivery and `false` for a duplicate, which should be answered 200. A crash leaves neither a claim without a job nor a job without a claim. Under the `sync` queue the claim is committed, the job runs, and if it fails the claim is let go so the sender's retry is a new delivery. Old rows can be deleted by age (`received_at`) once the sender has stopped retrying.
 
 `Transaction::insert_unique(table, row)` is the building block: it inserts behind a savepoint and returns `false` for a duplicate key, leaving the transaction usable (PostgreSQL otherwise refuses every statement after a failed one).
+
+### MCP
+
+The Model Context Protocol is how an AI client (a desktop assistant, an editor, an agent) asks the application to do something. A module offers tools to call, resources to read and prompts to fill in, as it declares routes:
+
+```rust
+m.capability("invoice.read", "See invoices.");
+let number = Schema::new().field(Field::string("number").pattern("INV-[0-9]{1,6}", "an invoice number"));
+m.mcp_tool(
+    McpTool::new("invoice.find", "Find an invoice by its number.", number, |call: ToolCall, invoices: Arc<Invoices>| async move {
+        match invoices.find(call.arguments["number"].as_str().unwrap_or_default(), &call.identity).await? {
+            Some(i) => Ok(ToolReply::structured(json!({ "number": i.number, "total": i.total }), "Found it.")),
+            None => Ok(ToolReply::error("No invoice has that number.")),
+        }
+    })
+    .permission("invoice.read"),
+);
+m.mcp_resource(McpResource::new("invoice://{number}", "One invoice.", read_invoice).permission("invoice.read"));
+m.mcp_prompt(McpPrompt::new("invoice.chase", "Draft a reminder.", vec![PromptArgument::new("number", "The invoice number.", true)], chase));
+```
+
+MCP holds no business logic and offers nothing a module did not name: no generic query, no files, no shell. A handler takes its call, then services as `Arc<Service>`, like a route.
+
+- **Names.** A tool or prompt is `a-z`, digits, `.`, `_`, `-`, starting with a letter, at most 128 characters. A resource is an absolute URI (`status://app`), or a template whose placeholders are whole segments (`invoice://{number}`). A placeholder is percent-decoded and refused if it holds a `/` or a control character, but it is still the client's text: look it up, never use it as a path. A name declared twice, a bad name, or a permission no module declares stops the boot and names the module.
+- **Permissions.** A capability may name an auth capability, granted through roles. A caller without it cannot tell the capability exists: it is not listed, and using it answers exactly as an unknown name would. The refusal is logged as a warning on the `mcp` target. Guests get nothing unless `mcp.allow_guests`, and then only what names no permission. The permission is the first check, not the only one: pass `call.identity` to your service to check the record itself.
+- **Tool input** is checked with the tool's `Schema` (listed as its `inputSchema`, with `additionalProperties: false`). A key the schema does not name is refused, and so is anything over 256 KiB. Problems come back as invalid params with up to ten `{path, message}` entries, never echoing a value. An `Error::Invalid` from the handler is reported the same way; any other error is logged and the client is told only "The tool failed."
+- **Answers.** `ToolReply::text`, `::structured(data, summary)` (build the value you mean to send) and `::error(text)` for a failure the model may work around. `McpContent::text`, `::json` and `::blob` for a resource; `Error::not_found()` is "Resource not found." `PromptReply::new(vec![PromptMessage::user(..)])` for a prompt, whose arguments are text: an unknown one or a missing required one is refused before the handler runs.
+- **Logging.** Calls, reads and prompts are logged at info on the `mcp` target with the transport, caller id, capability, module and time. Arguments, results and contents never are.
+
+**STDIO.** `mcp:stdio --user=ada` (a login, then an id; without it, a guest) serves one client over the pipe: one message per line in, one answer per line out, until stdin closes. The session is that user for its whole life, chosen by whoever may run the console. A line over 1 MiB is skipped whole and answered as an invalid request. Keep stdout for protocol messages only: a handler that prints to it breaks the client. `mcp.stdio = false` turns it off.
+
+**HTTP.** With `mcp.http = true`, `POST mcp.path` (`/mcp`) takes one JSON-RPC message per request and answers it (200), or accepts a notification (202). It is stateless: no session id, no event stream. It is a route without the CSRF check, so the session cookie identifies nobody: only a bearer token from the application's token provider does. No token, or a refused one, is a 401 with `WWW-Authenticate: Bearer realm="mcp"` (a refused token is never taken for a guest). An `Origin` that is not `app.url`'s (or, without `app.url`, the `Host`) is a 403, which stops another site and DNS rebinding. A body that is not `application/json` is a 415, an `Accept` without JSON a 406, an `MCP-Protocol-Version` this server does not speak a 400. Supported versions are 2025-06-18, 2025-03-26 and 2024-11-05.
+
+**Settings.** `mcp.enabled` (true) switches all of it; `mcp.name` and `mcp.version` are what `initialize` reports; `mcp.stdio` (true), `mcp.http` (false), `mcp.path` (`/mcp`) and `mcp.allow_guests` (false). `mcp:list` shows every capability, its module and what a caller needs. Not built: hooks and filters around calls, batches, paging of lists, and subscriptions.
 
 ### OpenAPI
 

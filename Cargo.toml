@@ -17,6 +17,7 @@ lynx-schema = { path = "crates/lynx-schema" }
 lynx-routing = { path = "crates/lynx-routing" }
 lynx-console = { path = "crates/lynx-console" }
 lynx-database = { path = "crates/lynx-database" }
+lynx-mcp = { path = "crates/lynx-mcp" }
 lynx-migration = { path = "crates/lynx-migration" }
 lynx-template = { path = "crates/lynx-template" }
 lynx-module = { path = "crates/lynx-module" }
@@ -66,7 +67,7 @@ subtle = "2"
 intl_pluralrules = "7"
 unic-langid = "0.9"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "mysql", "tls-rustls-ring-native-roots"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util", "io-std"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = "0.3"

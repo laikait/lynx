@@ -30,6 +30,11 @@ pub use lynx_i18n::{Comparison, Locale, Translator, canonical as language_tag};
 pub use lynx_idempotency::{Keys as IdempotencyKeys, Settings as IdempotencySettings};
 pub use lynx_log::{LogLayer, LogSettings, Logs, Record as LogRecord, Writer as LogWriter};
 pub use lynx_mail::{MAIL_MESSAGE, MAIL_SENT, Mail, Mailer, Outgoing, Sent};
+pub use lynx_mcp::{
+    Content as McpContent, Prompt as McpPrompt, PromptArgument, PromptCall, PromptMessage, PromptReply, ReadCall,
+    Resource as McpResource, Server as McpServer, Session as McpSession, Tool as McpTool, ToolCall, ToolReply,
+    serve_stdio,
+};
 pub use lynx_migration::{Migration, Migrator, Owned, Seeder, seed};
 pub use lynx_module::ApiDescription;
 pub use lynx_module::{Booted, Embedded, Engine, ModuleContext};
