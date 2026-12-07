@@ -37,7 +37,7 @@ pub use lynx_mcp::{
 };
 pub use lynx_migration::{Migration, Migrator, Owned, Seeder, seed};
 pub use lynx_module::ApiDescription;
-pub use lynx_module::{Booted, Embedded, Engine, ModuleContext};
+pub use lynx_module::{ACTIVATION_FILE, Activation, Booted, Embedded, Engine, ModuleContext, ModuleInfo};
 pub use lynx_openapi::{Described as DescribedRoute, Operation, Response as ApiResponse, Settings as OpenApiSettings};
 pub use lynx_queue::{
     Count, Failed, JOB_FAILED, JOB_FINISHED, JOB_QUEUED, JOB_STARTED, Job, JobEvent, Outcome, Queue, WorkOptions,

@@ -21,13 +21,9 @@ use lynx_security::{Csrf, CsrfExempt, Encrypter, KnownDevices, Maintenance, Rate
 use lynx_session::Sessions;
 use lynx_template::{Slots, Views};
 
+use crate::activation::{Activation, Declare, ENGINE, Installed};
 use crate::context::{CommandCollector, FilterCollector, HookCollector, ModuleContext, RouteCollector};
 use crate::resolve::{Declared, SHARED, order};
-
-type Declare = fn(&mut ModuleContext);
-
-// Owns what the engine itself declares; no module may take the name.
-const ENGINE: &str = "Engine";
 
 pub struct Engine {
     config: Config,
@@ -36,7 +32,7 @@ pub struct Engine {
     runtime: Option<PathBuf>,
     storage: Option<PathBuf>,
     lang: Option<PathBuf>,
-    modules: Vec<(&'static str, Declare)>,
+    modules: Vec<Installed>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +40,8 @@ pub struct ModuleInfo {
     pub id: &'static str,
     pub version: String,
     pub enabled: bool,
+    /// Off unless `<id>.enabled` or `module:enable` turns it on.
+    pub opt_in: bool,
 }
 
 /// A started application. Nothing in it changes from here on.
@@ -55,6 +53,8 @@ pub struct Booted {
     pub seeders: Arc<Vec<Owned<Seeder>>>,
     /// Enabled modules in registration order, then disabled ones.
     pub modules: Vec<ModuleInfo>,
+    /// Turns modules on and off from the next boot (`module:enable`).
+    pub activation: Arc<Activation>,
 }
 
 impl Engine {
@@ -70,8 +70,9 @@ impl Engine {
         }
     }
 
-    /// Where what changes while the application runs is kept: for now the state of
-    /// maintenance mode, `maintenance.json`. Without one there is no maintenance mode.
+    /// Where what changes while the application runs is kept: the state of
+    /// maintenance mode, `maintenance.json`, and the module switches,
+    /// `module-activation.json`. Without one there is neither.
     pub fn runtime(mut self, folder: impl Into<PathBuf>) -> Self {
         self.runtime = Some(folder.into());
         self
@@ -99,7 +100,22 @@ impl Engine {
 
     /// `id` is the module's folder name.
     pub fn module(mut self, id: &'static str, declare: Declare) -> Self {
-        self.modules.push((id, declare));
+        self.modules.push(Installed {
+            id,
+            declare,
+            opt_in: false,
+        });
+        self
+    }
+
+    /// A module that is installed but runs only once `<id>.enabled = true`
+    /// (`config/<id>.toml`) or `module:enable <id>` turns it on.
+    pub fn opt_in(mut self, id: &'static str, declare: Declare) -> Self {
+        self.modules.push(Installed {
+            id,
+            declare,
+            opt_in: true,
+        });
         self
     }
 
@@ -113,23 +129,28 @@ impl Engine {
             lang,
             modules,
         } = self;
-        let disabled = config.strings("modules.disabled");
-        check_ids(&modules, &disabled)?;
+        let activation = Activation::load(modules, &config, runtime.as_deref())?;
+        let disabled = activation.inactive();
 
         // Load: a disabled module's code never runs.
         let mut contexts = Vec::new();
         let mut inactive = Vec::new();
-        for (id, declare) in modules {
-            if disabled.iter().any(|d| d == id) {
+        let mut opt_in = Vec::new();
+        for (module, active) in activation.installed() {
+            if module.opt_in {
+                opt_in.push(module.id);
+            }
+            if !active {
                 inactive.push(ModuleInfo {
-                    id,
+                    id: module.id,
                     version: String::new(),
                     enabled: false,
+                    opt_in: module.opt_in,
                 });
                 continue;
             }
-            let mut context = ModuleContext::new(id);
-            declare(&mut context);
+            let mut context = ModuleContext::new(module.id);
+            (module.declare)(&mut context);
             contexts.push(context);
         }
 
@@ -630,6 +651,7 @@ impl Engine {
                 id: c.id,
                 version: c.version.clone(),
                 enabled: true,
+                opt_in: opt_in.contains(&c.id),
             })
             .collect();
         info.extend(inactive);
@@ -721,6 +743,7 @@ impl Engine {
             migrations: Arc::new(migrations),
             seeders: Arc::new(seeders),
             modules: info,
+            activation: Arc::new(activation),
         })
     }
 }
@@ -752,26 +775,4 @@ fn only<T: Copy>(what: &str, contexts: &[ModuleContext], get: fn(&ModuleContext)
         return Err(Error::boot(format!("both {one} and {other} declare a {what}")));
     }
     Ok(first.map(|(_, declared)| declared))
-}
-
-fn check_ids(modules: &[(&'static str, Declare)], disabled: &[String]) -> Result<()> {
-    for (index, (id, _)) in modules.iter().enumerate() {
-        let valid = id.starts_with(|c: char| c.is_ascii_uppercase())
-            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !valid || *id == ENGINE {
-            return Err(Error::boot(format!("\"{id}\" is not a module name")));
-        }
-        if modules[..index].iter().any(|(other, _)| other == id) {
-            return Err(Error::boot(format!("module {id} is installed twice")));
-        }
-    }
-    for name in disabled {
-        if name == SHARED {
-            return Err(Error::boot("Shared cannot be disabled"));
-        }
-        if !modules.iter().any(|(id, _)| id == name) {
-            return Err(Error::boot(format!("cannot disable {name}: it is not installed")));
-        }
-    }
-    Ok(())
 }

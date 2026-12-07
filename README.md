@@ -64,6 +64,8 @@ cargo run -p app -- module:make BlogPosts
 
 That writes `modules/BlogPosts` (`Cargo.toml`, `build.rs`, `src/lib.rs`, `Templates/index.html`) with a page at `/blog-posts`, adds the dependency to `app/Cargo.toml` and the `.module(..)` line to `app/src/lib.rs`. Run `cargo fmt` (a long name needs re-wrapping), build again and restart to see it. It refuses a name whose page or route name another module already has. `modules/Notes` shows what to add next: a model, a repository, migrations, a command and MCP tools.
 
+A module installed with `.opt_in(..)` instead of `.module(..)` stays off until `config/<Name>.toml` says `enabled = true`. `module:disable Notes` and `module:enable Notes` switch an installed module from the next start, once its dependencies allow it; `module:list` shows what runs. See [Turning modules on and off](docs/architecture.md#turning-modules-on-and-off).
+
 To remove a module, delete its folder and those two lines.
 
 A route handler, command or slot data function names the services it needs as parameters, after the request, input or request context:

@@ -167,6 +167,7 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
         seeders,
         modules,
         services,
+        activation,
         ..
     } = booted;
 
@@ -692,22 +693,51 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
         .describe("Create a module and add it to the app.")
         .argument("name", true);
 
+    let listed = activation.clone();
     commands
         .add("module:list", ENGINE, move |_: Input| {
-            let modules = modules.clone();
+            let (modules, activation) = (modules.clone(), listed.clone());
             async move {
                 for module in modules {
-                    let state = if module.enabled {
-                        module.version.as_str()
-                    } else {
-                        "disabled"
+                    let mut state = match module.enabled {
+                        true => module.version.clone(),
+                        false => "disabled".to_owned(),
                     };
+                    if module.opt_in {
+                        state.push_str("  opt-in");
+                    }
+                    if let Some(on) = activation.switch(module.id) {
+                        state.push_str(if on { "  (module:enable)" } else { "  (module:disable)" });
+                    }
                     println!("{:<20} {state}", module.id);
                 }
                 Ok(())
             }
         })?
-        .describe("List modules in registration order.");
+        .describe("List modules in registration order, then the disabled ones.");
+    for (name, on) in [("module:enable", true), ("module:disable", false)] {
+        let activation = activation.clone();
+        commands
+            .add(name, ENGINE, move |input: Input| {
+                let activation = activation.clone();
+                async move {
+                    let (said, changed) = activation.set(input.required("module")?, on)?;
+                    println!("{said}");
+                    if changed {
+                        if on {
+                            println!("Run migrate if it has tables.");
+                        }
+                        println!("Restart running servers, workers and the scheduler to see it. Each machine keeps its own switches.");
+                    }
+                    Ok(())
+                }
+            })?
+            .describe(match on {
+                true => "Turn an installed module on from the next start.",
+                false => "Turn a module off from the next start; its tables stay.",
+            })
+            .argument("module", true);
+    }
 
     Ok(commands)
 }

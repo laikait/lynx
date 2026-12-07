@@ -283,6 +283,14 @@ Steps 1 to 3 of section 8: the baseline, the core and the thin slice. Step 4, re
 - `RequestContext` holds per-request values behind a lock.
 - A dropped transaction rolls back (tested with a cancelled future).
 
+### Turning modules on and off
+
+A module is installed by its line in `app/src/lib.rs`. `.module("Notes", ..)` runs unless turned off; `.opt_in("Workspaces", ..)` is off until `Workspaces.enabled = true` in `config/Workspaces.toml`. `modules.disabled = ["Notes"]` turns a module off and wins over that flag. A module that is off is installed but its code never runs: not its declarations, routes, commands, services or assets. `module:list` shows it as disabled, and whatever requires it refuses to boot, naming both.
+
+`module:enable Workspaces` and `module:disable Workspaces` keep a switch in `system/runtime/module-activation.json`, which wins over both settings. Before saving, they check the modules that would then run resolve as the boot would: enable what a module requires first, and disable what requires a module first. `Shared` cannot be turned off. A running server, worker or scheduler sees a switch once restarted, each machine keeps its own, and enabling a module does not run its migrations. `modules.runtime = false` leaves the file unread and the commands refused, for a deployment that says everything in `config/`. A switch for a module that is no longer installed does nothing; a file that cannot be read stops the boot, and deleting it removes every switch.
+
+To check a switch, the commands run the declarations of the modules that would run, in a scratch context: a declaration records what a module offers and must do nothing else.
+
 ### Sessions
 
 `lynx-session` follows LPHP's session reference: lazy loading, hashed ids, flash data, change-log commits, idle and absolute limits, and a grace period after regeneration. A handler takes `sessions: Arc<Sessions>` and calls `sessions.open(&request.ctx)`; the engine saves on `response.instance`. `session:gc` removes expired rows, and the engine owns the `sessions` migration.
