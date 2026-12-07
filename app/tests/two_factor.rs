@@ -47,13 +47,25 @@ fn two_factor(booted: &Booted) -> Arc<TwoFactor> {
     booted.services.get::<TwoFactor>().unwrap()
 }
 
-fn now() -> u64 {
-    std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()
+// A key as the authenticator app holds it, and when it was scanned. Codes are
+// worked out from that moment, not from whenever a test asks: otherwise a step
+// that ends between turning it on and asking for "the code that turned it on"
+// gives a fresh code, which the app rightly takes.
+struct Key {
+    secret: String,
+    at: u64,
 }
 
-// What the app shows `steps` periods from now.
-fn shown(secret: &str, steps: u64) -> String {
-    totp::code(secret, now() + steps * STEP).unwrap()
+impl Key {
+    fn new(secret: String) -> Self {
+        let at = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        Self { secret, at }
+    }
+
+    // What the app shows `steps` periods after the key was scanned.
+    fn shown(&self, steps: u64) -> String {
+        totp::code(&self.secret, self.at + steps * STEP).unwrap()
+    }
 }
 
 #[derive(Default, Clone)]
@@ -131,33 +143,34 @@ impl Browser {
     }
 }
 
-// Turns it on for the account, and gives the secret and the recovery codes.
-async fn turn_on(booted: &Booted) -> (String, Vec<String>) {
+// Turns it on for the account, and gives the key and the recovery codes.
+async fn turn_on(booted: &Booted) -> (Key, Vec<String>) {
     let mut browser = Browser::logged_in(booted, ADA).await;
     enrol(&mut browser, booted).await
 }
 
-async fn enrol(browser: &mut Browser, booted: &Booted) -> (String, Vec<String>) {
+async fn enrol(browser: &mut Browser, booted: &Booted) -> (Key, Vec<String>) {
     let form = format!("current_password={TYPED}");
     assert_eq!(
         browser.submit(booted, "/account/two-factor/begin", &form).await,
         "/account/two-factor"
     );
     let page = browser.page(booted, "/account/two-factor").await;
-    let secret = page
-        .split("<code>")
-        .nth(1)
-        .unwrap()
-        .split("</code>")
-        .next()
-        .unwrap()
-        .to_owned();
+    let secret = Key::new(
+        page.split("<code>")
+            .nth(1)
+            .unwrap()
+            .split("</code>")
+            .next()
+            .unwrap()
+            .to_owned(),
+    );
     let response = browser
         .send(
             booted,
             Method::POST,
             "/account/two-factor/confirm",
-            &format!("code={}", shown(&secret, 0)),
+            &format!("code={}", secret.shown(0)),
         )
         .await;
     assert_eq!(response.status, StatusCode::OK, "{}", body(&response));
@@ -193,16 +206,22 @@ async fn it_is_turned_on_in_two_steps_and_shows_the_recovery_codes_once() {
     browser.submit(&booted, "/account/two-factor/begin", &form).await;
     let page = browser.page(&booted, "/account/two-factor").await;
     assert!(page.contains("<svg") && page.contains("Key: <code>"), "{page}");
-    let secret = page
-        .split("<code>")
-        .nth(1)
-        .unwrap()
-        .split("</code>")
-        .next()
-        .unwrap()
-        .to_owned();
+    let secret = Key::new(
+        page.split("<code>")
+            .nth(1)
+            .unwrap()
+            .split("</code>")
+            .next()
+            .unwrap()
+            .to_owned(),
+    );
     // The page can be opened again, and shows the same key.
-    assert!(browser.page(&booted, "/account/two-factor").await.contains(&secret));
+    assert!(
+        browser
+            .page(&booted, "/account/two-factor")
+            .await
+            .contains(&secret.secret)
+    );
 
     // A secret nobody has proved to have scanned turns nothing on.
     for wrong in ["", "000000", "abc"] {
@@ -228,7 +247,7 @@ async fn it_is_turned_on_in_two_steps_and_shows_the_recovery_codes_once() {
             &booted,
             Method::POST,
             "/account/two-factor/confirm",
-            &format!("code={}", shown(&secret, 0)),
+            &format!("code={}", secret.shown(0)),
         )
         .await;
     let page = body(&right);
@@ -260,7 +279,7 @@ async fn it_is_turned_on_in_two_steps_and_shows_the_recovery_codes_once() {
             &booted,
             Method::POST,
             "/account/two-factor/confirm",
-            &format!("code={}", shown(&secret, 1)),
+            &format!("code={}", secret.shown(1)),
         )
         .await;
     assert_eq!(again.status, StatusCode::SEE_OTHER);
@@ -285,7 +304,7 @@ async fn the_password_alone_logs_nobody_in_once_it_is_on() {
     assert!(page.contains("Enter your code"), "{page}");
 
     // Not the code that turned it on, which is over; the next one.
-    assert_eq!(browser.code(&booted, &shown(&secret, 0)).await, "/login/code");
+    assert_eq!(browser.code(&booted, &secret.shown(0)).await, "/login/code");
     assert!(
         browser
             .page(&booted, "/login/code")
@@ -293,7 +312,7 @@ async fn the_password_alone_logs_nobody_in_once_it_is_on() {
             .contains("That code is not right.")
     );
     assert!(!browser.signed_in(&booted).await);
-    assert_eq!(browser.code(&booted, &shown(&secret, 1)).await, "/account");
+    assert_eq!(browser.code(&booted, &secret.shown(1)).await, "/account");
     assert!(browser.signed_in(&booted).await);
     // Nothing is left waiting.
     let again = browser.send(&booted, Method::GET, "/login/code", "").await;
@@ -304,7 +323,7 @@ async fn the_password_alone_logs_nobody_in_once_it_is_on() {
 async fn a_code_works_once_wherever_it_is_used() {
     let booted = boot().await;
     let (secret, _) = turn_on(&booted).await;
-    let code = shown(&secret, 1);
+    let code = secret.shown(1);
 
     let mut first = Browser::default();
     first.password(&booted, "").await;
@@ -319,7 +338,7 @@ async fn a_code_works_once_wherever_it_is_used() {
     // An earlier code is no better.
     let mut other = Browser::default();
     other.password(&booted, "").await;
-    assert_eq!(other.code(&booted, &shown(&secret, 0)).await, "/login/code");
+    assert_eq!(other.code(&booted, &secret.shown(0)).await, "/login/code");
 }
 
 #[tokio::test]
@@ -375,11 +394,11 @@ async fn five_wrong_codes_end_the_wait_and_the_way_back_goes_where_it_was_going(
     assert_eq!(browser.code(&booted, "000000").await, "/login");
     assert!(browser.page(&booted, "/login").await.contains("Too many wrong codes."));
     // The right one is of no use now: the password has to be typed again.
-    assert_eq!(browser.code(&booted, &shown(&secret, 1)).await, "/login");
+    assert_eq!(browser.code(&booted, &secret.shown(1)).await, "/login");
     assert!(!browser.signed_in(&booted).await);
 
     browser.password(&booted, "&next=%2Faccount%3Fx%3D1").await;
-    assert_eq!(browser.code(&booted, &shown(&secret, 1)).await, "/account?x=1");
+    assert_eq!(browser.code(&booted, &secret.shown(1)).await, "/account?x=1");
     // Nowhere but this site.
     let mut elsewhere = Browser::default();
     elsewhere.password(&booted, "&next=%2F%2Fevil.test").await;
@@ -400,7 +419,7 @@ async fn a_wait_ends_when_the_account_changes_and_belongs_to_the_browser_that_ha
             _ => accounts.set_active(ADA, false).await.unwrap(),
         }
         assert_eq!(
-            browser.code(&booted, &shown(&secret, 1 + change)).await,
+            browser.code(&booted, &secret.shown(1 + change)).await,
             "/login",
             "{change}"
         );
@@ -413,7 +432,7 @@ async fn a_wait_ends_when_the_account_changes_and_belongs_to_the_browser_that_ha
         stranger.send(&booted, Method::GET, "/login/code", "").await.status,
         StatusCode::SEE_OTHER
     );
-    assert_eq!(stranger.code(&booted, &shown(&secret, 2)).await, "/login");
+    assert_eq!(stranger.code(&booted, &secret.shown(2)).await, "/login");
 }
 
 #[tokio::test]
@@ -427,7 +446,7 @@ async fn an_account_takes_only_so_many_codes_however_many_browsers_it_comes_from
     }
     let mut browser = Browser::default();
     browser.password(&booted, "").await;
-    let form = format!("code={}", shown(&secret, 1));
+    let form = format!("code={}", secret.shown(1));
     let refused = browser.send(&booted, Method::POST, "/login/code", &form).await;
     assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS, "a right code too");
     assert!(refused.headers.contains_key(header::RETRY_AFTER));
@@ -448,7 +467,7 @@ async fn it_is_turned_off_and_the_recovery_codes_replaced_only_with_password_and
     for (path, form) in [
         (
             "/account/two-factor/recovery",
-            format!("current_password=wrong&code={}", shown(&secret, 1)),
+            format!("current_password=wrong&code={}", secret.shown(1)),
         ),
         (
             "/account/two-factor/recovery",
@@ -456,7 +475,7 @@ async fn it_is_turned_off_and_the_recovery_codes_replaced_only_with_password_and
         ),
         (
             "/account/two-factor/disable",
-            format!("current_password=wrong&code={}", shown(&secret, 1)),
+            format!("current_password=wrong&code={}", secret.shown(1)),
         ),
         ("/account/two-factor/disable", format!("current_password={TYPED}&code=")),
     ] {
@@ -468,7 +487,7 @@ async fn it_is_turned_off_and_the_recovery_codes_replaced_only_with_password_and
     }
     assert!(browser.page(&booted, "/account/two-factor").await.contains("It is on"));
 
-    let form = format!("current_password={TYPED}&code={}", shown(&secret, 1));
+    let form = format!("current_password={TYPED}&code={}", secret.shown(1));
     let response = browser
         .send(&booted, Method::POST, "/account/two-factor/recovery", &form)
         .await;
@@ -531,7 +550,10 @@ async fn an_api_token_needs_no_code_and_the_secret_is_kept_encrypted() {
         .unwrap()
         .unwrap();
     let stored = row.text("secret").unwrap();
-    assert!(!stored.contains(&secret) && stored.starts_with("v1."), "{stored}");
+    assert!(
+        !stored.contains(&secret.secret) && stored.starts_with("v1."),
+        "{stored}"
+    );
     let hashes = Query::table("account_recovery_codes").get(&mut db).await.unwrap();
     assert_eq!(hashes.len(), 10);
     for hash in &hashes {
