@@ -21,8 +21,12 @@
 //! - no recovery script is written into the backup: the program running the
 //!   update is already built, so `framework:rollback` still works after an
 //!   update that failed halfway, or whose code does not compile.
+//!
+//! Updating the source is half of it. The other half, putting a built program
+//! in place on a server, is [`Deployer`]: see the `deploy` module.
 
 mod archive;
+mod deploy;
 mod error;
 mod github;
 mod manifest;
@@ -33,7 +37,10 @@ mod version;
 
 use std::path::{Path, PathBuf};
 
-pub use archive::{ArchiveSource, MAX_ENTRIES, MAX_UNPACKED, unpack, verify};
+pub use archive::{ArchiveSource, MAX_ENTRIES, MAX_UNPACKED, Packed, extract, pack, unpack, verify};
+pub use deploy::{
+    Backup, Bundle, DEPLOY, DeployOptions, Deployed, Deployer, FOLDERS, Host, Installed, RolledBackDeploy, make_bundle,
+};
 pub use error::{UpdateError, UpdateResult};
 pub use github::{GithubSource, MAX_DOWNLOAD, archive_name};
 pub use manifest::{Entry, Manifest, Role, hash_file};

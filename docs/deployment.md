@@ -298,14 +298,31 @@ Do not open port 8080 to the network.
 sudo -u lynx sqlite3 /opt/lynx/system/app.db ".backup /opt/lynx/system/backup.db"
 ```
 
-**Upgrades:**
+**Upgrades.** On the build machine, after `cargo build --release --locked -p app`:
 
 ```bash
-sudo systemctl stop lynx lynx-worker lynx-schedule.timer   # leave out what you did not set up
-# back up the database, then replace app, templates/, public/ and any changed settings
-cd /opt/lynx && sudo -u lynx ./app migrate
-sudo systemctl start lynx lynx-worker lynx-schedule.timer
+cargo run -p app -- deploy:bundle --label=v1.4.0
+# copy system/deploy/bundles/app-v1.4.0.tar.gz and its .sha256 to the server
 ```
+
+Allow the services to be stopped and started, once, in `/opt/lynx/config/system.toml`:
+
+```toml
+[services]
+lynx = ["stop", "start"]
+lynx-worker = ["stop", "start"]
+```
+
+Back up the database, then on the server:
+
+```bash
+cd /opt/lynx
+sudo systemd-run --pty -p WorkingDirectory=/opt/lynx -p EnvironmentFile=/etc/lynx/env \
+  /opt/lynx/app deploy:install /tmp/app-v1.4.0.tar.gz \
+  --restart=lynx,lynx-worker --health=http://127.0.0.1:8080/health
+```
+
+It checks the bundle, runs the new program once with this server's settings, stops the services, keeps the old program, `templates/` and `public/` in `system/Backups/`, puts the new ones in place, runs `migrate` as the owner of `system/`, starts the services and asks `/health`. If migrating, starting or `/health` fails, the old program goes back and the services start again; migrations that ran stay. `deploy:rollback --restart=lynx,lynx-worker`, run the same way, puts the previous program back. Settings in `config/` are yours: change them by hand. The scheduler timer starts the program afresh each minute and needs no restart.
 
 ## Limits to plan around
 

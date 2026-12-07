@@ -401,7 +401,7 @@ impl Updater {
 
 /// `20261208-101500-123456-1a2b3c4d`: when, to the microsecond, and a few
 /// random characters so that two updates never share a folder.
-fn stamp() -> String {
+pub(crate) fn stamp() -> String {
     let now = jiff::Timestamp::now();
     let mut random = [0u8; 4];
     // Without randomness the time alone still names it.
@@ -415,7 +415,7 @@ fn stamp() -> String {
 }
 
 /// The time part of a backup's name, which orders backups.
-fn backup_stamp(name: &str) -> Option<String> {
+pub(crate) fn backup_stamp(name: &str) -> Option<String> {
     let parts: Vec<&str> = name.rsplitn(5, '-').collect();
     let [random, micros, time, date, _] = parts.as_slice() else {
         return None;
@@ -429,7 +429,7 @@ fn backup_stamp(name: &str) -> Option<String> {
 
 /// A copy that lands whole, through a temporary file beside it, and keeps
 /// the permissions (an executable script stays one).
-fn copy(from: &Path, to: &Path) -> UpdateResult<()> {
+pub(crate) fn copy(from: &Path, to: &Path) -> UpdateResult<()> {
     let target = to.display().to_string();
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent).map_err(|e| UpdateError::unwritable(&target, e))?;
@@ -443,7 +443,7 @@ fn copy(from: &Path, to: &Path) -> UpdateResult<()> {
     Ok(())
 }
 
-fn put(path: &Path, contents: &str) -> UpdateResult<()> {
+pub(crate) fn put(path: &Path, contents: &str) -> UpdateResult<()> {
     let target = path.display().to_string();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| UpdateError::unwritable(&target, e))?;

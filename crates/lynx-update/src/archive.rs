@@ -6,7 +6,7 @@
 //! unpacking, as does a name that would land outside the work folder.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -118,7 +118,7 @@ pub fn verify(bytes: &[u8], checksum: &str, name: &str) -> UpdateResult<()> {
     }
 }
 
-fn verify_file(path: &Path, checksum: &str) -> UpdateResult<()> {
+pub(crate) fn verify_file(path: &Path, checksum: &str) -> UpdateResult<()> {
     let name = path
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -137,6 +137,26 @@ fn verify_file(path: &Path, checksum: &str) -> UpdateResult<()> {
 /// outside `work`.
 pub fn unpack(archive: &Path, work: &Path) -> UpdateResult<PathBuf> {
     let name = archive.display().to_string();
+    extract(archive, work)?;
+    if work.join(Manifest::FILE).is_file() {
+        return Ok(work.to_path_buf());
+    }
+    let folders: Vec<PathBuf> = fs::read_dir(work)
+        .map_err(|e| UpdateError::unwritable(&work.display().to_string(), e))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    match folders.as_slice() {
+        [only] if only.join(Manifest::FILE).is_file() => Ok(only.clone()),
+        _ => Err(UpdateError::not_a_release(&name)),
+    }
+}
+
+/// Unpack any archive this module reads into `work`, with the same checks as
+/// [`unpack`], whatever it holds.
+pub fn extract(archive: &Path, work: &Path) -> UpdateResult<()> {
+    let name = archive.display().to_string();
     let file = fs::File::open(archive).map_err(|_| UpdateError::not_a_release(&name))?;
     fs::create_dir_all(work).map_err(|e| UpdateError::unwritable(&work.display().to_string(), e))?;
     read_tar(file, &mut |path, mut contents| {
@@ -154,20 +174,109 @@ pub fn unpack(archive: &Path, work: &Path) -> UpdateResult<PathBuf> {
     .map_err(|e| match e.kind() {
         io::ErrorKind::InvalidData => UpdateError::new(format!("{name}: {e}")),
         _ => UpdateError::unwritable(&work.display().to_string(), e),
-    })?;
-    if work.join(Manifest::FILE).is_file() {
-        return Ok(work.to_path_buf());
+    })
+}
+
+/// What goes into an archive [`pack`] writes.
+pub enum Packed {
+    /// A file on disk, and whether it is a program.
+    File(PathBuf, bool),
+    Bytes(Vec<u8>),
+}
+
+/// Write a gzipped tar that [`extract`] reads: regular files only, with a pax
+/// header for a name longer than ustar holds. It is written beside `out` and
+/// renamed into place, so a half-written archive never has the name.
+pub fn pack(entries: &[(String, Packed)], out: &Path) -> UpdateResult<()> {
+    let target = out.display().to_string();
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent).map_err(|e| UpdateError::unwritable(&target, e))?;
     }
-    let folders: Vec<PathBuf> = fs::read_dir(work)
-        .map_err(|e| UpdateError::unwritable(&work.display().to_string(), e))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    match folders.as_slice() {
-        [only] if only.join(Manifest::FILE).is_file() => Ok(only.clone()),
-        _ => Err(UpdateError::not_a_release(&name)),
+    let temporary = sibling(out, ".lynx-update");
+    let written = (|| -> io::Result<()> {
+        let file = fs::File::create(&temporary)?;
+        let mut gz = flate2::write::GzEncoder::new(io::BufWriter::new(file), flate2::Compression::default());
+        for (path, entry) in entries {
+            if !safe(path) {
+                return Err(invalid(format!("\"{path}\" cannot be a name in an archive")));
+            }
+            let (size, mode) = match entry {
+                Packed::File(source, program) => (fs::metadata(source)?.len(), if *program { 0o755 } else { 0o644 }),
+                Packed::Bytes(bytes) => (bytes.len() as u64, 0o644),
+            };
+            if path.len() > 100 {
+                let record = pax_record("path", path);
+                write_header(&mut gz, "PaxHeader", record.len() as u64, 0o644, b'x')?;
+                write_padded(&mut gz, &mut record.as_slice())?;
+            }
+            let short: String = path.chars().take(100).collect();
+            write_header(&mut gz, &short, size, mode, b'0')?;
+            match entry {
+                Packed::File(source, _) => {
+                    let copied = write_padded(&mut gz, &mut fs::File::open(source)?)?;
+                    if copied != size {
+                        return Err(io::Error::other(format!(
+                            "{} changed while it was packed",
+                            source.display()
+                        )));
+                    }
+                }
+                Packed::Bytes(bytes) => {
+                    write_padded(&mut gz, &mut bytes.as_slice())?;
+                }
+            }
+        }
+        gz.write_all(&[0; 1024])?;
+        let mut buffered = gz.finish()?;
+        buffered.flush()?;
+        buffered.get_ref().sync_all()?;
+        drop(buffered);
+        fs::rename(&temporary, out)
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(UpdateError::unwritable(&target, e));
     }
+    Ok(())
+}
+
+fn write_header(out: &mut impl Write, name: &str, size: u64, mode: u32, kind: u8) -> io::Result<()> {
+    let mut header = [0u8; 512];
+    let name = name.as_bytes();
+    header[..name.len().min(100)].copy_from_slice(&name[..name.len().min(100)]);
+    header[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    if size >= 8 << 30 {
+        return Err(invalid("a file is too large for an archive"));
+    }
+    header[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[156] = kind;
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    header[148..156].copy_from_slice(b"        ");
+    let sum: u64 = header.iter().map(|&b| u64::from(b)).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    out.write_all(&header)
+}
+
+/// Copy `from` and pad it to a whole block; the bytes copied.
+fn write_padded(out: &mut impl Write, from: &mut impl Read) -> io::Result<u64> {
+    let copied = io::copy(from, out)?;
+    let rest = (512 - copied % 512) % 512;
+    out.write_all(&vec![0; usize::try_from(rest).unwrap_or(0)])?;
+    Ok(copied)
+}
+
+/// `<length> <key>=<value>\n`, where the length counts itself.
+fn pax_record(key: &str, value: &str) -> Vec<u8> {
+    let body = format!(" {key}={value}\n");
+    let mut length = body.len() + 1;
+    while length.to_string().len() + body.len() != length {
+        length = length.to_string().len() + body.len();
+    }
+    format!("{length}{body}").into_bytes()
 }
 
 /// One entry's contents, read from the archive as it is consumed.

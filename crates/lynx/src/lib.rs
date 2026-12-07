@@ -1,5 +1,6 @@
 //! What an application and its modules depend on.
 
+mod deploy_commands;
 mod make;
 mod run;
 mod system_commands;

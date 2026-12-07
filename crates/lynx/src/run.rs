@@ -650,6 +650,7 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
     queue_commands(&mut commands)?;
     crate::system_commands::commands(&mut commands)?;
     crate::update_commands::commands(&mut commands)?;
+    crate::deploy_commands::commands(&mut commands)?;
 
     let authorizer = services.get::<Authorizer>()?;
     commands

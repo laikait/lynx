@@ -245,7 +245,7 @@ LPHP's documentation reports 1.7 ms to bootstrap and boot every module, on its a
 
 LPHP also has: model and repository layer, schema validation, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, and self-update (Accounts, Workspaces and Transfers are built as modules; notifications, icons, system administration and self-update as part of the engine).
 
-Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update carries over by updating the source, not the binary: see [Updating the framework](#updating-the-framework).
+Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update carries over by updating the source: see [Updating the framework](#updating-the-framework). Putting the built program in place on a server is [Deploying a build](#deploying-a-build).
 
 ## 8. Recommended order of work
 
@@ -450,6 +450,36 @@ Differences from LPHP:
 - Releases are `.tar.gz`, not `.zip`.
 - The merged file is `Cargo.toml`, not `composer.json`, and `README.md` is seeded rather than the framework's.
 - There is no recovery script in the backup, since the running program is unaffected by what the update writes.
+
+### Deploying a build
+
+`framework:update` changes the source. Putting what `cargo build --release` makes in place on a server is `deploy:*`, in `lynx-update` (`Deployer`) with the commands in `lynx`. LPHP has nothing like it: a PHP server runs the source.
+
+```bash
+# On the build machine
+cargo build --release --locked -p app
+cargo run -p app -- deploy:bundle --label=v1.4.0      # system/deploy/bundles/app-v1.4.0.tar.gz and .sha256
+
+# On the server, from the application's folder, with the service's environment
+./app deploy:install app-v1.4.0.tar.gz --restart=lynx,lynx-worker --health=http://127.0.0.1:8080/health
+./app deploy:status
+./app deploy:rollback --restart=lynx,lynx-worker
+```
+
+- **The bundle.** The program, the application's `templates/` and `public/`, and a `bundle.json` listing every file and its SHA-256; a `.sha256` of the archive is written beside it. Module templates, assets and migrations are compiled into the program. `config/` and `system/` belong to the server and never travel. A link in `templates/` or `public/` stops `deploy:bundle`: what it points at here is not what it would point at there. `--binary` names the program (by default `release/app` in the Cargo target folder) and `--out` the archive.
+- **Install, in order, stopping at the first failure:**
+  1. The archive is checked against its `.sha256`, which must be beside it, then unpacked under `system/deploy/` with the checks `framework:update` uses. Every file is checked against `bundle.json`: one changed, missing or not listed stops it, as does a list naming anything outside the program, `templates/` and `public/`.
+  2. The new program runs `deploy:probe` once, in the application's folder, with this server's settings and environment. A build for another system, or one that refuses these settings, stops it here, before anything changes.
+  3. The `--restart` services are stopped, in the order given.
+  4. The running program and each folder the bundle carries move into `system/Backups/app-<time>/`, and the new ones into place. A folder the bundle does not carry is left alone. Moves are renames, so a running program can be replaced (on Windows too), and a failed move puts back the ones before it.
+  5. The new program runs `migrate`, since it holds the new migrations. `--no-migrate` skips it.
+  6. The services start, in order, and `--health` must answer with a 2xx within 30 seconds.
+
+  If 5 or 6 fails, the new program's services are stopped, the previous files moved back, the backup deleted and the services started again. **Migrations that ran stay**: the database is not rolled back, so take a backup first. Then `system/deploy/current.json` records what is in place, and all but the newest `--keep` (3) backups are deleted.
+- **Rollback.** `deploy:rollback` stops the services, puts the newest backup not yet rolled back in place, keeps what it took out in that backup's `undone/`, and starts them again. Rolling back twice goes back two deploys. Migrations stay here too: if the older program cannot work with them, run `migrate:rollback` with the newer program first.
+- **Services** go through the `ServiceManager`, so `system.services` must allow both `stop` and `start` on each one named, which is checked before anything changes, and each change is audited. Without `--restart` nothing is stopped, and services keep running the old program until restarted.
+- **Who runs what.** The commands replace files the service user cannot write and control services, so they run as root, with the service's environment (its `EnvironmentFile`). On Linux, when run as root, the new program runs as the owner of `system/`, so that what `migrate` writes there stays the application's. The probe and `migrate` are run directly rather than through the policy-checked `Executor`: the only program run is the one being installed.
+- One install or rollback runs at a time; a second is refused.
 
 ### Sessions
 
@@ -1316,7 +1346,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |
 | System | Filesystem and permission managers, disk space, SIGTERM before a kill, the web-request timeout cap, limit filters |
-| Updates | Signed releases (only a checksum from the same place), updating a built binary on a server |
+| Updates | Signed releases and bundles (only a checksum from the same place); deploying without stopping the services; undoing migrations with a deploy |
 
 ### Links and duplicates
 

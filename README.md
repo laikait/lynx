@@ -78,6 +78,8 @@ System administration is part of the engine as well: commands run with their arg
 
 The framework updates itself in place: `framework:update` fetches a release, replaces the framework files nobody edited here, adds new seed files, merges `Cargo.toml` keeping your changes, and backs up everything it touches for `framework:rollback`. Commit `framework.json`. See [Updating the framework](docs/architecture.md#updating-the-framework).
 
+A release build is deployed the same careful way: `deploy:bundle` packs the program with `templates/` and `public/`, and on the server `deploy:install` checks the bundle, runs the new program once with the server's settings, backs up the old one, swaps them, migrates, restarts the services and asks a health URL, putting the old program back if any of that fails. `deploy:rollback` undoes it. See [Deploying a build](docs/architecture.md#deploying-a-build).
+
 To remove a module, delete its folder and those two lines.
 
 A route handler, command or slot data function names the services it needs as parameters, after the request, input or request context:
