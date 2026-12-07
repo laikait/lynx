@@ -1,0 +1,9 @@
+# The private inbox of each account. Any module sends to it with
+# `Notifications::send`; the engine owns its table, so run `migrate`.
+
+# Where the inbox's routes are served. "" serves none: notices are still sent,
+# for the application to show its own way.
+path = "/notifications"
+
+# How many notices a page of the inbox lists, from 1 to 100.
+page_size = 20

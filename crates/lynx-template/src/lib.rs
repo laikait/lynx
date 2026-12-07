@@ -89,6 +89,17 @@ pub type ProvidedValue = Box<dyn Fn(&RequestContext) -> Option<serde_json::Value
 /// The text of a key in a language, with `(parameter, value)` pairs filled in.
 pub type Translate = dyn Fn(&str, &str, &[(&str, &str)]) -> String + Send + Sync;
 
+/// What `icon()` and `icon_sprite()` in a template draw with.
+pub trait IconSource: Send + Sync {
+    /// The `<svg>` of an icon, with options such as `size` and `variant`.
+    fn icon(&self, name: &str, options: serde_json::Map<String, serde_json::Value>) -> Result<String>;
+    /// A sprite: each icon a name, or `{"name": .., "variant": ..}`.
+    fn sprite(&self, name: &str, icons: Vec<serde_json::Value>) -> Result<String>;
+}
+
+/// The URL of the stylesheet `icon_styles()` links to.
+pub type IconStylesheet = dyn Fn() -> Result<String> + Send + Sync;
+
 /// One compiled environment per theme, so a theme's layout is never cached for another.
 pub struct Views {
     default: Environment<'static>,
@@ -146,6 +157,14 @@ impl Views {
     pub fn link_assets(&mut self, asset: Arc<AssetLinker>, template: Arc<TemplateAssetLinker>) {
         for environment in std::iter::once(&mut self.default).chain(self.themes.values_mut()) {
             add_assets(environment, asset.clone(), template.clone());
+        }
+    }
+
+    /// Gives templates `icon("search", size=20)` (or the options as a map),
+    /// `icon_sprite("name", ["search"])` and `icon_styles()`.
+    pub fn icons_with(&mut self, source: Arc<dyn IconSource>, stylesheet: Arc<IconStylesheet>) {
+        for environment in std::iter::once(&mut self.default).chain(self.themes.values_mut()) {
+            add_icons(environment, source.clone(), stylesheet.clone());
         }
     }
 
@@ -423,6 +442,52 @@ fn add_url(environment: &mut Environment<'static>, linker: Arc<Linker>) {
                 AutoEscape::None => Value::from(url),
                 _ => safe_url(url),
             })
+        },
+    );
+}
+
+fn template_error(error: impl std::fmt::Display) -> minijinja::Error {
+    minijinja::Error::new(ErrorKind::InvalidOperation, error.to_string())
+}
+
+fn add_icons(environment: &mut Environment<'static>, source: Arc<dyn IconSource>, stylesheet: Arc<IconStylesheet>) {
+    let drawing = source.clone();
+    environment.add_function(
+        "icon",
+        move |name: String, options: Option<Value>, passed: Kwargs| -> std::result::Result<Value, minijinja::Error> {
+            let mut values = serde_json::Map::new();
+            if let Some(options) = options.filter(|o| !o.is_none() && !o.is_undefined()) {
+                match serde_json::to_value(&options).map_err(template_error)? {
+                    serde_json::Value::Object(map) => values = map,
+                    _ => return Err(template_error("an icon's options are a map")),
+                }
+            }
+            for key in passed.args() {
+                let value: Value = passed.get(key)?;
+                values.insert(key.to_owned(), serde_json::to_value(&value).map_err(template_error)?);
+            }
+            let svg = drawing.icon(&name, values).map_err(template_error)?;
+            Ok(Value::from_safe_string(svg))
+        },
+    );
+    environment.add_function(
+        "icon_sprite",
+        move |name: String, icons: Value| -> std::result::Result<Value, minijinja::Error> {
+            let icons = match serde_json::to_value(&icons).map_err(template_error)? {
+                serde_json::Value::Array(icons) => icons,
+                _ => return Err(template_error("a sprite's icons are a list")),
+            };
+            let svg = source.sprite(&name, icons).map_err(template_error)?;
+            Ok(Value::from_safe_string(svg))
+        },
+    );
+    environment.add_function(
+        "icon_styles",
+        move || -> std::result::Result<Value, minijinja::Error> {
+            let url = safe_url(stylesheet().map_err(template_error)?);
+            Ok(Value::from_safe_string(format!(
+                "<link rel=\"stylesheet\" href=\"{url}\">"
+            )))
         },
     );
 }

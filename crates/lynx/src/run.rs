@@ -103,7 +103,8 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine, logs: &Logs) -> Re
         .public(base.join("public/assets"))
         .runtime(base.join("system/runtime"))
         .storage(base.join("storage"))
-        .lang(base.join("lang"));
+        .lang(base.join("lang"))
+        .root(base);
     let booted = install(engine).boot()?;
     let services = booted.services.clone();
     logs.attach_database(services.get::<Connections>()?)?;
@@ -647,6 +648,8 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
         .argument("to", true);
 
     queue_commands(&mut commands)?;
+    crate::system_commands::commands(&mut commands)?;
+    crate::update_commands::commands(&mut commands)?;
 
     let authorizer = services.get::<Authorizer>()?;
     commands

@@ -1,0 +1,41 @@
+# How the application changes the machine it runs on: programs, processes,
+# the crontab, systemd units and services. Every default is the cautious one.
+# A wrong value stops the boot, naming its key.
+
+# false refuses every command, and with it cron and service changes.
+enabled = true
+
+[execution]
+# Seconds and bytes (per stream) for a command that names none.
+default_timeout = 60
+max_output = 1048576
+# Commands running at once in this process; past it, refused.
+max_concurrent = 16
+
+[shell]
+# Command::bash runs script files with bash. Off unless needed.
+enabled = false
+binary = "bash"
+
+[commands]
+# Exact absolute paths. Either list, even an empty one, makes an allowlist;
+# with neither, any program on PATH may run. Set both in production.
+# allowed = ["/usr/bin/rsync", "/usr/bin/systemctl", "/usr/bin/crontab"]
+# scripts = ["/srv/app/scripts/backup.sh"]
+
+[services]
+# Which actions on which systemd services the application may take:
+# start, stop, restart, reload, enable, disable. Nothing unless listed.
+# nginx = ["reload", "restart"]
+
+[cron]
+# false refuses every system:cron command.
+enabled = true
+# The name of this application's crontab block and systemd units. Empty
+# derives one from the application's folder.
+owner = ""
+
+[audit]
+# Write every system change and refusal to the "audit" log channel. The
+# system.audit hook fires either way.
+enabled = true

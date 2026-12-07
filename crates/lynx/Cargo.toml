@@ -6,6 +6,12 @@ license.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+default = ["icons-catalog"]
+# The bundled interface icons and flags, about 8 MB. Without it, only icons
+# that modules register are there.
+icons-catalog = ["lynx-module/icons-catalog"]
+
 [dependencies]
 lynx-core.workspace = true
 lynx-schema.workspace = true
@@ -34,6 +40,10 @@ lynx-client.workspace = true
 lynx-webhook.workspace = true
 lynx-queue.workspace = true
 lynx-schedule.workspace = true
+lynx-notifications.workspace = true
+lynx-icons.workspace = true
+lynx-system.workspace = true
+lynx-update.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

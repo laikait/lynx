@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lynx::{
     Auth, Authorizer, Config, Connections, Database, Error, Filters, HookKey, Hooks, Identity, ImportStatus, Imports,
-    Job, Query, Queue, RequestContext, Result, Storage, Transaction, Value, write_csv_record,
+    Job, Notice, Notifications, Query, Queue, RequestContext, Result, Storage, Transaction, Value, write_csv_record,
 };
 use module_workspaces::{TenantScope, Workspaces};
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ pub const MAX_BYTES: usize = 100 * 1024 * 1024;
 const PAGE: u64 = 100;
 const LONGEST_USER_ID: usize = 191;
 
-/// Announced once an export is ready to download, for a notification, say.
+/// Announced once an export is ready to download and its notice is sent.
 pub const EXPORT_READY: HookKey<ExportReady> = HookKey::new("transfers.export.ready");
 
 #[derive(Clone, Debug)]
@@ -47,6 +47,8 @@ pub struct Settings {
     pub download_ttl: i64,
     pub pending_ttl: i64,
     pub allow_authenticated: bool,
+    /// Whether a finished export sends its owner a notification.
+    pub notify: bool,
 }
 
 impl Settings {
@@ -58,6 +60,7 @@ impl Settings {
             download_ttl: seconds("Transfers.download_ttl", 86_400),
             pending_ttl: seconds("Transfers.pending_ttl", 604_800),
             allow_authenticated: config.bool("Transfers.allow_authenticated", false),
+            notify: config.bool("Transfers.notify", true),
         }
     }
 }
@@ -112,6 +115,7 @@ pub struct Transfers {
     authorizer: Arc<Authorizer>,
     auth: Arc<Auth>,
     workspaces: Arc<Workspaces>,
+    notifications: Arc<Notifications>,
     settings: Settings,
 }
 
@@ -127,6 +131,7 @@ impl Transfers {
         authorizer: Arc<Authorizer>,
         auth: Arc<Auth>,
         workspaces: Arc<Workspaces>,
+        notifications: Arc<Notifications>,
         settings: Settings,
     ) -> Self {
         Self {
@@ -139,6 +144,7 @@ impl Transfers {
             authorizer,
             auth,
             workspaces,
+            notifications,
             settings,
         }
     }
@@ -394,7 +400,7 @@ impl Transfers {
                 workspaces: self.workspaces.clone(),
             };
             self.imports.run_with(import, Some(Arc::new(given))).await?;
-            self.mark_ready(pending, None).await?;
+            self.mark_ready(pending, None, None).await?;
             return Ok(());
         }
         let export = catalog
@@ -423,7 +429,16 @@ impl Transfers {
         );
         let disk = self.storage.disk(&row.disk)?;
         disk.put(&path, csv).await?;
-        let published = self.mark_ready(pending, Some(&path)).await;
+        let notice = self.settings.notify.then(|| {
+            Notice::new(
+                row.owner.as_str(),
+                "Your export is ready",
+                "Download your CSV before the export expires.",
+            )
+            .link("transfers.download", &[("id", &row.id)])
+            .once(format!("transfers.export.ready:{}", row.id))
+        });
+        let published = self.mark_ready(pending, Some(&path), notice).await;
         if !matches!(published, Ok(true)) {
             disk.delete(&path).await?;
         }
@@ -440,7 +455,9 @@ impl Transfers {
         Ok(())
     }
 
-    async fn mark_ready(&self, pending: &Query, path: Option<&str>) -> Result<bool> {
+    // Ready, and its notice sent, together or not at all: a notice that cannot be
+    // sent leaves the export to be tried again.
+    async fn mark_ready(&self, pending: &Query, path: Option<&str>, notice: Option<Notice>) -> Result<bool> {
         let now = now()?;
         let mut fields: Vec<(&str, Value)> = vec![
             ("state", "ready".into()),
@@ -450,12 +467,21 @@ impl Transfers {
         if let Some(path) = path {
             fields.push(("path", path.into()));
         }
+        let mut tx = self.db()?.begin().await?;
         let updated = pending
             .clone()
             .filter("expires_at", ">", now)
-            .update(&mut self.db()?, fields)
+            .update(&mut tx, fields)
             .await?;
-        Ok(updated == 1)
+        if updated != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        if let Some(notice) = notice {
+            self.notifications.send_in(&mut tx, notice).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Removes the files and import data of up to `limit` expired transfers. Their

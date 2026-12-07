@@ -12,5 +12,5 @@ pub use activation::{ACTIVATION_FILE, Activation};
 pub use context::{
     CommandCollector, Embedded, FilterCollector, HandlerBinder, HookCollector, ModuleContext, RouteCollector,
 };
-pub use engine::{Booted, Engine, ModuleInfo};
+pub use engine::{Booted, Engine, ModuleInfo, SystemRoot};
 pub use openapi::ApiDescription;

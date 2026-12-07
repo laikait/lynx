@@ -70,6 +70,14 @@ A module installed with `.opt_in(..)` instead of `.module(..)` stays off until `
 
 `modules/Transfers` builds on it: CSV imports and exports that run on the queue, checked again when the job runs and on download, with a history for whoever started them. Turn on Workspaces and Transfers, run `migrate`, and put `transfers:prune` on the schedule. See [Transfers](docs/architecture.md#transfers).
 
+Notifications are part of the engine: a private inbox at `/notifications` with an unread count and mark-as-read, which any module sends to with `Notifications::send`. A finished transfer export notifies whoever asked for it. See [Notifications](docs/architecture.md#notifications).
+
+Icons are part of the engine too: Tabler's interface icons and the flags of countries and territories, drawn inline with `{{ icon('search', size=20) }}` or `Icons::render`, and icons that modules register. Set `icons.demo` to browse them. See [Icons](docs/architecture.md#icons).
+
+System administration is part of the engine as well: commands run with their arguments kept apart and never through a shell, background processes, the `schedule:run` crontab line (`system:cron:install`), systemd units for the queue workers and scheduler (`system:systemd:install`), and service status and restarts that `config/system.toml` allows. Everything is deny by default and audited. See [System](docs/architecture.md#system).
+
+The framework updates itself in place: `framework:update` fetches a release, replaces the framework files nobody edited here, adds new seed files, merges `Cargo.toml` keeping your changes, and backs up everything it touches for `framework:rollback`. Commit `framework.json`. See [Updating the framework](docs/architecture.md#updating-the-framework).
+
 To remove a module, delete its folder and those two lines.
 
 A route handler, command or slot data function names the services it needs as parameters, after the request, input or request context:

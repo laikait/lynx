@@ -1,0 +1,20 @@
+[package]
+name = "lynx-notifications"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lynx-core.workspace = true
+lynx-database.workspace = true
+lynx-migration.workspace = true
+lynx-http.workspace = true
+lynx-auth.workspace = true
+lynx-routing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
+http.workspace = true

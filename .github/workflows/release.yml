@@ -1,0 +1,51 @@
+name: Release
+
+# What applications update from (docs/architecture.md, "Updating the
+# framework"): the repository at a tag as git archive exports it, plus
+# framework.json, which records every file's hash and whose it is.
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # git archive needs the tag itself, not only the commit.
+          fetch-depth: 0
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Check the version matches the tag
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "lynx") | .version')
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "The workspace version is $version, the tag is $GITHUB_REF_NAME"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "ARTIFACT=lynx-$GITHUB_REF_NAME" >> "$GITHUB_ENV"
+      - name: Build the release archive and its manifest
+        run: |
+          mkdir -p build/lynx
+          git archive "$GITHUB_REF_NAME" | tar -x -C build/lynx
+          LYNX_BASE="$PWD" cargo run --locked -q -p app -- framework:manifest --from=build/lynx --release="$VERSION" --write=build/lynx/framework.json
+          cp build/lynx/framework.json framework.json
+          # POSIX headers: the updater reads ustar and pax, not GNU tar's own.
+          tar --format=pax -czf "$ARTIFACT.tar.gz" -C build lynx
+          sha256sum "$ARTIFACT.tar.gz" > "$ARTIFACT.tar.gz.sha256"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
+            --notes "Update an application with \`cargo run -p app -- framework:update\`." \
+            "$ARTIFACT.tar.gz" "$ARTIFACT.tar.gz.sha256" framework.json

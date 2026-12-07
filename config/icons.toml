@@ -1,0 +1,5 @@
+# SVG icons are part of the engine: `{{ icon('search', size=20) }}` in a template.
+
+# A page to search the icons and copy how to draw one. It is public, so leave it
+# off in production.
+# demo = "/icons-demo"

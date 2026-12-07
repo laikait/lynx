@@ -24,6 +24,13 @@ pub use store::{MIGRATION, MIGRATION_NAME};
 use cron::Cron;
 use store::{Claim, Want};
 
+/// Whether `expression` is a cron expression the scheduler reads, with the
+/// reason when it is not. For anything else that is written in the same
+/// grammar, such as a crontab line, so that it means the same thing there.
+pub fn check_cron(expression: &str) -> std::result::Result<(), String> {
+    Cron::parse(expression).map(drop)
+}
+
 /// Before a task runs.
 pub const SCHEDULE_STARTED: HookKey<ScheduleRun> = HookKey::new("schedule.started");
 /// After each task that was due, whatever became of it.

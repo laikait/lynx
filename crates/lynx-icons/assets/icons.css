@@ -1,0 +1,10 @@
+[dir="rtl" i] { --lynx-icon-mirror: -1; }
+[dir="ltr" i] { --lynx-icon-mirror: 1; }
+
+.lynx-icon-mirror {
+    transform: scaleX(var(--lynx-icon-mirror, 1));
+    transform-box: view-box;
+    transform-origin: center;
+}
+
+.lynx-icon-sprite { position: absolute; }

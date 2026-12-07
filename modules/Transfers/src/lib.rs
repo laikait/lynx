@@ -4,13 +4,14 @@
 //! file is fetched.
 //!
 //! Workspaces offers the `workspace-records` type; an application adds its own
-//! with a filter on [`TRANSFER_TYPES`].
+//! with a filter on [`TRANSFER_TYPES`]. A finished export sends whoever asked for
+//! it a notification.
 
 use std::sync::{Arc, LazyLock};
 
 use lynx::{
-    Auth, Authorizer, Config, Connections, Error, Field, Filters, Hooks, Import, Imports, Input, ModuleContext, Queue,
-    Request, Response, Result, Schema, Storage, header,
+    Auth, Authorizer, Config, Connections, Error, Field, Filters, Hooks, Import, Imports, Input, ModuleContext,
+    Notifications, Queue, Request, Response, Result, Schema, Storage, header,
 };
 use module_workspaces::{RECORDS, Workspaces};
 use serde::Deserialize;
@@ -34,7 +35,8 @@ pub fn module(m: &mut ModuleContext) {
         .config("disk", "local")
         .config("download_ttl", 86_400)
         .config("pending_ttl", 604_800)
-        .config("allow_authenticated", false);
+        .config("allow_authenticated", false)
+        .config("notify", true);
 
     m.services(|s| {
         s.singleton(|b| {
@@ -48,6 +50,7 @@ pub fn module(m: &mut ModuleContext) {
                 b.get::<Authorizer>()?,
                 b.get::<Auth>()?,
                 b.get::<Workspaces>()?,
+                b.get::<Notifications>()?,
                 Settings::from_config(b.get::<Config>()?.as_ref()),
             ))
         });

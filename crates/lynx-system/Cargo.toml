@@ -1,0 +1,27 @@
+[package]
+name = "lynx-system"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lynx-core.workspace = true
+lynx-auth.workspace = true
+lynx-schedule.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["process", "rt-multi-thread", "macros"] }
+
+# The test binary is also the program the tests run (`system probe ...`), so
+# that they need nothing installed and mean the same on every platform.
+[[test]]
+name = "system"
+harness = false

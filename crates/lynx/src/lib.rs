@@ -2,6 +2,8 @@
 
 mod make;
 mod run;
+mod system_commands;
+mod update_commands;
 
 pub use lynx_asset::Assets;
 pub use lynx_auth::{
@@ -28,6 +30,7 @@ pub use lynx_http::{
 };
 pub use lynx_http::{Begun, Idempotency};
 pub use lynx_i18n::{Comparison, Locale, Translator, canonical as language_tag};
+pub use lynx_icons::{BUNDLED as ICONS_BUNDLED, Entry as IconEntry, IconOptions, Icons};
 pub use lynx_idempotency::{Keys as IdempotencyKeys, Settings as IdempotencySettings};
 pub use lynx_log::{LogLayer, LogSettings, Logs, Record as LogRecord, Writer as LogWriter};
 pub use lynx_mail::{MAIL_MESSAGE, MAIL_SENT, Mail, Mailer, Outgoing, Sent};
@@ -38,7 +41,8 @@ pub use lynx_mcp::{
 };
 pub use lynx_migration::{Migration, Migrator, Owned, Seeder, seed};
 pub use lynx_module::ApiDescription;
-pub use lynx_module::{ACTIVATION_FILE, Activation, Booted, Embedded, Engine, ModuleContext, ModuleInfo};
+pub use lynx_module::{ACTIVATION_FILE, Activation, Booted, Embedded, Engine, ModuleContext, ModuleInfo, SystemRoot};
+pub use lynx_notifications::{Notice, Notifications, Page as NotificationPage, Shown as ShownNotification};
 pub use lynx_openapi::{Described as DescribedRoute, Operation, Response as ApiResponse, Settings as OpenApiSettings};
 pub use lynx_queue::{
     Count, Failed, JOB_FAILED, JOB_FINISHED, JOB_QUEUED, JOB_STARTED, Job, JobEvent, Outcome, Queue, WorkOptions,
@@ -56,7 +60,11 @@ pub use lynx_security::{
 };
 pub use lynx_session::{Session, Sessions};
 pub use lynx_storage::{Disk, Driver, LocalDriver, MAX_LISTED, MemoryDriver, Storage};
+/// Commands, processes, the crontab, systemd units and services, the machine.
+pub use lynx_system as system;
 pub use lynx_template::Views;
+/// Updating the application's copy of the framework to a newer release.
+pub use lynx_update as update;
 pub use lynx_webhook::{Delivery, Webhooks, standard_signature};
 pub use lynx_workflow::{
     Audit, Change as AuditChange, Entry as AuditEntry, Import, ImportGiven, ImportSettings, ImportStatus, Imports,

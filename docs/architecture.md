@@ -243,9 +243,9 @@ LPHP's documentation reports 1.7 ms to bootstrap and boot every module, on its a
 
 ## 7. Scope the plan does not list
 
-LPHP also has: model and repository layer, schema validation, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for notifications and icons (Accounts, Workspaces and Transfers are built).
+LPHP also has: model and repository layer, schema validation, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, and self-update (Accounts, Workspaces and Transfers are built as modules; notifications, icons, system administration and self-update as part of the engine).
 
-Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update in particular does not carry over to a compiled application in its current form.
+Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update carries over by updating the source, not the binary: see [Updating the framework](#updating-the-framework).
 
 ## 8. Recommended order of work
 
@@ -310,7 +310,7 @@ The routes answer JSON with `Cache-Control: no-store` and need a login: `GET`/`P
 - **States.** A transfer is `uploading`, `queued`, `ready` or `blocked`, and `expired` once `expires_at` has passed. A queued transfer lasts `pending_ttl` seconds (a week) and a ready one `download_ttl` (a day). A job that finds the account gone or suspended, the membership gone or the type withdrawn marks it `blocked` for good. Any other failure is kept as `last_error` and left for the queue to retry. A file that cannot be imported at all is refused with a 422 when it is uploaded.
 - **Files.** They are kept on the disk `Transfers.disk` (`local`): `workspaces/<id>/transfers/<transfer>/` for a workspace, `transfers/<transfer>/` otherwise. Each export attempt writes its own file, and a file nobody can download is deleted. Downloads come only through the authenticated route, as `text/csv` with `private, no-store`. A cell that starts like a formula is written with a leading `'`. Imports and exports are limited to 100 MiB, so raise `http.max_body_bytes` (1 MiB) for larger uploads.
 - **Queue.** Under `queue.store = "database"`, the job is written in the same transaction as the transfer, which must be on the queue's connection. Under `sync` it runs before the request returns.
-- **Cleanup.** `transfers:prune --limit 100` (put it on the schedule) deletes the files and import data of expired transfers; their summaries stay. `EXPORT_READY` is announced when an export can be downloaded, for a notification.
+- **Cleanup.** `transfers:prune --limit 100` (put it on the schedule) deletes the files and import data of expired transfers; their summaries stay. A finished export sends its owner a [notification](#notifications), then `EXPORT_READY` is announced.
 
 Routes, all JSON with `no-store` except the files, and all needing a login:
 - `GET /transfers/catalog` and `GET /transfers` (with `?workspace=` and `offset`);
@@ -318,6 +318,138 @@ Routes, all JSON with `no-store` except the files, and all needing a login:
 - `POST /transfers/exports/{type}` with an optional `workspace`, both answering 202 with the id;
 - `GET /transfers/{id}`, with the import's progress;
 - `GET /transfers/{id}/download` and `/rejections`.
+
+### Notifications
+
+`lynx-notifications` is part of the engine: private in-app notices with an unread count, for any module to send. The engine owns the `notifications` migration and the `Notifications` service, and serves the inbox under `notifications.path` (`/notifications`; `""` serves none, and the service still sends). In LPHP it is an optional module. A notice belongs to one account, stored under the SHA-256 of its id, and only that account lists, reads or marks it. Anybody else gets a 404.
+
+- **Sending.** A handler or service takes `Arc<Notifications>`.
+  - `send(Notice::new(user_id, title, message))` sends one, and `send_in(&mut tx, notice)` sends it as part of a transaction on the default connection.
+  - `.link("route.name", &[("id", id)])` points it at a named route. The path is made when the notice is read, and only ever a path of this site: a route that is gone leaves it with no `url`. Link values are text.
+  - `.once(key)` sends it at most once per recipient for that key, and gives the same id when sent again.
+  - A title is 1 to 200 characters. An unknown route or a parameter its route rejects is an error when sending.
+- **Transfers.** A finished export sends its owner "Your export is ready", linking to `transfers.download`, once per export. It is sent in the transaction that marks the export ready: when it cannot be sent, the export stays queued and the queue tries it again. `Transfers.notify = false` turns this off.
+- **Settings** (`config/notifications.toml`): `path` and `page_size` (20, from 1 to 100).
+
+Routes, all JSON with `private, no-store` whatever the request accepts, and all needing a login:
+- `GET /notifications` (with `offset`): `notifications`, newest first, `next_offset` and `unread_count`;
+- `GET /notifications/unread-count`;
+- `GET /notifications/{id}`, where an id is 64 hex digits;
+- `POST /notifications/{id}/read` and `POST /notifications/read-all`, which need the CSRF token.
+
+Title and message are returned as sent; whatever shows them escapes them.
+
+### Icons
+
+`lynx-icons` is part of the engine: SVG icons drawn inline. In LPHP it is an optional module. Icons take the colour of the text around them; flags keep their own.
+
+| Name | Pack | Variants |
+|---|---|---|
+| `search` or `ui:search` | Tabler interface icons (3.53.0) | `outline` (default), `filled` where there is one |
+| `flag:bd` | Flags of countries and territories (Flag Icons 7.6.0) | `4x3` (default), `4x2` (wide), `1x1` |
+| `billing:invoice-paid` | An icon a module registers | `outline` (default), `filled` if registered |
+
+- **Drawing.** In a template, `{{ icon('search', size=20) }}` or `{{ icon('search', {'size': 20}) }}`. In Rust, a service takes `Arc<Icons>` and calls `icons.render("search", &IconOptions::new().size(20))`. `icons.has(name, variant)` checks a name that comes from data first. An unknown name or variant, or a bad option, is an error, and in a template it stops the page.
+- **Options.**
+  - `variant`, and `size`: the longest side, from 1 to 512, 24 by default.
+  - `class`, and `color`: a named or hexadecimal colour.
+  - `weight`: `thin`, `normal` or `bold`. `stroke_width`, from 0 to 8, is exact and wins over `weight`. Both change outlines only.
+  - `badge`: `check`, `warning`, `lock` or `dot`, at `badge_position`, which is `bottom-right` unless set.
+  - `flip = 'rtl'`, which needs `{{ icon_styles() }}` in the page head.
+  - `sprite`: draw from a sprite of the same page.
+  - `label`: the accessible name of an icon that stands alone. Without one the icon is hidden from assistive technology.
+  - An unknown option is an error.
+- **Sprites.** `{{ icon_sprite('orders', ['search', {'name': 'heart', 'variant': 'filled'}]) }}` once per page, then `icon('search', sprite='orders')`.
+- **A module's icons.** When it boots, a module calls `services.get::<Icons>()?.register("billing:invoice-paid", svg, "outline")`, from `include_str!` say. The SVG needs the SVG namespace, a positive `viewBox` and static artwork only. Gradients, masks and clipping paths are kept, and their ids get a prefix of their own in each drawing. Scripts, event attributes, `style`, foreign content, a DOCTYPE and links outside the SVG are refused. `alias("action:save", "device-floppy")` gives an icon another name, and its target may come later. `defaults(|name, options| ..)` changes the options of every icon drawn; LPHP does this with the `icon.options` filter.
+- **Catalog.** `icons.catalog()` lists what there is, by pack. The bundled artwork is about 8 MB. Each shard is read the first time a name in it is drawn. Building `lynx` without its default feature `icons-catalog` leaves the artwork out, and only registered icons are then there.
+- **Demo page.** `icons.demo = "/icons-demo"` serves a page to search the icons and copy how to draw one. It is public, so it is off unless set.
+
+Differences from LPHP: no logo pack, so the `brand` pack is empty and `color = 'brand'` is an error. The artwork is the same, and the classes are `lynx-icon`, `lynx-icon-mirror`, `lynx-icon-badge` and `lynx-icon-sprite`. The licences of the artwork are in `crates/lynx-icons/catalog/`.
+
+### System
+
+`lynx-system` is part of the engine: LPHP's `engine/System`, for changing the machine the application runs on. Linux first. Every part is deny by default and audited, and nothing runs a shell unless one was asked for by name. It is not an interface: nothing in it knows who is asking. A module that offers an operation to people authorizes them first, then calls these services:
+
+```rust
+let result = executor.run(&Command::new("rsync").args(["-a", "--", &from, &to]).timeout(Duration::from_secs(600))).await?;
+services.restart("nginx").await?;                 // if system.services allows it
+let mut encode = executor.start(&Command::new("ffmpeg").args([..])).await?;   // dropped while running: killed
+```
+
+- **Commands.** An `Executor` runs a `Command`: a program, which is a name found on `PATH` or an absolute path, and its arguments, which reach the operating system separately. A shell given as the program (`sh`, `bash`, `cmd`, `powershell`, ...) is refused, as are a relative path, and a `.bat` or `.cmd` file on Windows.
+  - **Shell scripts.** `Command::bash(script)` runs a script file as `bash --noprofile --norc -- script args`, only when `system.shell.enabled` is on. There is no inline source.
+  - **Limits.** Every command has a timeout and an output limit, its own or the defaults (60 s, 1 MiB per stream).
+  - **Environment.** A command that sets none gets only `PATH`, `HOME`, `LANG`, `LC_ALL`, `TZ` and `TMPDIR`, never the application's secrets.
+  - **Failures.** A command that ran and failed is a `CommandResult` with its exit code and output. A `SystemError` means nothing ran.
+- **Policy.** `system.commands.allowed` and `.scripts` are allowlists of exact paths, compared after resolving links; either one, even empty, makes an allowlist. `CommandPolicy` in code adds argument patterns, folders and variable names. `system.execution.max_concurrent` (16) refuses commands past that many at once.
+- **Processes.** `Executor::start` returns a `Process` to check on, `terminate` or `wait` for. Its timeout still applies, and dropping it while it runs kills it. It is not a supervisor: work that must outlive its caller belongs on the queue.
+- **Cron.**
+  - `system:cron:install` puts the one line the application needs, `schedule:run` every minute, into the crontab of the user it runs as. Install it on exactly one machine. `system:cron:list` and `system:cron:remove` (`--all` for every line) manage it.
+  - The application's lines sit in a marked block named for `system.cron.owner`, which by default is derived from the application's folder. Every line outside that block is kept byte for byte.
+  - Each job is written twice: as JSON in a comment, and as the line built from it, quoted for `sh` and for cron's `%`. A line edited by hand, or a block that is not exactly what LYNX writes, is refused rather than rewritten.
+- **systemd.**
+  - `system:systemd:generate` prints the units, or writes them with `--write=DIR`, and changes nothing. There are three: `<owner>-worker@.service`, a template whose instance is the queue, plus `<owner>-scheduler.service` and the `<owner>-scheduler.timer` that starts it every minute.
+  - `system:systemd:install`, run as root, writes them, runs `daemon-reload` and `enable --now`. It is safe to repeat. It refuses while the cron line is installed, since both would run every task: `--replace-cron` swaps the line for the timer, and `--no-scheduler` installs the workers only.
+  - `system:systemd:remove` stops, disables and deletes them.
+  - The units run as the owner of the application's folder, or `--user`. Root must be named explicitly.
+- **Services.**
+  - `ServiceManager::status` reads a service's state with no permission needed. `system:service:status` exits 1 when the service is not active.
+  - Starting, stopping, restarting, reloading, enabling or disabling a service needs `system.services` to list that action on that service. `system:service:restart` is the console's way to restart one.
+  - Only `.service` units are accepted. Privilege is the operating system's: root, or a polkit rule.
+- **The machine.** `SystemInfo` reads the operating system, kernel, processors, memory, load and uptime from the standard library and `/proc`, and runs nothing. `system:info` prints them. A value the machine does not publish is shown as unknown.
+- **Who may ask.**
+  - `SystemCapability` names the `system.*` capabilities a module declares and grants: `system.service.restart`, `system.cron.manage` and so on.
+  - `lynx_system::authorize` checks one against a target and audits the decision with the principal. An `authorization.decision` listener sees a `SystemOperation` and can refuse by target.
+  - Holding a capability does not get past the configured policies. Grant them one at a time.
+  - The console asks for no identity, but the policies and the audit still apply.
+- **Audit.** Every change and every refusal fires the `system.audit` hook and is written to the `audit` log channel: info when done, error when it failed, warning when refused. Records name the program, how many arguments and which variables. They never contain an argument's value, an environment value, output or input.
+- **Settings.** `config/system.toml` holds `enabled`, `execution.*`, `shell.*`, `commands.*`, `services`, `cron.*` and `audit.enabled`. A wrong value stops the boot, naming its key.
+
+Differences from LPHP:
+
+- The program in a cron line or unit is the application's own binary (`--binary`, or the one running).
+- There are no filesystem or permission managers (`SystemFilesystem`, `PermissionManager`), and no disk space in `system:info`.
+- A timed-out command is killed at once, without SIGTERM first.
+- The concurrency limit counts commands in one process, not across processes.
+- There is no `system.command.timeout` or `.max_output` filter, and no shorter timeout for commands inside a web request.
+- Arguments are strings, with no `Secret` type.
+
+### Updating the framework
+
+`lynx-update` is part of the engine: LPHP's `engine/Update` and its `framework:*` commands. A LYNX application is a copy of this repository, not a dependency from a registry: `crates/` sits in the same tree as `app/`, `modules/` and `config/`. So `cargo update` never brings new framework code. `framework:update` does.
+
+```bash
+cargo run -p app -- framework:update --check      # installed against latest; changes nothing
+cargo run -p app -- framework:update --dry-run    # what would change; changes nothing
+cargo run -p app -- framework:update              # update to the latest release
+cargo run -p app -- framework:rollback            # undo it
+```
+
+Do it on a development copy, build, run the tests, commit, and deploy the result like any other change. Never on a server that is serving requests.
+
+- **The manifest.** Every release ships `framework.json`: each file, its SHA-256, and whose it is. An update compares, for every file, what the installed release shipped, what the new one ships and what is on disk. **Commit `framework.json`**: it is how the next update knows which files were edited here.
+
+  | The file is | Examples | What an update does |
+  |---|---|---|
+  | The framework's | `crates/`, `docs/`, `scripts/`, `.github/`, `benchmarks/` | Replaces it, adds new ones, deletes dropped ones, **if it was not edited here** |
+  | Seeded, then the application's | `app/`, `modules/`, `templates/`, `lang/`, `config/`, `README.md` | Adds a file that is new in the release and **never replaces one**. When the release changed one, its copy is written beside it as `<file>.dist` |
+  | Merged | the workspace `Cargo.toml` | Key by key, below |
+  | In no manifest | anything the application added | Never read or written |
+
+  `target/`, `system/`, `storage/`, `.git/`, `.env`, `Cargo.lock` and `.cargo/config.toml` are never written, whatever a manifest says.
+- **An edited framework file** that the release also changes stops the update, and nothing is written. It prints a `diff -u` for each against the downloaded copy. The lasting fix is to move the change into a module, through a hook or filter, and put the file back. `--force` replaces them instead; the edited copies are in the backup.
+- **Cargo.toml** is merged three ways: what the application has, what the installed release shipped and what the new one ships. A key left as the release had it takes the new value, so a bumped dependency arrives and a dropped one goes. A key only the application changed stays. When both changed it, the release wins in `workspace.dependencies` and for the workspace `rust-version` and `edition`, because the framework's code needs them; anywhere else the application's stays. Each such case is printed. The file is edited in place, so its comments and order stay. `Cargo.lock` is left to Cargo, which brings it up to date on the next build.
+- **Backups.** Before writing anything the update copies every file it will replace or delete into `system/Backups/framework-<from>-to-<to>-<time>/`, with a `backup.json` of what it replaced, created and deleted. `framework:rollback` restores them and deletes what the update added. Rolling back twice undoes the update before. If a write fails partway, the update puts back what it wrote. The program running the update is already built, so `framework:rollback` still works when the new code does not compile.
+- **Releases.** From github.com/laikait/lynx: `lynx-vX.Y.Z.tar.gz`, its `.sha256`, and its `framework.json`. An archive that does not match its checksum is refused before it is unpacked. `--from=lynx-vX.Y.Z.tar.gz` (or the folder it unpacks to) uses a release on this machine, checked against the `.sha256` beside it when there is one. The unpacker reads only files and folders: a link, or a name outside the folder, stops it.
+- **Versions.** `--to=X.Y.Z` picks a release. Going back needs `--force`, and crossing a major version needs `--major`. After an update, the sections of the release's `UPGRADING.md` between the two versions are printed, then what to run: `cargo build`, `migrate`, the tests, and `git diff`. None of them is run.
+- **Without framework.json.** An application made from a clone has none. The update fetches the manifest of the version this build reports, or uses `--baseline=<framework.json>`.
+- **Releasing.** `.github/workflows/release.yml` runs on a `vX.Y.Z` tag. It checks the tag against the workspace version, unpacks `git archive` of the tag, runs `framework:manifest --from=<that folder> --release=X.Y.Z --write=<folder>/framework.json`, packs the folder and publishes the three files.
+
+Differences from LPHP:
+
+- Releases are `.tar.gz`, not `.zip`.
+- The merged file is `Cargo.toml`, not `composer.json`, and `README.md` is seeded rather than the framework's.
+- There is no recovery script in the backup, since the running program is unaffected by what the update writes.
 
 ### Sessions
 
@@ -1177,12 +1309,14 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Mail | `sendmail`, transports for provider APIs, inline images |
 | HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; sending webhooks with retries |
 | Queue | `file` and `memory` stores, backoff jitter, a worker memory limit |
-| Scheduler | Conditions on a task (`when`), keeping what a task printed, `file` and `redis` lock stores, `--dry-run`, installing the cron line or timer |
+| Scheduler | Conditions on a task (`when`), keeping what a task printed, `file` and `redis` lock stores, `--dry-run` |
 | Storage | An S3 driver, streaming a file in or out, signed temporary URLs (a disk's own; routes have `SignedUrls`), `storage:*` commands, serving a disk |
 | Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |
 | Observability | Request ids, profiling, query diagnostics; shipping logs to another service, `syslog` |
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |
+| System | Filesystem and permission managers, disk space, SIGTERM before a kill, the web-request timeout cap, limit filters |
+| Updates | Signed releases (only a checksum from the same place), updating a built binary on a server |
 
 ### Links and duplicates
 

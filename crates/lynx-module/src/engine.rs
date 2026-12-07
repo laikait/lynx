@@ -32,6 +32,7 @@ pub struct Engine {
     runtime: Option<PathBuf>,
     storage: Option<PathBuf>,
     lang: Option<PathBuf>,
+    root: Option<PathBuf>,
     modules: Vec<Installed>,
 }
 
@@ -66,8 +67,17 @@ impl Engine {
             runtime: None,
             storage: None,
             lang: None,
+            root: None,
             modules: Vec::new(),
         }
+    }
+
+    /// The application's own folder: what its crontab block and systemd units
+    /// are named for, unless `system.cron.owner` names them. Without one, the
+    /// folder this process started in.
+    pub fn root(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.root = Some(folder.into());
+        self
     }
 
     /// Where what changes while the application runs is kept: the state of
@@ -127,6 +137,7 @@ impl Engine {
             runtime,
             storage,
             lang,
+            root,
             modules,
         } = self;
         let activation = Activation::load(modules, &config, runtime.as_deref())?;
@@ -212,6 +223,11 @@ impl Engine {
                 module: ENGINE,
                 name: lynx_schedule::MIGRATION_NAME,
                 item: lynx_schedule::MIGRATION,
+            },
+            Owned {
+                module: ENGINE,
+                name: lynx_notifications::MIGRATION_NAME,
+                item: lynx_notifications::MIGRATION,
             },
         ];
         let mut seeders = Vec::new();
@@ -327,6 +343,7 @@ impl Engine {
         let client = Client::from_config(&config)?;
         builder.singleton(move |b| Ok(client.with_hooks(b.get::<Hooks>()?)));
         builder.instance(lynx_webhook::Webhooks::from_config(&config, cache.clone())?);
+        system(&mut builder, &config, root)?;
         builder.instance(lynx_storage::Storage::from_config(&config, storage.as_deref())?);
         let maintenance = runtime
             .map(|folder| {
@@ -375,6 +392,9 @@ impl Engine {
             )));
         }
 
+        // The engine's own files, under a name no module may take.
+        assets.push((ENGINE, lynx_icons::ASSETS.to_vec()));
+        embedded_templates.insert(format!("{ENGINE}/icons-demo"), lynx_icons::DEMO_TEMPLATE);
         let assets = Arc::new(Assets::new(&config, public, templates.clone(), assets)?);
         builder.shared(assets.clone());
 
@@ -392,6 +412,10 @@ impl Engine {
             embedded_templates,
             slots,
         )?;
+        let icons = Arc::new(lynx_icons::Icons::new()?);
+        builder.shared(icons.clone());
+        let stylesheet = assets.clone();
+        views.icons_with(icons, Arc::new(move || stylesheet.url(&format!("@{ENGINE}/icons.css"))));
         let mcp_settings = lynx_mcp::Settings::from_config(&config)?;
         if mcp_settings.enabled && mcp_settings.http {
             let mut served = Route::new(
@@ -441,6 +465,35 @@ impl Engine {
             }
             routes.push(served);
         }
+        // The icon catalog's page: off unless icons.demo names a path.
+        let demo = config.str("icons.demo").unwrap_or_default();
+        if !demo.is_empty() {
+            if !demo.starts_with('/') || demo.ends_with('/') || demo.contains(['{', '}', '?', '#']) {
+                return Err(Error::boot(
+                    "icons.demo must be a path such as /icons-demo, or \"\" to serve none",
+                ));
+            }
+            let mut served = Route::new("GET", demo, ENGINE, lynx_core::binder(lynx_icons::demo));
+            served.name = Some("icons.demo".to_owned());
+            routes.push(served);
+        }
+        // The inbox: on unless notifications.path is "".
+        let inbox = config.str("notifications.path").unwrap_or("/notifications");
+        if !inbox.is_empty() {
+            if !inbox.starts_with('/') || inbox.ends_with('/') || inbox.contains(['{', '}', '?', '#']) {
+                return Err(Error::boot(
+                    "notifications.path must be a path such as /notifications, or \"\" to serve no inbox",
+                ));
+            }
+            routes.extend(lynx_notifications::routes(inbox, ENGINE));
+        }
+        builder.singleton(|b| {
+            Ok(lynx_notifications::Notifications::new(
+                b.get::<Connections>()?,
+                b.get::<Urls>()?,
+                b.get::<Config>()?.as_ref(),
+            ))
+        });
         let mut urls = Urls::new(&routes).under(&base_path);
         if let Some(address) = config.str("app.url").filter(|a| !a.is_empty()) {
             urls = urls.at(address)?;
@@ -775,4 +828,56 @@ fn only<T: Copy>(what: &str, contexts: &[ModuleContext], get: fn(&ModuleContext)
         return Err(Error::boot(format!("both {one} and {other} declare a {what}")));
     }
     Ok(first.map(|(_, declared)| declared))
+}
+
+// Commands, services, the crontab and systemd units (`config/system.toml`),
+// checked now so that a mistake stops the boot.
+fn system(builder: &mut ServiceBuilder, config: &Config, root: Option<PathBuf>) -> Result<()> {
+    use lynx_system::{Audit, CronManager, CronTable, Executor, ServiceManager, SystemSettings, SystemdManager};
+
+    let settings = SystemSettings::from_config(config)?;
+    let root = match root {
+        Some(root) => std::path::absolute(root),
+        None => std::env::current_dir(),
+    };
+    let root = root.map_err(|e| Error::boot(format!("the application's folder: {e}")))?;
+    let owner = match &settings.owner {
+        Some(owner) => owner.clone(),
+        None => lynx_system::owner_for(&root),
+    };
+    let (executor, services, log, cron) = (
+        settings.executor.clone(),
+        settings.services.clone(),
+        settings.audit,
+        settings.cron,
+    );
+    // A wrong owner is found now, not by the first cron command.
+    CronManager::new(CronTable::memory(""), &owner).map_err(|e| Error::boot(format!("system.cron.owner: {e}")))?;
+    builder.instance(SystemRoot {
+        root,
+        owner: owner.clone(),
+    });
+    builder.instance(settings);
+    builder.singleton(move |b| {
+        let audit = Audit::new(Some(b.get::<Hooks>()?), log);
+        Ok(Executor::new(executor, audit)?)
+    });
+    builder.singleton(move |b| Ok(ServiceManager::new(b.get::<Executor>()?, services)));
+    builder.singleton(move |b| {
+        let executor = b.get::<Executor>()?;
+        let audit = executor.audit().clone();
+        Ok(CronManager::new(CronTable::user(executor), &owner)?
+            .enabled(cron)
+            .audit(audit))
+    });
+    builder.singleton(|b| Ok(SystemdManager::new(b.get::<ServiceManager>()?)));
+    Ok(())
+}
+
+/// The application's folder, absolute, and the name its crontab block and
+/// systemd units go by.
+#[derive(Clone, Debug)]
+pub struct SystemRoot {
+    pub root: PathBuf,
+    pub owner: String,
 }
