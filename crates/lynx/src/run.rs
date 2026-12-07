@@ -398,15 +398,7 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
             |input: Input, description: Arc<lynx_module::ApiDescription>| async move {
                 match input.value("file") {
                     Some(file) => {
-                        std::fs::write(
-                            file,
-                            format!(
-                                "{}
-",
-                                description.json()
-                            ),
-                        )
-                        .map_err(Error::internal)?;
+                        std::fs::write(file, format!("{}\n", description.json())).map_err(Error::internal)?;
                         println!("the API description is written to {file}");
                     }
                     None => println!("{}", description.json()),
@@ -416,6 +408,53 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
         )?
         .option("file", None, None)
         .describe("Print the OpenAPI description of the routes that have an operation, or write it to --file.");
+
+    commands
+        .add(
+            "mcp:stdio",
+            ENGINE,
+            |input: Input, server: Arc<lynx_mcp::Server>, auth: Arc<lynx_auth::Auth>| async move {
+                let settings = server.settings();
+                if !settings.enabled || !settings.stdio {
+                    return Err(Error::internal("MCP over STDIO is off: see mcp.enabled and mcp.stdio"));
+                }
+                let identity = match input.value("user") {
+                    Some(login) => auth.find(login).await?.ok_or_else(|| {
+                        Error::internal(format!("--user {login}: no active account with this login or id"))
+                    })?,
+                    None => lynx_auth::Identity::guest(),
+                };
+                // Everything else this process says goes to standard error.
+                let session = lynx_mcp::Session::new(identity, "stdio");
+                let input = tokio::io::BufReader::new(tokio::io::stdin());
+                lynx_mcp::serve_stdio(&server, &session, input, tokio::io::stdout()).await
+            },
+        )?
+        .option("user", None, None)
+        .describe("Serve one MCP client over standard input and output, as --user (a login or an id) or a guest.");
+
+    commands
+        .add(
+            "mcp:list",
+            ENGINE,
+            |_: Input, server: Arc<lynx_mcp::Server>| async move {
+                let listed = server.list();
+                if listed.is_empty() {
+                    println!("No module offers an MCP tool, resource or prompt.");
+                }
+                for line in listed {
+                    println!(
+                        "{:<9} {:<32} {:<16} {}",
+                        line.kind,
+                        line.name,
+                        line.module,
+                        line.permission.as_deref().unwrap_or("-")
+                    );
+                }
+                Ok(())
+            },
+        )?
+        .describe("List the MCP tools, resources and prompts, their module and the permission each needs.");
 
     commands
         .add(

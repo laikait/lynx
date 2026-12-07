@@ -1,11 +1,12 @@
 //! The first end-to-end slice: migration, seeder, model, repository, routes,
-//! command, templates, a layout slot and a typed hook.
+//! command, templates, a layout slot, a typed hook and MCP tools.
 
 use std::sync::{Arc, LazyLock};
 
 use lynx::{
-    Auth, Config, Connections, Database, Error, Field, HookKey, Hooks, Input, Model, ModuleContext, Page, Query,
-    Request, RequestContext, Response, Result, Schema, Sessions, Tracked, Urls, Views,
+    Auth, Config, Connections, Database, Error, Field, HookKey, Hooks, Input, McpContent, McpResource, McpTool, Model,
+    ModuleContext, Page, Query, ReadCall, Request, RequestContext, Response, Result, Schema, Sessions, ToolCall,
+    ToolReply, Tracked, Urls, Views,
 };
 use serde::{Deserialize, Serialize};
 
@@ -115,6 +116,44 @@ pub fn module(m: &mut ModuleContext) {
     });
 
     m.slot_with("layout.sidebar", "@Notes/sidebar", 20, sidebar);
+
+    // What an AI client may do. Reading is open to anyone signed in, as the
+    // page is; adding takes a capability (admins have every one).
+    m.capability("notes.write", "Add notes from an MCP client.");
+    m.mcp_tool(McpTool::new(
+        "notes.latest",
+        "The newest notes, newest first.",
+        Schema::new(),
+        latest,
+    ));
+    m.mcp_tool(
+        McpTool::new("notes.add", "Store a note with this title.", NEW_NOTE.clone(), add_tool)
+            .permission("notes.write"),
+    );
+    m.mcp_resource(McpResource::new("note://{id}", "One note, as JSON.", note_resource));
+}
+
+async fn latest(_: ToolCall, notes: Arc<Notes>) -> Result<ToolReply> {
+    let latest = notes.latest().await?;
+    let summary = format!("{} note(s).", latest.len());
+    Ok(ToolReply::structured(serde_json::json!({ "notes": latest }), summary))
+}
+
+async fn add_tool(call: ToolCall, notes: Arc<Notes>) -> Result<ToolReply> {
+    let title = call.arguments["title"].as_str().unwrap_or_default();
+    match notes.add(&call.ctx, title).await {
+        Ok(()) => Ok(ToolReply::text(format!("Added \"{}\".", title.trim()))),
+        // Something the model can put right; anything else is a failure.
+        Err(Error::Duplicate(_)) => Ok(ToolReply::error("There is already a note with that title.")),
+        Err(Error::Invalid(problems)) => Ok(ToolReply::error(problems.to_string())),
+        Err(error) => Err(error),
+    }
+}
+
+async fn note_resource(read: ReadCall, notes: Arc<Notes>) -> Result<McpContent> {
+    let id = read.params["id"].parse::<i64>().map_err(|_| Error::not_found())?;
+    let note = notes.find(id).await?.ok_or_else(Error::not_found)?;
+    Ok(McpContent::json(&serde_json::to_value(note).map_err(Error::internal)?))
 }
 
 async fn index(

@@ -136,13 +136,17 @@ async fn a_caller_sees_and_uses_only_what_its_permissions_allow() {
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
 
     let (_, tools) = post(&booted, Some(&ada), &message(2, "tools/list", json!({}))).await;
-    assert_eq!(names(&tools["result"]["tools"], "name"), ["hello", "invoice.find"]);
+    // Notes offers notes.latest to anyone signed in; notes.add takes notes.write.
+    assert_eq!(
+        names(&tools["result"]["tools"], "name"),
+        ["hello", "invoice.find", "notes.latest"]
+    );
     let schema = &tools["result"]["tools"][1]["inputSchema"];
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["properties"]["number"]["pattern"], "^(?:INV-[0-9]{1,6})$");
     // Bob lacks the permission: he cannot tell the tool exists.
     let (_, tools) = post(&booted, Some(&bob), &message(3, "tools/list", json!({}))).await;
-    assert_eq!(names(&tools["result"]["tools"], "name"), ["hello"]);
+    assert_eq!(names(&tools["result"]["tools"], "name"), ["hello", "notes.latest"]);
     let call = |n: &str| {
         message(
             4,
@@ -184,7 +188,7 @@ async fn a_caller_sees_and_uses_only_what_its_permissions_allow() {
     let (_, templates) = post(&booted, Some(&ada), &message(6, "resources/templates/list", json!({}))).await;
     assert_eq!(
         names(&templates["result"]["resourceTemplates"], "uriTemplate"),
-        ["invoice://{number}"]
+        ["invoice://{number}", "note://{id}"]
     );
     let (_, fixed) = post(&booted, Some(&bob), &message(7, "resources/list", json!({}))).await;
     assert_eq!(names(&fixed["result"]["resources"], "uri"), ["status://app"]);
@@ -286,7 +290,7 @@ async fn guests_get_only_what_names_no_permission_and_only_when_allowed() {
     let (booted, _, _) = boot(&[("mcp.allow_guests", json!(true))]).await;
     let (status, tools) = post(&booted, None, &message(1, "tools/list", json!({}))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(names(&tools["result"]["tools"], "name"), ["hello"]);
+    assert_eq!(names(&tools["result"]["tools"], "name"), ["hello", "notes.latest"]);
 }
 
 #[tokio::test]
@@ -312,7 +316,10 @@ async fn stdio_answers_a_line_for_each_request_and_skips_what_is_too_large() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(lines.len(), 3);
-    assert_eq!(names(&lines[0]["result"]["tools"], "name"), ["hello", "invoice.find"]);
+    assert_eq!(
+        names(&lines[0]["result"]["tools"], "name"),
+        ["hello", "invoice.find", "notes.latest"]
+    );
     assert_eq!(lines[1]["error"]["code"], -32600);
     assert_eq!(lines[2]["id"], 2);
 }

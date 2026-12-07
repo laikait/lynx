@@ -62,7 +62,7 @@ Set `LYNX_TEST_POSTGRES_URL` or `LYNX_TEST_MYSQL_URL` to run the database tests 
 cargo run -p app -- module:make BlogPosts
 ```
 
-That writes `modules/BlogPosts` (`Cargo.toml`, `build.rs`, `src/lib.rs`, `Templates/index.html`) with a page at `/blog-posts`, adds the dependency to `app/Cargo.toml` and the `.module(..)` line to `app/src/lib.rs`. Run `cargo fmt` (a long name needs re-wrapping), build again and restart to see it. It refuses a name whose page or route name another module already has. `modules/Notes` shows what to add next: a model, a repository, migrations and a command.
+That writes `modules/BlogPosts` (`Cargo.toml`, `build.rs`, `src/lib.rs`, `Templates/index.html`) with a page at `/blog-posts`, adds the dependency to `app/Cargo.toml` and the `.module(..)` line to `app/src/lib.rs`. Run `cargo fmt` (a long name needs re-wrapping), build again and restart to see it. It refuses a name whose page or route name another module already has. `modules/Notes` shows what to add next: a model, a repository, migrations, a command and MCP tools.
 
 To remove a module, delete its folder and those two lines.
 
@@ -222,7 +222,7 @@ A payment that the client sends twice after a timeout should run once: mark the 
 
 A change that spans steps can leave an audit trail in its own transaction (`audit.record(&mut tx, AuditChange::new(..))`), and a webhook can be handed to the queue exactly once with `inbox.accept(&ctx, &delivery, &job)`. See [Audit history and the webhook inbox](docs/architecture.md#audit-history-and-the-webhook-inbox).
 
-Modules can offer MCP tools, resources and prompts to AI clients (`m.mcp_tool(McpTool::new(..).permission("invoice.read"))`), served over STDIO (`mcp:stdio --user=ada`) and, if switched on, over HTTP with bearer tokens. A caller without the permission cannot tell a capability exists. See [MCP](docs/architecture.md#mcp).
+Modules can offer MCP tools, resources and prompts to AI clients (`m.mcp_tool(McpTool::new(..).permission("invoice.read"))`), served over STDIO (`mcp:stdio --user=ada`, for a client such as Claude Desktop to start) and, if switched on, over HTTP with bearer tokens. A caller without the permission cannot tell a capability exists. See [MCP](docs/architecture.md#mcp).
 
 A route that says `.document(Operation::new()...)` is described in an OpenAPI 3.1 file built from its schemas (`openapi:export`, or `openapi.route` behind a login). See [OpenAPI](docs/architecture.md#openapi).
 
