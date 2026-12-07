@@ -53,6 +53,10 @@ pub struct Identity {
     /// grants. Kept apart from `roles`, so that such a role never gets the grants
     /// of a declared one with the same name.
     pub stored_roles: BTreeMap<String, Vec<String>>,
+    /// An email address the provider has proven to be this user's, such as by a
+    /// link sent to it. Never shown or logged with the identity.
+    #[serde(skip)]
+    pub verified_email: Option<String>,
 }
 
 impl Identity {
@@ -65,6 +69,16 @@ impl Identity {
 
     pub fn is_guest(&self) -> bool {
         self.id.is_empty()
+    }
+
+    /// The same person with only these declared roles, and none the provider
+    /// keeps: for a scope that has its own, such as membership of a workspace.
+    pub fn with_roles(&self, roles: &[&str]) -> Self {
+        Self {
+            roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+            stored_roles: BTreeMap::new(),
+            ..self.clone()
+        }
     }
 }
 
@@ -223,6 +237,15 @@ impl Auth {
             Some(account) => Some(account),
             None => self.users.by_id(login).await?,
         };
+        Ok(account
+            .filter(|a| a.active && !a.identity.is_guest())
+            .map(|a| a.identity))
+    }
+
+    /// The active account with this id, for work done later on someone's behalf,
+    /// such as a queued job. `None` for an unknown or inactive one alike.
+    pub async fn by_id(&self, id: &str) -> Result<Option<Identity>> {
+        let account = self.users.by_id(id).await?;
         Ok(account
             .filter(|a| a.active && !a.identity.is_guest())
             .map(|a| a.identity))

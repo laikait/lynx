@@ -243,7 +243,7 @@ LPHP's documentation reports 1.7 ms to bootstrap and boot every module, on its a
 
 ## 7. Scope the plan does not list
 
-LPHP also has: model and repository layer, schema validation, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for accounts, workspaces, transfers, notifications and icons.
+LPHP also has: model and repository layer, schema validation, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for transfers, notifications and icons (Accounts and Workspaces are built).
 
 Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update in particular does not carry over to a compiled application in its current form.
 
@@ -290,6 +290,17 @@ A module is installed by its line in `app/src/lib.rs`. `.module("Notes", ..)` ru
 `module:enable Workspaces` and `module:disable Workspaces` keep a switch in `system/runtime/module-activation.json`, which wins over both settings. Before saving, they check the modules that would then run resolve as the boot would: enable what a module requires first, and disable what requires a module first. `Shared` cannot be turned off. A running server, worker or scheduler sees a switch once restarted, each machine keeps its own, and enabling a module does not run its migrations. `modules.runtime = false` leaves the file unread and the commands refused, for a deployment that says everything in `config/`. A switch for a module that is no longer installed does nothing; a file that cannot be read stops the boot, and deleting it removes every switch.
 
 To check a switch, the commands run the declarations of the modules that would run, in a scratch context: a declaration records what a module offers and must do nothing else.
+
+### Workspaces
+
+`modules/Workspaces` is an opt-in starter (`Workspaces.enabled = true`, or `module:enable Workspaces`, then `migrate`). Whoever creates a workspace owns it. Owners manage members, editors read, write and run transfers, and viewers read. The roles `workspace.owner`, `workspace.editor` and `workspace.viewer` count only inside their workspace: `Workspaces::within(ctx, identity, id, capability)` loads the caller's membership, gives them that role and no other (not `admin`, not a database role), checks the capability, and returns a `TenantScope`. A workspace the caller does not belong to is a 404, like one that does not exist; a role without the capability is a 403. Ids are 32 random hex digits.
+
+- **The scope.** Only `within` and `for_job` make a `TenantScope`, so code that is handed one may trust it. `scope.table("invoices")` is a query limited to the workspace, and `scope.row(..)` puts `workspace_id` in an insert. Give each table of workspace data a `workspace_id` column and put it in its unique keys, group any `OR` with `filter_any`, and limit joins and SQL you write the same way. `scope.path(..)` is a storage path below `workspaces/<id>/` that cannot lead out of it; `scope.cache_prefix()` and `scope.audit_id(record)` keep cache keys and audit histories apart.
+- **Later work.** A job carries the user and workspace ids, never a scope. `for_job` loads the account again (`Auth::by_id`) and checks the membership again, so a suspended account or a removed member is refused.
+- **Invitations.** An owner invites an address as an editor or viewer and is given a token to hand over, valid for 24 hours and kept only as a fingerprint. It is accepted once, by a signed-in account whose verified address (`Identity::verified_email`, which Accounts sets once the address is proven) is the one invited. Someone who is a member already keeps their role. Owners cannot be changed or removed.
+- **Records.** `PUT /workspaces/{id}/records/{record}` is an example of workspace data: saved in the caller's transaction with an audit entry beside it, and idempotent with `Idempotency-Key`. Its history is for owners.
+
+The routes answer JSON with `Cache-Control: no-store` and need a login: `GET`/`POST /workspaces`, `GET /workspaces/{id}`, `POST /workspaces/{id}/switch` and `GET /workspaces/current` (the choice is kept in the session and checked again on use), `GET /workspaces/{id}/members`, `POST /workspaces/{id}/invitations`, `POST /workspaces/accept`, `PATCH`/`DELETE /workspaces/{id}/members/{user}`, and `GET`/`PUT /workspaces/{id}/records/{record}` with `/audit`. Unlike LPHP there is no ambient "current tenant": Rust code passes the scope it was given.
 
 ### Sessions
 

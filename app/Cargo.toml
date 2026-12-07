@@ -11,6 +11,7 @@ lynx.workspace = true
 module-accounts = { path = "../modules/Accounts" }
 module-shared = { path = "../modules/Shared" }
 module-notes = { path = "../modules/Notes" }
+module-workspaces = { path = "../modules/Workspaces" }
 
 [dev-dependencies]
 serde_json.workspace = true

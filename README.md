@@ -66,6 +66,8 @@ That writes `modules/BlogPosts` (`Cargo.toml`, `build.rs`, `src/lib.rs`, `Templa
 
 A module installed with `.opt_in(..)` instead of `.module(..)` stays off until `config/<Name>.toml` says `enabled = true`. `module:disable Notes` and `module:enable Notes` switch an installed module from the next start, once its dependencies allow it; `module:list` shows what runs. See [Turning modules on and off](docs/architecture.md#turning-modules-on-and-off).
 
+`modules/Workspaces` is such a module: workspaces with owners, editors and viewers, invitations to a verified address, and a `TenantScope` that limits queries and paths to one workspace. Turn it on with `config/Workspaces.toml` (`enabled = true`) and run `migrate`. See [Workspaces](docs/architecture.md#workspaces).
+
 To remove a module, delete its folder and those two lines.
 
 A route handler, command or slot data function names the services it needs as parameters, after the request, input or request context:

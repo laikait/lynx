@@ -90,6 +90,7 @@ impl Stored {
                 name: self.name,
                 roles,
                 stored_roles,
+                verified_email: self.verified_at.map(|_| self.email),
             },
             password_hash: Some(self.password_hash),
             active: self.active,

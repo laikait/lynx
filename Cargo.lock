@@ -36,6 +36,7 @@ dependencies = [
  "module-accounts",
  "module-notes",
  "module-shared",
+ "module-workspaces",
  "serde",
  "serde_json",
  "tokio",
@@ -1642,6 +1643,18 @@ dependencies = [
  "lynx-build",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "module-workspaces"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "lynx",
+ "lynx-build",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
