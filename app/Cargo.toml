@@ -12,6 +12,7 @@ module-accounts = { path = "../modules/Accounts" }
 module-shared = { path = "../modules/Shared" }
 module-notes = { path = "../modules/Notes" }
 module-workspaces = { path = "../modules/Workspaces" }
+module-transfers = { path = "../modules/Transfers" }
 
 [dev-dependencies]
 serde_json.workspace = true

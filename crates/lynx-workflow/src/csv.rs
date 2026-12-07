@@ -84,9 +84,11 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Record>, String> {
 }
 
 /// A cell for a spreadsheet to open. One that starts like a formula is made text,
-/// because a spreadsheet would run it.
+/// because a spreadsheet would run it, even after spaces some of them skip.
 pub(crate) fn write_cell(out: &mut String, cell: &str) {
-    let formula = cell.starts_with(['=', '+', '-', '@', '\t', '\r']) && cell.parse::<f64>().is_err();
+    let skipped = cell.trim_start_matches(|c: char| c == ' ' || (c.is_control() && c != '\t' && c != '\r'));
+    let formula =
+        (cell.starts_with(['\t', '\r']) || skipped.starts_with(['=', '+', '-', '@'])) && cell.parse::<f64>().is_err();
     let cell = if formula { format!("'{cell}") } else { cell.to_owned() };
     if cell.contains([',', '"', '\n', '\r']) {
         out.push('"');
@@ -97,7 +99,9 @@ pub(crate) fn write_cell(out: &mut String, cell: &str) {
     }
 }
 
-pub(crate) fn write_record<'a>(out: &mut String, cells: impl IntoIterator<Item = &'a str>) {
+/// One CSV line, ending in CRLF, for a spreadsheet to open: a cell that starts
+/// like a formula is made text with a leading `'`.
+pub fn write_record<'a>(out: &mut String, cells: impl IntoIterator<Item = &'a str>) {
     for (i, cell) in cells.into_iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -145,7 +149,7 @@ mod tests {
     #[test]
     fn a_formula_is_made_text_but_a_number_is_not() {
         let mut out = String::new();
-        write_record(&mut out, ["=1+1", "-5", "a,b", "ok"]);
-        assert_eq!(out, "'=1+1,-5,\"a,b\",ok\r\n");
+        write_record(&mut out, ["=1+1", "-5", "a,b", "ok", "  @SUM(A1)", "\u{1}+1", "\tx"]);
+        assert_eq!(out, "'=1+1,-5,\"a,b\",ok,'  @SUM(A1),'\u{1}+1,'\tx\r\n");
     }
 }

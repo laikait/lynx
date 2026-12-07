@@ -243,7 +243,7 @@ LPHP's documentation reports 1.7 ms to bootstrap and boot every module, on its a
 
 ## 7. Scope the plan does not list
 
-LPHP also has: model and repository layer, schema validation, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for transfers, notifications and icons (Accounts and Workspaces are built).
+LPHP also has: model and repository layer, schema validation, webhooks, rate limiting, CSRF, two-factor and social login, outbound HTTP client, IP utilities, system administration (cron, systemd, processes), self-update, and optional modules for notifications and icons (Accounts, Workspaces and Transfers are built).
 
 Full parity is far larger than the plan's ten phases suggest. Each item above needs a decision: first release, later, or never. Self-update in particular does not carry over to a compiled application in its current form.
 
@@ -301,6 +301,23 @@ To check a switch, the commands run the declarations of the modules that would r
 - **Records.** `PUT /workspaces/{id}/records/{record}` is an example of workspace data: saved in the caller's transaction with an audit entry beside it, and idempotent with `Idempotency-Key`. Its history is for owners.
 
 The routes answer JSON with `Cache-Control: no-store` and need a login: `GET`/`POST /workspaces`, `GET /workspaces/{id}`, `POST /workspaces/{id}/switch` and `GET /workspaces/current` (the choice is kept in the session and checked again on use), `GET /workspaces/{id}/members`, `POST /workspaces/{id}/invitations`, `POST /workspaces/accept`, `PATCH`/`DELETE /workspaces/{id}/members/{user}`, and `GET`/`PUT /workspaces/{id}/records/{record}` with `/audit`. Unlike LPHP there is no ambient "current tenant": Rust code passes the scope it was given.
+
+### Transfers
+
+`modules/Transfers` is an opt-in starter for CSV imports and exports that run on the queue. It requires Workspaces, so turn both on (`Workspaces.enabled` and `Transfers.enabled`, or `module:enable`), then `migrate`. A transfer belongs to the account that started it: nobody else sees it, not even a workspace's owner. The workspace and the right to use it are checked three times: when the transfer is asked for, again when its job runs (the account is loaded again with `Auth::by_id`, the membership with `Workspaces::within`), and again when its file is fetched.
+
+- **Types.** `workspace-records` is built in: an `id,value` CSV in and out of a workspace's records. Starting a workspace transfer needs a role with `workspace.transfers` (editors and owners), and an export needs `workspace.read` as well. A module adds its own types with a filter on `TRANSFER_TYPES`: `catalog.import(name, Scope::Account, "crm.contacts")` names an import declared with `Import::given`, whose rows get a `Transferring` (the actor and the workspace scope) through `Transferring::of(given)`. `catalog.export(name, scope, |job| Box::pin(..))` returns the rows, header first, from an `Exporting` with the same. `Scope::Account` types need `transfers.use` (the role `transfers.user`), or `Transfers.allow_authenticated = true`.
+- **States.** A transfer is `uploading`, `queued`, `ready` or `blocked`, and `expired` once `expires_at` has passed. A queued transfer lasts `pending_ttl` seconds (a week) and a ready one `download_ttl` (a day). A job that finds the account gone or suspended, the membership gone or the type withdrawn marks it `blocked` for good. Any other failure is kept as `last_error` and left for the queue to retry. A file that cannot be imported at all is refused with a 422 when it is uploaded.
+- **Files.** They are kept on the disk `Transfers.disk` (`local`): `workspaces/<id>/transfers/<transfer>/` for a workspace, `transfers/<transfer>/` otherwise. Each export attempt writes its own file, and a file nobody can download is deleted. Downloads come only through the authenticated route, as `text/csv` with `private, no-store`. A cell that starts like a formula is written with a leading `'`. Imports and exports are limited to 100 MiB, so raise `http.max_body_bytes` (1 MiB) for larger uploads.
+- **Queue.** Under `queue.store = "database"`, the job is written in the same transaction as the transfer, which must be on the queue's connection. Under `sync` it runs before the request returns.
+- **Cleanup.** `transfers:prune --limit 100` (put it on the schedule) deletes the files and import data of expired transfers; their summaries stay. `EXPORT_READY` is announced when an export can be downloaded, for a notification.
+
+Routes, all JSON with `no-store` except the files, and all needing a login:
+- `GET /transfers/catalog` and `GET /transfers` (with `?workspace=` and `offset`);
+- `POST /transfers/imports/{type}`, a multipart `file` with an optional `workspace` field;
+- `POST /transfers/exports/{type}` with an optional `workspace`, both answering 202 with the id;
+- `GET /transfers/{id}`, with the import's progress;
+- `GET /transfers/{id}/download` and `/rejections`.
 
 ### Sessions
 
@@ -916,7 +933,9 @@ The job reads each row from the first one not yet done, builds a form from the h
 
 Each row is committed in its own transaction together with the progress counters, and what the handler wrote for a refused row is rolled back to a savepoint. A retry therefore continues after the last committed row and never imports one twice. It first checks the file's fingerprint: if the file was replaced, the import is marked `failed` ("The file changed after the import started") and not retried, because the rows done could no longer be told. The handler's transaction and the progress tables use `imports.connection` (the default connection if unset).
 
-The report has the columns `line`, `problem`, then the file's own header, so the sender can fix the rows and send them again. A cell that starts with `=`, `+`, `-` or `@` and is not a number is written with a leading `'`, because a spreadsheet would run it as a formula. The `error` of a failed import says only that it stopped on an error; the cause is in the log. The file stays on its disk until you delete it.
+An import whose rows need to know who they are for is declared with `Import::given(name, schema, |row, given, tx| ..)`. The code that knows calls `prepare` (the checks and the record, without the job), queues work of its own, and calls `run_with(id, Some(Arc::new(..)))`; each row is handed that value. Transfers works this way. `forget(id)` deletes one import with its rejections.
+
+The report has the columns `line`, `problem`, then the file's own header, so the sender can fix the rows and send them again. A cell that starts with `=`, `+`, `-` or `@` and is not a number is written with a leading `'`, because a spreadsheet would run it as a formula. The same goes for such a cell after leading spaces or control characters, and for one starting with a tab or carriage return. `write_csv_record` writes a line the same way. The `error` of a failed import says only that it stopped on an error; the cause is in the log. The file stays on its disk until you delete it.
 
 `workflow:prune` (put it on the schedule) deletes what has outlived its retention: `workflow.inbox_days` for webhook inbox records (default 30; keep it longer than the sender retries, or a late repeat is handled again), `workflow.audit_days` for audit entries (default 0, which keeps them for ever; they are pruned on `audit.connection`, the default connection if unset, so set it if the changes are written elsewhere) and `workflow.imports_days` for finished or failed imports with their rejections (default 0, keep). A setting of 0 deletes nothing.
 

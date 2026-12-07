@@ -68,6 +68,8 @@ A module installed with `.opt_in(..)` instead of `.module(..)` stays off until `
 
 `modules/Workspaces` is such a module: workspaces with owners, editors and viewers, invitations to a verified address, and a `TenantScope` that limits queries and paths to one workspace. Turn it on with `config/Workspaces.toml` (`enabled = true`) and run `migrate`. See [Workspaces](docs/architecture.md#workspaces).
 
+`modules/Transfers` builds on it: CSV imports and exports that run on the queue, checked again when the job runs and on download, with a history for whoever started them. Turn on Workspaces and Transfers, run `migrate`, and put `transfers:prune` on the schedule. See [Transfers](docs/architecture.md#transfers).
+
 To remove a module, delete its folder and those two lines.
 
 A route handler, command or slot data function names the services it needs as parameters, after the request, input or request context:

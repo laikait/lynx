@@ -20,6 +20,7 @@
 //! cell left blank counts as absent. Everything is written on
 //! `imports.connection`, which is also the connection of the handler's transaction.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -72,10 +73,14 @@ pub(crate) fn unmigrate(tables: &mut lynx_database::Tables) {
     tables.drop(TABLE);
 }
 
+/// What whoever runs an import hands each row, such as who it is done for. See
+/// [`Imports::run_with`]. `None` for an import run by its own job.
+pub type Given = Option<Arc<dyn Any + Send + Sync>>;
+
 /// What to do with a row that passed its schema, in the transaction that also
 /// records it as done. An `Invalid` or `Duplicate` error rejects the row; any other
 /// error stops the import to be tried again from this row.
-pub type RowHandler = Arc<dyn for<'a> Fn(Value, &'a mut Transaction) -> BoxFuture<'a, Result<()>> + Send + Sync>;
+pub type RowHandler = Arc<dyn for<'a> Fn(Value, Given, &'a mut Transaction) -> BoxFuture<'a, Result<()>> + Send + Sync>;
 
 /// One kind of import a module offers.
 pub struct Import {
@@ -89,6 +94,17 @@ impl Import {
     pub fn new<F>(name: &'static str, schema: Schema, handler: F) -> Self
     where
         F: for<'a> Fn(Value, &'a mut Transaction) -> BoxFuture<'a, Result<()>> + Send + Sync + 'static,
+    {
+        Self::given(name, schema, move |row, _, tx| handler(row, tx))
+    }
+
+    /// An import whose rows need what its runner hands over, as
+    /// `|row, given, tx| Box::pin(async move { .. })`: the account and workspace a
+    /// transfer runs for, say. Such an import is started with [`Imports::prepare`]
+    /// and run with [`Imports::run_with`] by the code that knows them.
+    pub fn given<F>(name: &'static str, schema: Schema, handler: F) -> Self
+    where
+        F: for<'a> Fn(Value, Given, &'a mut Transaction) -> BoxFuture<'a, Result<()>> + Send + Sync + 'static,
     {
         Self {
             name,
@@ -258,6 +274,19 @@ impl Imports {
     /// UTF-8, bad quoting, a missing column, too big) is refused here with a 422,
     /// which is safe to show to whoever sent it.
     pub async fn start(&self, ctx: &RequestContext, kind: &str, disk: &str, file: &str) -> Result<i64> {
+        let id = self.prepare(kind, disk, file).await?;
+        self.queue.push(ctx, &RunImport { import: id }).await?;
+        Ok(id)
+    }
+
+    /// Whether a module declared an import of this name.
+    pub fn declares(&self, kind: &str) -> bool {
+        self.kinds.contains_key(kind)
+    }
+
+    /// [`Imports::start`] without the job: the caller queues work of its own that
+    /// calls [`Imports::run_with`].
+    pub async fn prepare(&self, kind: &str, disk: &str, file: &str) -> Result<i64> {
         let import = self.kind(kind)?;
         let disk_handle = self.storage.disk(disk)?;
         match disk_handle.size(file).await? {
@@ -296,7 +325,6 @@ impl Imports {
                 ],
             )
             .await?;
-        self.queue.push(ctx, &RunImport { import: id }).await?;
         Ok(id)
     }
 
@@ -373,6 +401,19 @@ impl Imports {
         Ok(old.len() as u64)
     }
 
+    /// Deletes one import and its rejections, whatever its state. The file stays
+    /// on its disk. Whether there was one.
+    pub async fn forget(&self, id: i64) -> Result<bool> {
+        let mut tx = self.database()?.begin().await?;
+        Query::table(REJECTIONS)
+            .filter("import_id", "=", id)
+            .delete(&mut tx)
+            .await?;
+        let gone = Query::table(TABLE).filter("id", "=", id).delete(&mut tx).await?;
+        tx.commit().await?;
+        Ok(gone > 0)
+    }
+
     async fn stop(&self, id: i64, state: &str, error: Option<&str>) {
         let changes = vec![
             ("state", state.into()),
@@ -392,6 +433,11 @@ impl Imports {
 
     /// Does the import's work, from the first row not yet committed. For the job.
     pub async fn run(&self, id: i64) -> Result<()> {
+        self.run_with(id, None).await
+    }
+
+    /// [`Imports::run`], handing `given` to every row.
+    pub async fn run_with(&self, id: i64, given: Given) -> Result<()> {
         let mut db = self.database()?;
         let Some(stored) = Query::table(TABLE)
             .filter("id", "=", id)
@@ -408,7 +454,7 @@ impl Imports {
             .filter("id", "=", id)
             .update(&mut db, vec![("state", "running".into()), ("error", Sql::Null)])
             .await?;
-        match self.work(id, import, &stored).await {
+        match self.work(id, import, &stored, &given).await {
             Ok(None) => {
                 self.stop(id, "done", None).await;
                 Ok(())
@@ -428,7 +474,7 @@ impl Imports {
     }
 
     // `Some(reason)` for an import that can never be finished.
-    async fn work(&self, id: i64, import: &Import, stored: &Stored) -> Result<Option<String>> {
+    async fn work(&self, id: i64, import: &Import, stored: &Stored, given: &Given) -> Result<Option<String>> {
         let disk = self.storage.disk(&stored.disk)?;
         let Some(bytes) = disk.get(&stored.file).await? else {
             return Ok(Some("The file is gone.".to_owned()));
@@ -442,7 +488,7 @@ impl Imports {
         let done = usize::try_from(stored.processed).unwrap_or(0);
         for (index, record) in records.into_iter().enumerate().skip(done) {
             let mut tx = db.begin().await?;
-            let problem = self.row(import, &headers, &record, &mut tx).await?;
+            let problem = self.row(import, &headers, &record, given.clone(), &mut tx).await?;
             match problem {
                 None => accepted += 1,
                 Some(problem) => {
@@ -486,6 +532,7 @@ impl Imports {
         import: &Import,
         headers: &[String],
         record: &csv::Record,
+        given: Given,
         tx: &mut Transaction,
     ) -> Result<Option<String>> {
         if record.cells.len() != headers.len() {
@@ -503,7 +550,7 @@ impl Imports {
         };
         // What the handler wrote before it refused the row is undone; the rest stands.
         tx.savepoint(ROW).await?;
-        let problem = match (import.row)(row, tx).await {
+        let problem = match (import.row)(row, given, tx).await {
             Ok(()) => None,
             Err(Error::Invalid(problems)) => Some(problems.to_string()),
             Err(Error::Duplicate(_)) => Some("It exists already.".to_owned()),

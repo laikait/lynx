@@ -9,4 +9,6 @@ pub fn install(engine: Engine) -> Engine {
         .module("Accounts", module_accounts::module)
         // Off until config/Workspaces.toml says enabled = true, or module:enable.
         .opt_in("Workspaces", module_workspaces::module)
+        // Needs Workspaces on as well.
+        .opt_in("Transfers", module_transfers::module)
 }

@@ -13,7 +13,10 @@ mod imports;
 mod inbox;
 
 pub use audit::{Audit, Change, Entry};
-pub use imports::{Import, ImportSettings, Imports, RowHandler, RunImport, Status as ImportStatus};
+pub use csv::write_record as write_csv_record;
+pub use imports::{
+    Given as ImportGiven, Import, ImportSettings, Imports, RowHandler, RunImport, Status as ImportStatus,
+};
 pub use inbox::Inbox;
 
 /// How long each table of this crate is kept, in days; 0 keeps it for ever.
