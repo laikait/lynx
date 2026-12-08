@@ -966,7 +966,18 @@ A disk with `url` set can say where a browser fetches a file from (`disk.url(pat
 - **Commands.** `log:status [--write]` and `log:prune`.
 - **Not built:** `syslog` (naming it stops the boot), `logrotate`-style size limits, shipping to another service, per-channel levels.
 
-Request ids, query timing and profiling are not part of this.
+Fields of the `tracing` spans an event is inside are written with it, outermost first; a field the event names itself is the event's. Span fields are hidden by the same rules.
+
+Query timing and profiling are not part of this.
+
+### Request ids
+
+Every request has an id, `RequestId` in its context (`request.ctx.get::<RequestId>()`). It is sent back in the `X-Request-Id` header of every response, errors, timeouts and refused bodies included. Every log line written while the request is handled carries it as `request_id`, because the pipeline runs the request inside a `request` span. A user can quote it to support, and it finds the lines that belong to that request.
+
+- **Made here:** 24 hex characters. The first 8 are the time in seconds, so ids sort roughly by when they were made, and the rest are random. LPHP makes them the same way.
+- **From a proxy:** with `http.trust_request_ids = true`, an `X-Request-Id` sent by a proxy in `http.trusted_proxies` is used instead, so a load balancer's log and this one agree. From anybody else, or when the setting is off (the default), the header is ignored, because a client should not choose the id its own requests are logged under. An id from outside must be 8 to 128 letters, digits and `. _ : -`, beginning with a letter or digit, and must come alone; otherwise a new one is made. Turning the setting on with no trusted proxies stops the boot.
+- **Where it does not reach:** work a handler starts with `tokio::spawn`, unless it is `.in_current_span()`, and queued jobs and commands, which run apart from any request.
+- **Differences from LPHP:** LPHP believes an incoming id from any client when `observability.trust_incoming_ids` is on; LYNX only from a trusted proxy. There is no `X-Correlation-Id`, and queued jobs do not carry the id of the request that queued them.
 
 ### Signed URLs
 
@@ -1360,7 +1371,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 |---|---|
 | Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
-| HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges, request id headers |
+| HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Mail | `sendmail`, transports for provider APIs, inline images |
@@ -1369,7 +1380,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Scheduler | `file` and `redis` lock stores |
 | Storage | An S3 driver, streaming a file in or out, signed temporary URLs (a disk's own; routes have `SignedUrls`), `storage:*` commands, serving a disk |
 | Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |
-| Observability | Request ids, profiling, query diagnostics; shipping logs to another service, `syslog` |
+| Observability | Correlation ids across queued jobs, profiling, query diagnostics; shipping logs to another service, `syslog` |
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |
 | System | Filesystem and permission managers, disk space, SIGTERM before a kill, the web-request timeout cap, limit filters |

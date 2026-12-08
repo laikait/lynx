@@ -16,7 +16,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::pipeline::document;
 use crate::timed::Timed;
-use crate::{HttpApp, Request, Response};
+use crate::{HttpApp, Request, RequestId, Response};
 use http::StatusCode;
 
 #[derive(Clone, Copy)]
@@ -122,20 +122,23 @@ async fn respond(
     peer: IpAddr,
     request: hyper::Request<Incoming>,
 ) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
+    let (parts, body) = request.into_parts();
+    let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let Ok(mut request) = Request::new(parts.method, target) else {
+        let response = app.protected(document(400, "Bad Request", false), &RequestId::new());
+        return Ok(into_hyper(response));
+    };
+    request.peer = Some(peer);
+    request.headers = parts.headers;
+    // Known before the body is read, so that every answer carries it.
+    let id = app.identify(&request);
     let work = async {
-        let (parts, body) = request.into_parts();
-        let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-        let Ok(mut request) = Request::new(parts.method, target) else {
-            return app.protected(document(400, "Bad Request", false));
-        };
-        request.peer = Some(peer);
-        request.headers = parts.headers;
         // `_held` counts the body against the budget until the request is over.
         let (bytes, _held) = match buffer(body, options.max_body_bytes, &budget).await {
             Ok(buffered) => buffered,
             Err(status) => {
                 let reason = StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason());
-                return app.protected(document(status, reason.unwrap_or("Error"), request.wants_json()));
+                return app.protected(document(status, reason.unwrap_or("Error"), request.wants_json()), &id);
             }
         };
         request.body = bytes;
@@ -143,7 +146,10 @@ async fn respond(
     };
     let response = tokio::time::timeout(options.request_timeout, work)
         .await
-        .unwrap_or_else(|_| app.protected(document(503, "Service Unavailable", false)));
+        .unwrap_or_else(|_| {
+            tracing::warn!(request_id = %id, "request timed out");
+            app.protected(document(503, "Service Unavailable", false), &id)
+        });
     Ok(into_hyper(response))
 }
 

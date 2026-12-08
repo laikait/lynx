@@ -294,6 +294,12 @@ impl Engine {
         // counters out.
         let login_limiter = Arc::new(new_limiter());
         let proxies = TrustedProxies::parse(&config.strings("http.trusted_proxies"))?;
+        let trust_request_ids = config.bool("http.trust_request_ids", false);
+        if trust_request_ids && proxies.is_empty() {
+            return Err(Error::boot(
+                "http.trust_request_ids is on, but http.trusted_proxies is empty: an X-Request-Id is only believed from a trusted proxy",
+            ));
+        }
         let trusted = proxies.clone();
         let throttle = Throttle::from_config(&config)?;
         let headers = SecurityHeaders::from_config(&config)?;
@@ -730,6 +736,7 @@ impl Engine {
         Ok(Booted {
             http: Arc::new(
                 http.trusting(proxies)
+                    .trusting_request_ids(trust_request_ids)
                     .sending(headers)
                     .publishing(Box::new(move |request| {
                         let assets = assets.clone();

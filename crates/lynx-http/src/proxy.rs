@@ -93,6 +93,10 @@ impl TrustedProxies {
         self.0.contains(address)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether `peer` is a proxy that is trusted: what it forwards, such as a
     /// visitor's country, is believed. Anything else is whatever the client wrote.
     pub fn trusts(&self, peer: IpAddr) -> bool {

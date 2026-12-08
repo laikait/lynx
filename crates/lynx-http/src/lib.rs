@@ -5,6 +5,7 @@ mod headers;
 mod message;
 mod pipeline;
 mod proxy;
+mod request_id;
 mod server;
 mod timed;
 mod upload;
@@ -19,5 +20,6 @@ pub use pipeline::{
     RequestInfo, document,
 };
 pub use proxy::{IpSet, TrustedProxies};
+pub use request_id::{REQUEST_ID_HEADER, RequestId};
 pub use server::{ServerOptions, serve};
 pub use upload::UploadedFile;

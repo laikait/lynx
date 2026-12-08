@@ -26,8 +26,8 @@ pub use lynx_database::{
 pub use lynx_feature::{FEATURE_ACTIVE, Feature, Features, Flag, Flags};
 pub use lynx_http::{
     BasePath, Bearer, Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp, PageRequest,
-    REQUEST_FAILED, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestInfo, Response, SameSite,
-    ServerOptions, UploadedFile, serve,
+    REQUEST_FAILED, REQUEST_ID_HEADER, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestId,
+    RequestInfo, Response, SameSite, ServerOptions, UploadedFile, serve,
 };
 pub use lynx_http::{Begun, Idempotency};
 pub use lynx_i18n::{Comparison, Locale, Translator, canonical as language_tag};

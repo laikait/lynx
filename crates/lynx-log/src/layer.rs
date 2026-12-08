@@ -4,9 +4,11 @@ use std::fmt::Debug;
 
 use serde_json::Value;
 use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record as Values};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
+use tracing_subscriber::registry::LookupSpan;
 
 use crate::Logs;
 use crate::record::{Record, number};
@@ -83,6 +85,10 @@ impl Visit for Fields {
     }
 }
 
+// The fields of a span, kept with it, for every event inside it. The HTTP
+// pipeline's `request` span is how a request's id reaches each line.
+struct SpanFields(Vec<(String, Value)>);
+
 fn first(target: &str) -> &str {
     target.split("::").next().unwrap_or(target)
 }
@@ -103,8 +109,34 @@ fn channel(target: &str) -> &str {
     }
 }
 
-impl<S: Subscriber> Layer<S> for LogLayer {
-    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for LogLayer {
+    fn on_new_span(&self, attributes: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        let mut fields = Fields::default();
+        attributes.record(&mut fields);
+        if let Some(span) = ctx.span(id)
+            && !fields.fields.is_empty()
+        {
+            span.extensions_mut().insert(SpanFields(fields.fields));
+        }
+    }
+
+    fn on_record(&self, id: &Id, values: &Values<'_>, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else { return };
+        let mut fields = Fields::default();
+        values.record(&mut fields);
+        let mut extensions = span.extensions_mut();
+        match extensions.get_mut::<SpanFields>() {
+            Some(SpanFields(kept)) => {
+                for (name, value) in fields.fields {
+                    kept.retain(|(other, _)| *other != name);
+                    kept.push((name, value));
+                }
+            }
+            None => extensions.insert(SpanFields(fields.fields)),
+        }
+    }
+
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let meta = event.metadata();
         let (level, target) = (*meta.level(), meta.target());
         if SILENT.contains(&first(target)) || (FOREIGN.contains(&first(target)) && level > Level::WARN) {
@@ -116,7 +148,24 @@ impl<S: Subscriber> Layer<S> for LogLayer {
         let mut fields = Fields::default();
         event.record(&mut fields);
         let mut record = Record::new(level, channel(target), &fields.message.unwrap_or_default());
-        record.fields = fields.fields;
+        // The spans' fields come first, outermost first; one the event names
+        // itself is the event's.
+        let mut all = Vec::new();
+        if let Some(scope) = ctx.event_scope(event) {
+            for span in scope.from_root() {
+                if let Some(SpanFields(kept)) = span.extensions().get::<SpanFields>() {
+                    for (name, value) in kept {
+                        let named = |(other, _): &(String, Value)| other == name;
+                        if !fields.fields.iter().any(named) {
+                            all.retain(|field| !named(field));
+                            all.push((name.clone(), value.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        all.append(&mut fields.fields);
+        record.fields = all;
         self.0.record(record);
     }
 }

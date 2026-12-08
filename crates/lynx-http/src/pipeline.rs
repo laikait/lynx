@@ -7,8 +7,9 @@ use http::{Method, StatusCode};
 use lynx_core::{Bound, BoxFuture, Error, Filters, HookKey, Hooks, Invalid, RequestContext, Result};
 use lynx_routing::{Match, Route, Router};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use tracing::Instrument;
 
-use crate::{Bearer, Cookies, Request, Response, SecurityHeaders, TrustedProxies};
+use crate::{Bearer, Cookies, REQUEST_ID_HEADER, Request, RequestId, Response, SecurityHeaders, TrustedProxies};
 
 pub type Handler = Bound<Request, Result<Response>>;
 
@@ -114,6 +115,7 @@ pub struct HttpApp {
     idempotency: Option<Arc<dyn Idempotency>>,
     interceptor: Option<Interceptor>,
     proxies: TrustedProxies,
+    trust_request_ids: bool,
     headers: SecurityHeaders,
     files: Option<Files>,
     base_path: String,
@@ -129,6 +131,7 @@ impl HttpApp {
             idempotency: None,
             interceptor: None,
             proxies: TrustedProxies::default(),
+            trust_request_ids: false,
             headers: SecurityHeaders::default(),
             files: None,
             base_path: String::new(),
@@ -165,6 +168,13 @@ impl HttpApp {
         self
     }
 
+    /// Whether an `X-Request-Id` sent by a trusted proxy is used as the
+    /// request's id. From anybody else it never is.
+    pub fn trusting_request_ids(mut self, trust: bool) -> Self {
+        self.trust_request_ids = trust;
+        self
+    }
+
     pub fn sending(mut self, headers: SecurityHeaders) -> Self {
         self.headers = headers;
         self
@@ -178,9 +188,25 @@ impl HttpApp {
     }
 
     // For the documents the server makes without a request reaching `handle`.
-    pub(crate) fn protected(&self, mut response: Response) -> Response {
+    pub(crate) fn protected(&self, mut response: Response, id: &RequestId) -> Response {
         self.headers.apply(&mut response.headers, false);
+        identified(&mut response, id);
         response
+    }
+
+    /// The request's id, left in its context: the one it already has, the one a
+    /// trusted proxy sent if that is allowed and usable, or a new one.
+    pub fn identify(&self, request: &Request) -> RequestId {
+        if let Some(id) = request.ctx.get::<RequestId>() {
+            return (*id).clone();
+        }
+        let from_proxy = self.trust_request_ids && request.peer.is_some_and(|peer| self.proxies.trusts(peer));
+        let id = from_proxy
+            .then(|| RequestId::sent(&request.headers))
+            .flatten()
+            .unwrap_or_default();
+        request.ctx.insert(id.clone());
+        id
     }
 
     pub fn router(&self) -> &Router<Handler> {
@@ -188,7 +214,17 @@ impl HttpApp {
     }
 
     /// Always produces a response: failures and panics become error documents.
-    pub async fn handle(&self, mut request: Request) -> Response {
+    /// Whatever is logged while it runs carries the request's id, and so does
+    /// the response.
+    pub async fn handle(&self, request: Request) -> Response {
+        let id = self.identify(&request);
+        let span = tracing::info_span!("request", request_id = %id);
+        let mut response = self.answer(request).instrument(span).await;
+        identified(&mut response, &id);
+        response
+    }
+
+    async fn answer(&self, mut request: Request) -> Response {
         let ctx = request.ctx.clone();
         if !self.base_path.is_empty() {
             if let Some(inside) = inside(&self.base_path, &request.path) {
@@ -208,7 +244,7 @@ impl HttpApp {
             let json = request.wants_json();
             let response = AssertUnwindSafe(files(request)).catch_unwind().await;
             let response = response.unwrap_or_else(|_| {
-                tracing::error!(request = ctx.id(), "serving a file panicked");
+                tracing::error!("serving a file panicked");
                 document(500, "Internal Server Error", json)
             });
             return self.finished(response, secure, head);
@@ -247,7 +283,7 @@ impl HttpApp {
         let response = match self.filters.apply(RESPONSE_INSTANCE, &ctx, response).await {
             Ok(response) => response,
             Err(error) => {
-                tracing::error!(request = ctx.id(), %error, "response filter failed");
+                tracing::error!(%error, "response filter failed");
                 document(500, "Internal Server Error", json)
             }
         };
@@ -334,22 +370,22 @@ impl HttpApp {
             Error::Throttled { .. } => (429, "Too many requests. Try again later.".to_owned()),
             Error::Invalid(_) => (400, "The request could not be processed.".to_owned()),
             Error::Duplicate(_) => {
-                tracing::warn!(request = ctx.id(), %error, "request refused");
+                tracing::warn!(%error, "request refused");
                 (409, "That already exists.".to_owned())
             }
             Error::Stale(_) => {
-                tracing::warn!(request = ctx.id(), %error, "request refused");
+                tracing::warn!(%error, "request refused");
                 (409, "Somebody else changed this. Reload it and try again.".to_owned())
             }
             _ => {
-                tracing::error!(request = ctx.id(), %error, "request failed");
+                tracing::error!(%error, "request failed");
                 (500, "Internal Server Error".to_owned())
             }
         };
         if self.hooks.has(REQUEST_FAILED) {
             let described: Arc<str> = error.to_string().into();
             if let Err(error) = self.hooks.fire(REQUEST_FAILED, ctx, &described).await {
-                tracing::error!(request = ctx.id(), %error, "request.failed listener failed");
+                tracing::error!(%error, "request.failed listener failed");
             }
         }
         let mut response = match &error {
@@ -374,10 +410,16 @@ impl HttpApp {
         match self.filters.apply(ERROR_RESPONSE, ctx, response).await {
             Ok(response) => response,
             Err(error) => {
-                tracing::error!(request = ctx.id(), %error, "error.response filter failed");
+                tracing::error!(%error, "error.response filter failed");
                 document(500, "Internal Server Error", json)
             }
         }
+    }
+}
+
+fn identified(response: &mut Response, id: &RequestId) {
+    if let Ok(value) = HeaderValue::from_str(id.as_str()) {
+        response.headers.insert(REQUEST_ID_HEADER, value);
     }
 }
 

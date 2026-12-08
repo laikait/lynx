@@ -13,6 +13,7 @@ lynx-schema.workspace = true
 bytes.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

@@ -226,7 +226,7 @@ Files are kept on a named disk, so that code says where in a file and `config/st
 
 To serve the application under a prefix of a host it shares, set `app.base_path = "/shop"` (or `APP_BASE_PATH`): links, redirects and asset URLs carry it, and a request is routed with or without it, so a proxy may strip the prefix or leave it. See [Base path](docs/architecture.md#base-path).
 
-Code logs with the `tracing` macros, and `config/logging.toml` says where it goes: standard error, a file a day, a `logs` table, or any of them. Fields named like a secret are never written. `log:status` shows whether the writers work and `log:prune` removes old files and rows. See [Logging](docs/architecture.md#logging).
+Code logs with the `tracing` macros, and `config/logging.toml` says where it goes: standard error, a file a day, a `logs` table, or any of them. Fields named like a secret are never written. `log:status` shows whether the writers work and `log:prune` removes old files and rows. Every response carries an `X-Request-Id`, and every line logged while handling it carries the same id. See [Logging](docs/architecture.md#logging) and [Request ids](docs/architecture.md#request-ids).
 
 To make a link that only this application can have made, such as an unsubscribe link or a download good for ten minutes, add `.signed()` to the route and make the link with `SignedUrls`: a changed link is a 403 and an expired one a 410. See [Signed URLs](docs/architecture.md#signed-urls).
 

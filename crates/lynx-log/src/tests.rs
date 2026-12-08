@@ -324,3 +324,31 @@ fn a_writer_may_only_ask_for_less_than_the_whole() {
     assert!(status.writers[0].0.ends_with("(from error)"), "{:?}", status.writers);
     assert_eq!(stricter(Level::INFO, Some(Level::DEBUG)), Level::INFO);
 }
+
+#[test]
+fn an_event_carries_the_fields_of_the_spans_it_is_in() {
+    let keep = Keep::default();
+    let logs = logs_with(keep.clone(), Level::INFO);
+    let subscriber = tracing_subscriber::registry().with(logs.layer());
+    tracing::subscriber::with_default(subscriber, || {
+        let request = tracing::info_span!("request", request_id = "abc", step = tracing::field::Empty);
+        let _in = request.enter();
+        tracing::info!(target: "app", "plain");
+        request.record("step", 2);
+        let inner = tracing::info_span!("job", step = 3, token = "hidden");
+        let _also = inner.enter();
+        tracing::info!(target: "app", request_id = "own", "named");
+    });
+    let kept = keep.0.lock().unwrap();
+    assert_eq!(kept[0].fields, [("request_id".to_owned(), json!("abc"))]);
+    // The inner span's step replaces the outer one's, and the event's own
+    // request_id wins; span fields are hidden by the same rules.
+    assert_eq!(
+        kept[1].fields,
+        [
+            ("step".to_owned(), json!(3)),
+            ("token".to_owned(), json!(REDACTED)),
+            ("request_id".to_owned(), json!("own")),
+        ]
+    );
+}
