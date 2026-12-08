@@ -681,7 +681,7 @@ let total = Query::table("orders").filter("status", "=", "paid").sum(&mut db, "t
 Differences from LPHP:
 
 - No `right_join`: swap the tables of a left join.
-- No raw expression, upsert or row lock yet. Use a raw statement.
+- No raw expression yet: use a raw statement. Upserts and row locks are built (section 3.5).
 
 ### Ranges and `OR`
 
@@ -1273,7 +1273,7 @@ Differences from LPHP:
 - The data is encrypted, where LPHP signs it.
 - The queue is a property of the job's type, not an argument of `push`.
 - The `jobs` table is made whichever store is set.
-- Not built: backoff jitter, a memory limit for workers, and `system:systemd:install`.
+- Not built: backoff jitter and a memory limit for workers. `system:systemd:install` writes and starts the worker units (see [System](#system)).
 
 ### Scheduler
 
@@ -1334,7 +1334,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges, request id headers |
 | Templates | Themes selected by route; module template filters and functions. Slot data for the same partial is loaded again on every page; nothing caches it |
-| Modules | CLI enable and disable, opt-in modules, optional dependencies, config schemas, `>=` and `\|\|` constraints |
+| Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Console | "Did you mean", option and argument descriptions in help |
 | Mail | `sendmail`, transports for provider APIs, inline images |
 | HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; sending webhooks with retries |
