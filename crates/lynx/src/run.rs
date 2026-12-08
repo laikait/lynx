@@ -719,6 +719,23 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
             }
         })?
         .describe("List modules in registration order, then the disabled ones.");
+    commands
+        .add(
+            "template:list",
+            ENGINE,
+            |_: Input, views: Arc<lynx_template::Views>| async move {
+                for helper in views.helpers() {
+                    let kind = match helper.kind() {
+                        lynx_template::HelperKind::Filter => "filter",
+                        lynx_template::HelperKind::Function => "function",
+                    };
+                    let safe = if helper.is_safe() { "  (safe)" } else { "" };
+                    println!("{kind:<9} {:<24} {}{safe}", helper.name(), helper.module());
+                }
+                Ok(())
+            },
+        )?
+        .describe("List the template filters and functions modules offer.");
     for (name, on) in [("module:enable", true), ("module:disable", false)] {
         let activation = activation.clone();
         commands

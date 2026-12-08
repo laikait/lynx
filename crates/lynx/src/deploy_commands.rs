@@ -33,8 +33,11 @@ pub(crate) fn commands(commands: &mut Commands) -> Result<()> {
         )?
         .describe("Pack a release build with templates/ and public/ to install on a server.")
         .option("binary", None, None)
+        .about("The release build to pack (default: target/release/app)")
         .option("out", None, None)
-        .option("label", None, None);
+        .about("Where to write the bundle (default: system/deploy/bundles/)")
+        .option("label", None, None)
+        .about("A name for this build, kept in the bundle");
 
     commands
         .add(
@@ -46,11 +49,17 @@ pub(crate) fn commands(commands: &mut Commands) -> Result<()> {
         )?
         .describe("Put a bundle in place: check it, run it once, back up, swap, migrate, restart.")
         .argument("bundle", true)
+        .about("The .tar.gz from deploy:bundle, with its .sha256 beside it")
         .option("restart", None, None)
+        .about("Services to stop and start again, separated by commas")
         .option("health", None, None)
+        .about("A URL that must answer 2xx after the restart")
         .option("keep", None, Some("3"))
+        .about("Backups of earlier programs to keep")
         .option("binary", None, None)
-        .flag("no-migrate", None);
+        .about("The program to replace (default: the one running)")
+        .flag("no-migrate", None)
+        .about("Leave the database as it is");
 
     commands
         .add(
@@ -62,8 +71,11 @@ pub(crate) fn commands(commands: &mut Commands) -> Result<()> {
         )?
         .describe("Put the program from before the last deploy:install back.")
         .option("restart", None, None)
+        .about("Services to stop and start again, separated by commas")
         .option("health", None, None)
-        .option("binary", None, None);
+        .about("A URL that must answer 2xx after the restart")
+        .option("binary", None, None)
+        .about("The program to replace (default: the one running)");
 
     commands
         .add(
@@ -72,7 +84,8 @@ pub(crate) fn commands(commands: &mut Commands) -> Result<()> {
             |input: Input, root: Arc<SystemRoot>| async move { status(&deployer(&input, &root.root)?) },
         )?
         .describe("Show the bundle in place and the backups of earlier programs.")
-        .option("binary", None, None);
+        .option("binary", None, None)
+        .about("The program to replace (default: the one running)");
 
     commands
         .add("deploy:probe", ENGINE, |_: Input| async move {

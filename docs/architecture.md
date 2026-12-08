@@ -84,6 +84,9 @@ Security is attached to that pipeline as engine hooks with priorities. LYNX must
 
 Commands are declared in `module.php`, never discovered from a folder. Declared arguments and options bind by name; class-typed parameters come from the container. Exit codes are 0 success, 1 failure, 2 usage error, 127 unknown command. Abbreviated names and options are refused.
 
+- Help: `app help` lists the commands, and `app help <name>` or `app <name> --help` (or `-h`) prints the usage, arguments, options and defaults. `.about(text)` after an `argument`, `option` or `flag` describes it. A command that declares `--help` or `-h` itself keeps them.
+- An unknown command or option names up to three close ones ("Did you mean ...?"), by edit distance or a shared part of the name.
+
 ### 3.5 Database
 
 - Dialects: MySQL/MariaDB, PostgreSQL, SQLite and **SQL Server**, over PDO.
@@ -219,6 +222,30 @@ m.templates(|t| { t.slot("layout.sidebar", "@Billing/sidebar", 20); });
 ```
 
 Entries are ordered by priority, then module order. A disabled module contributes nothing. Each partial receives only declared data. How a partial obtains its data without querying from inside a template (invariant 9) needs its own design.
+
+**Filters and functions a module offers.** As in LPHP, a module declares them next to its routes, and every template can call them:
+
+```rust
+m.templates(|t| {
+    t.filter("money", |call| Ok(json!(format!("{:.2}", call.arg(0)?.as_f64().unwrap_or(0.0)))));
+    t.function_with("rate", |services| {
+        let rates = services.get::<Rates>()?;
+        Ok(move |call: HelperCall| rates.today(call.arg(0)?))
+    });
+    t.function("badge", |call| /* markup it escaped itself */).safe();
+});
+```
+
+```jinja
+{{ invoice.total|money }} {{ rate("EUR") }} {{ badge(user.name) }}
+```
+
+- A helper gets `HelperCall { args, named }` as JSON: a filter's value is `args[0]`, and `name=value` arguments are in `named`. It returns JSON, which the template sees as any other value.
+- `filter` and `function` are pure. `filter_with` and `function_with` make the body once, when the services are ready, from whichever it needs; a template still cannot ask for a service.
+- Output is escaped unless the helper is `safe()`, and then only when it returns text.
+- Names are lower case letters, digits and underscores. The engine's own names (`url`, `asset`, `local`, `slot`, `icon` and the rest) and MiniJinja's built-ins cannot be taken, and two modules declaring the same name stops the boot, naming both. A filter and a function may share a name.
+- An error inside a helper fails the page, as any template error does.
+- `template:list` prints every helper with its module, and marks the safe ones.
 
 ### 5.6 Differences in the runtime
 
@@ -1333,9 +1360,8 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges, request id headers |
-| Templates | Themes selected by route; module template filters and functions. Slot data for the same partial is loaded again on every page; nothing caches it |
+| Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
-| Console | "Did you mean", option and argument descriptions in help |
 | Mail | `sendmail`, transports for provider APIs, inline images |
 | HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; sending webhooks with retries |
 | Queue | `file` and `memory` stores, backoff jitter, a worker memory limit |

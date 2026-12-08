@@ -538,6 +538,16 @@ impl Engine {
             }));
             views.provide_value("features", Box::new(Features::evaluated));
         }
+        // After the engine's own, so a module cannot take one of their names.
+        let mut helpers = Vec::new();
+        for context in &mut contexts {
+            let mut declared = lynx_template::TemplateHelpers::new(context.id);
+            for declare in context.templates.drain(..) {
+                declare(&mut declared);
+            }
+            helpers.extend(declared.into_helpers());
+        }
+        views.add_helpers(helpers)?;
         let views = Arc::new(views);
         builder.shared(views.clone());
 

@@ -232,3 +232,60 @@ async fn the_server_answers_limits_bodies_times_out_and_shuts_down() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+// Offers `money` and `badge` to every template, with a service behind `money`.
+fn helpers(m: &mut ModuleContext) {
+    m.embedded(lynx::Embedded {
+        templates: vec![(
+            "page",
+            "{{ 1250|money }} {{ badge(\"<new>\") }} {{ \"<i>\"|money_raw }}",
+        )],
+        ..Default::default()
+    });
+    m.templates(|t| {
+        t.filter_with("money", |services: &lynx::Services| {
+            let config = services.get::<Config>()?;
+            let sign = config.str("helpers.sign").unwrap_or("?").to_owned();
+            Ok(move |call: lynx::HelperCall| {
+                let cents = call.arg(0)?.as_i64().unwrap_or(0);
+                Ok(serde_json::json!(format!("{sign}{}.{:02}", cents / 100, cents % 100)))
+            })
+        });
+        t.function("badge", |call| {
+            let text = call
+                .arg(0)?
+                .as_str()
+                .unwrap_or_default()
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            Ok(serde_json::json!(format!("<span>{text}</span>")))
+        })
+        .safe();
+        t.filter("money_raw", |call| Ok(call.arg(0)?.clone()));
+    });
+    m.routes(|r| {
+        r.get("/helpers", |request: Request, views: Arc<lynx::Views>| async move {
+            Ok(Response::html(views.render(&request.ctx, "@Helpers/page", ()).await?))
+        });
+    });
+}
+
+#[tokio::test]
+async fn a_modules_template_helpers_reach_every_template() {
+    let mut config = Config::default();
+    config.set("helpers.sign", "€");
+    let booted = boot_with(config, |engine| engine.module("Helpers", helpers)).await;
+
+    let (status, page) = get(&booted, "/helpers").await;
+
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page, "€12.50 <span>&lt;new&gt;</span> &lt;i&gt;");
+
+    let taken = app::install(Engine::new(Config::default(), templates())).module("Taken", |m| {
+        m.templates(|t| {
+            t.function("url", |_| Ok(serde_json::Value::Null));
+        });
+    });
+    let error = taken.boot().err().expect("url is the engine's").to_string();
+    assert!(error.contains("template function \"url\" (module Taken)"), "{error}");
+}

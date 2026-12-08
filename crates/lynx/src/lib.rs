@@ -63,7 +63,7 @@ pub use lynx_session::{Session, Sessions};
 pub use lynx_storage::{Disk, Driver, LocalDriver, MAX_LISTED, MemoryDriver, Storage};
 /// Commands, processes, the crontab, systemd units and services, the machine.
 pub use lynx_system as system;
-pub use lynx_template::Views;
+pub use lynx_template::{Helper as TemplateHelper, HelperCall, HelperKind, TemplateHelpers, Views};
 /// Updating the application's copy of the framework to a newer release.
 pub use lynx_update as update;
 pub use lynx_webhook::{Delivery, Webhooks, standard_signature};

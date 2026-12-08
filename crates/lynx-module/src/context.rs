@@ -9,7 +9,7 @@ use lynx_migration::{Migration, Seeder};
 use lynx_queue::{Handler, Job};
 use lynx_routing::Route;
 use lynx_schedule::ScheduleCollector;
-use lynx_template::SlotData;
+use lynx_template::{SlotData, TemplateHelpers};
 use serde_json::{Map, Value};
 
 /// A route handler still waiting for its services.
@@ -42,6 +42,7 @@ type CommandDeclarations = Vec<Box<dyn FnOnce(&mut CommandCollector) -> Result<(
 type ScheduleDeclarations = Vec<Box<dyn FnOnce(&mut ScheduleCollector<'_>)>>;
 type HookDeclarations = Vec<Box<dyn FnOnce(&mut HookCollector) -> Result<()>>>;
 type FilterDeclarations = Vec<Box<dyn FnOnce(&mut FilterCollector) -> Result<()>>>;
+type TemplateDeclarations = Vec<Box<dyn FnOnce(&mut TemplateHelpers)>>;
 type BootCallbacks = Vec<Box<dyn FnOnce(&Services) -> Result<()>>>;
 
 /// A module's files, gathered at build time by `lynx-build`.
@@ -76,6 +77,7 @@ pub struct ModuleContext {
     pub(crate) slots: Vec<SlotDeclaration>,
     pub(crate) hooks: HookDeclarations,
     pub(crate) filters: FilterDeclarations,
+    pub(crate) templates: TemplateDeclarations,
     pub(crate) boot: BootCallbacks,
 }
 
@@ -101,6 +103,7 @@ impl ModuleContext {
             slots: Vec::new(),
             hooks: Vec::new(),
             filters: Vec::new(),
+            templates: Vec::new(),
             boot: Vec::new(),
         }
     }
@@ -250,6 +253,13 @@ impl ModuleContext {
 
     pub fn filters(&mut self, declare: impl FnOnce(&mut FilterCollector) -> Result<()> + 'static) -> &mut Self {
         self.filters.push(Box::new(declare));
+        self
+    }
+
+    /// Filters and functions every template can call: `{{ total|money }}`,
+    /// `{{ greeting(user.name) }}`. Their output is escaped unless declared `safe()`.
+    pub fn templates(&mut self, declare: impl FnOnce(&mut TemplateHelpers) + 'static) -> &mut Self {
+        self.templates.push(Box::new(declare));
         self
     }
 

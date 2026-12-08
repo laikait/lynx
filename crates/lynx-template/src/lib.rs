@@ -4,6 +4,10 @@
 //! the module's embedded copy. A name ending `.txt` is plain text, such as the
 //! text of a mail: it is that file, not an `.html` one, and nothing is escaped.
 
+mod helpers;
+
+pub use helpers::{Helper, HelperCall, HelperFn, HelperKind, TemplateHelpers};
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
@@ -108,6 +112,7 @@ pub struct Views {
     provided: Vec<(&'static str, Provided)>,
     provided_values: Vec<(&'static str, ProvidedValue)>,
     prepare: Vec<Arc<Prepare>>,
+    helpers: Vec<Arc<Helper>>,
 }
 
 impl Views {
@@ -132,7 +137,28 @@ impl Views {
             provided: Vec::new(),
             provided_values: Vec::new(),
             prepare: Vec::new(),
+            helpers: Vec::new(),
         })
+    }
+
+    /// Gives every template the filters and functions modules declared. Refuses a
+    /// name that is not lower case, one the templates already have, and one two
+    /// modules declare. Call it after the engine's own, so that they are seen.
+    pub fn add_helpers(&mut self, helpers: Vec<Helper>) -> Result<()> {
+        helpers::check(&self.helpers, &helpers, &self.default)?;
+        for helper in helpers {
+            let helper = Arc::new(helper);
+            for environment in std::iter::once(&mut self.default).chain(self.themes.values_mut()) {
+                helpers::add(environment, helper.clone());
+            }
+            self.helpers.push(helper);
+        }
+        Ok(())
+    }
+
+    /// The filters and functions modules declared, in order.
+    pub fn helpers(&self) -> impl Iterator<Item = &Helper> {
+        self.helpers.iter().map(Arc::as_ref)
     }
 
     /// Gives templates `url("notes.show", id=7)`.
@@ -213,6 +239,7 @@ impl Views {
 
     /// Gives every slot's data function its services. Fails if one is missing.
     pub fn bind(&self, services: &Services) -> Result<()> {
+        helpers::bind(&self.helpers, services)?;
         for (slot, entries) in &self.slots.entries {
             for entry in entries {
                 if let Some(data) = &entry.data {
