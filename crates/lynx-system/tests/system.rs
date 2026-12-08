@@ -41,6 +41,7 @@ fn main() {
         input_and_working_directory_are_used,
         a_failed_command_is_a_result,
         a_command_past_its_timeout_is_killed,
+        inside_a_web_request_a_command_is_cut_short,
         output_past_the_limit_is_dropped_and_said,
         what_cannot_run_is_refused_before_anything_starts,
         the_allowlist_is_exact,
@@ -209,6 +210,33 @@ async fn a_command_past_its_timeout_is_killed() {
     assert_eq!(result.exit_code, None);
     assert!(result.duration < Duration::from_secs(10), "{:?}", result.duration);
     assert!(matches!(result.or_fail(), Err(SystemError::Failed(m)) if m.contains("timeout")));
+}
+
+async fn inside_a_web_request_a_command_is_cut_short() {
+    let capped = executor(ExecutorSettings {
+        http_timeout: Some(Duration::from_millis(300)),
+        grace: Duration::from_millis(200),
+        ..ExecutorSettings::default()
+    });
+    // It asks for a minute; a visitor is waiting.
+    let command = probe_command("sleep").arg("30").timeout(Duration::from_secs(60));
+    let result = lynx_core::serving(capped.run(&command)).await.unwrap();
+    assert!(result.timed_out);
+    assert!(result.duration < Duration::from_secs(10), "{:?}", result.duration);
+    // So is one started there.
+    let started = lynx_core::serving(capped.start(&command)).await.unwrap();
+    let result = started.wait().await.unwrap();
+    assert!(result.timed_out, "{result:?}");
+
+    // Outside a web request its own timeout holds.
+    let quick = probe_command("sleep").arg("0").timeout(Duration::from_secs(60));
+    assert!(capped.run(&quick).await.unwrap().successful());
+    let uncapped = executor(ExecutorSettings {
+        http_timeout: None,
+        ..ExecutorSettings::default()
+    });
+    let short = probe_command("sleep").arg("1").timeout(Duration::from_secs(30));
+    assert!(lynx_core::serving(uncapped.run(&short)).await.unwrap().successful());
 }
 
 async fn output_past_the_limit_is_dropped_and_said() {
@@ -810,12 +838,22 @@ async fn settings_are_checked_naming_the_key() {
     assert!(set.services.permits("nginx", ServiceAction::Reload));
     assert!(set.executor.policy.is_some(), "an empty list is an allowlist");
     assert_eq!(set.executor.timeout, Duration::from_millis(2500));
+    assert_eq!(defaults.executor.http_timeout, Some(Duration::from_secs(10)));
+    assert_eq!(defaults.executor.grace, Duration::from_secs(1));
+    let off = with(&[
+        ("system.execution.http_timeout", serde_json::json!(0)),
+        ("system.execution.grace", serde_json::json!(0)),
+    ])
+    .unwrap();
+    assert_eq!((off.executor.http_timeout, off.executor.grace), (None, Duration::ZERO));
     assert_eq!(set.owner.as_deref(), Some("shop"));
 
     for (key, value) in [
         ("system.enabled", serde_json::json!("yes")),
         ("system.execution.default_timeout", serde_json::json!(0)),
         ("system.execution.max_output", serde_json::json!(0)),
+        ("system.execution.http_timeout", serde_json::json!(-1)),
+        ("system.execution.grace", serde_json::json!(600)),
         ("system.execution.max_concurrent", serde_json::json!(-1)),
         ("system.shell.binary", serde_json::json!("sh")),
         ("system.commands.allowed", serde_json::json!(["relative/tool"])),

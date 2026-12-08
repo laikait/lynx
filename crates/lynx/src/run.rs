@@ -32,7 +32,7 @@ const ENGINE: &str = "Engine";
 /// `LYNX_DATABASE_URL` overrides the default connection, `APP_ENV` overrides
 /// `app.env`, `APP_URL` `app.url`, `APP_BASE_PATH` `app.base_path`, `APP_KEY` overrides `security.key`, `APP_PREVIOUS_KEYS` (comma separated)
 /// `security.previous_keys`, `MAIL_PASSWORD` `mail.smtp.password`, `QUEUE_STORE`
-/// `queue.store` and `CACHE_STORE` `cache.store`.
+/// `queue.store`, `CACHE_STORE` `cache.store` and `SLOW_QUERY_MS` `database.slow_query_ms`.
 pub fn run(base: impl AsRef<Path>, install: impl FnOnce(Engine) -> Engine) -> ExitCode {
     // Until the settings are read, errors go to standard error as text.
     let logs = Logs::install();
@@ -97,6 +97,12 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine, logs: &Logs) -> Re
     }
     if let Ok(level) = std::env::var("LOG_LEVEL") {
         config.set("logging.level", level);
+    }
+    if let Ok(ms) = std::env::var("SLOW_QUERY_MS") {
+        match ms.trim().parse::<u64>() {
+            Ok(ms) => config.set("database.slow_query_ms", ms),
+            Err(_) => return Err(Error::boot("SLOW_QUERY_MS is a whole number of milliseconds")),
+        }
     }
     logs.configure(&LogSettings::from_config(&config, Some(&base.join("storage")))?);
     let engine = Engine::new(config, base.join("templates"))
@@ -664,6 +670,7 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
     crate::system_commands::commands(&mut commands)?;
     crate::update_commands::commands(&mut commands)?;
     crate::deploy_commands::commands(&mut commands)?;
+    crate::security_check::command(&mut commands, http.clone(), &base.join("public/assets"))?;
 
     let authorizer = services.get::<Authorizer>()?;
     commands

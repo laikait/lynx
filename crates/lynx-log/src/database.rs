@@ -150,7 +150,8 @@ async fn run(mut receiver: mpsc::Receiver<Message>, target: Target, counters: Ar
 }
 
 async fn insert(target: &Target, batch: &[Record]) -> Result<()> {
-    let mut db = target.connections.get(target.connection.as_deref())?;
+    // Not timed: a slow database would otherwise fill the log about the log.
+    let mut db = target.connections.get(target.connection.as_deref())?.unwatched();
     let rows = batch
         .iter()
         .map(|record| {

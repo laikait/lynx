@@ -1282,6 +1282,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1636,13 +1637,18 @@ dependencies = [
  "bytes",
  "hmac 0.12.1",
  "http",
+ "jiff",
  "lynx-cache",
+ "lynx-client",
  "lynx-core",
  "lynx-http",
+ "lynx-queue",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

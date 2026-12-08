@@ -11,6 +11,12 @@ default_timeout = 60
 max_output = 1048576
 # Commands running at once in this process; past it, refused.
 max_concurrent = 16
+# The longest any command may run inside a web request, whatever it asks for:
+# a visitor is waiting. Work that takes longer belongs on the queue. 0 is no cap.
+http_timeout = 10
+# Seconds a command past its timeout has after SIGTERM before it is killed.
+# 0 kills at once. Windows cannot ask, and kills at once.
+grace = 1
 
 [shell]
 # Command::bash runs script files with bash. Off unless needed.

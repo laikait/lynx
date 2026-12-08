@@ -17,6 +17,7 @@ mod write;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use lynx_core::{BoxFuture, Cipher, Config, Error, Result};
 
@@ -80,11 +81,42 @@ pub(crate) trait DriverTransaction: Executor {
     fn rollback(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
 }
 
+/// How long a statement may take before it is logged as slow, and under which
+/// connection's name.
+#[derive(Clone)]
+struct Watch {
+    slower_than: Duration,
+    connection: Arc<str>,
+}
+
+// The statement's work, timed if something is watching. Only the SQL is logged:
+// the bound values can be anything a user sent.
+fn watched<'a, T: Send + 'a>(
+    watch: &Option<Watch>,
+    sql: &'a str,
+    work: BoxFuture<'a, Result<T>>,
+) -> BoxFuture<'a, Result<T>> {
+    let Some(watch) = watch.clone() else {
+        return work;
+    };
+    Box::pin(async move {
+        let started = Instant::now();
+        let outcome = work.await;
+        let took = started.elapsed();
+        if took >= watch.slower_than {
+            let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+            tracing::warn!(target: "database", connection = %watch.connection, ms, sql, "slow query");
+        }
+        outcome
+    })
+}
+
 /// A pooled connection. Cheap to clone.
 #[derive(Clone)]
 pub struct Database {
     driver: Arc<dyn Driver>,
     cipher: Option<Arc<dyn Cipher>>,
+    watch: Option<Watch>,
 }
 
 impl Database {
@@ -94,18 +126,21 @@ impl Database {
             return Ok(Self {
                 driver: Arc::new(sqlite::Sqlite::open(url, max_connections)?),
                 cipher: None,
+                watch: None,
             });
         }
         if url.starts_with("postgres:") || url.starts_with("postgresql:") {
             return Ok(Self {
                 driver: Arc::new(postgres::Postgres::open(url, max_connections)?),
                 cipher: None,
+                watch: None,
             });
         }
         if url.starts_with("mysql:") || url.starts_with("mariadb:") {
             return Ok(Self {
                 driver: Arc::new(mysql::Mysql::open(url, max_connections)?),
                 cipher: None,
+                watch: None,
             });
         }
         // The URL is not echoed: it can hold a password.
@@ -120,6 +155,26 @@ impl Database {
         self
     }
 
+    /// Logs a warning on the `database` channel for each statement that takes
+    /// `slower_than` or longer, naming the connection, the time and the SQL,
+    /// and never the bound values.
+    pub fn watching(mut self, connection: &str, slower_than: Duration) -> Self {
+        self.watch = Some(Watch {
+            slower_than,
+            connection: connection.into(),
+        });
+        self
+    }
+
+    /// The same connection, with no statement timed: for the log's own writes,
+    /// which would otherwise log about themselves when the database is slow.
+    pub fn unwatched(&self) -> Self {
+        Self {
+            watch: None,
+            ..self.clone()
+        }
+    }
+
     /// Waits up to ten seconds to be the only one running migrations, and stays
     /// so until the result is dropped. `None` on SQLite, which has one writer.
     pub async fn migration_lock(&self) -> Result<Option<Guard>> {
@@ -131,6 +186,7 @@ impl Database {
             inner: self.driver.begin().await?,
             cipher: self.cipher.clone(),
             log: None,
+            watch: self.watch.clone(),
         })
     }
 }
@@ -141,15 +197,15 @@ impl Executor for Database {
     }
 
     fn fetch<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>> {
-        self.driver.fetch(sql, bindings)
+        watched(&self.watch, sql, self.driver.fetch(sql, bindings))
     }
 
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
-        self.driver.execute(sql, bindings)
+        watched(&self.watch, sql, self.driver.execute(sql, bindings))
     }
 
     fn insert<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>, key: &'a str) -> BoxFuture<'a, Result<i64>> {
-        self.driver.insert(sql, bindings, key)
+        watched(&self.watch, sql, self.driver.insert(sql, bindings, key))
     }
 
     fn begin_own(&self) -> Option<BoxFuture<'_, Result<Transaction>>> {
@@ -166,6 +222,7 @@ pub struct Transaction {
     inner: Box<dyn DriverTransaction>,
     cipher: Option<Arc<dyn Cipher>>,
     log: Option<Vec<Sent>>,
+    watch: Option<Watch>,
 }
 
 /// A statement a recording transaction sent, with its values.
@@ -246,7 +303,9 @@ impl Transaction {
         let name = self.inner.dialect().alias(name)?;
         let sql = format!("{statement} {name}");
         self.note(&sql, &[]);
-        self.inner.execute(&sql, Vec::new()).await.map(|_| ())
+        watched(&self.watch, &sql, self.inner.execute(&sql, Vec::new()))
+            .await
+            .map(|_| ())
     }
 }
 
@@ -257,17 +316,17 @@ impl Executor for Transaction {
 
     fn fetch<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>> {
         self.note(sql, &bindings);
-        self.inner.fetch(sql, bindings)
+        watched(&self.watch, sql, self.inner.fetch(sql, bindings))
     }
 
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
         self.note(sql, &bindings);
-        self.inner.execute(sql, bindings)
+        watched(&self.watch, sql, self.inner.execute(sql, bindings))
     }
 
     fn insert<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>, key: &'a str) -> BoxFuture<'a, Result<i64>> {
         self.note(sql, &bindings);
-        self.inner.insert(sql, bindings, key)
+        watched(&self.watch, sql, self.inner.insert(sql, bindings, key))
     }
 
     fn begin_own(&self) -> Option<BoxFuture<'_, Result<Transaction>>> {
@@ -291,6 +350,7 @@ pub struct Connections {
     declared: HashMap<String, Declared>,
     default: String,
     cipher: Option<Arc<dyn Cipher>>,
+    slower_than: Option<Duration>,
 }
 
 impl Connections {
@@ -299,6 +359,10 @@ impl Connections {
             declared: HashMap::new(),
             default: config.str("database.default").unwrap_or("default").to_owned(),
             cipher: None,
+            // 0, the default, is off.
+            slower_than: Some(config.u64("database.slow_query_ms", 0))
+                .filter(|ms| *ms > 0)
+                .map(Duration::from_millis),
         };
         if let Some(map) = config.get("database.connections").and_then(|v| v.as_object()) {
             for (name, options) in map {
@@ -340,6 +404,9 @@ impl Connections {
         let mut database = Database::open(&declared.url, declared.max_connections)?;
         if let Some(cipher) = &self.cipher {
             database = database.with_cipher(cipher.clone());
+        }
+        if let Some(slower_than) = self.slower_than {
+            database = database.watching(name, slower_than);
         }
         Ok(declared.opened.get_or_init(|| database).clone())
     }

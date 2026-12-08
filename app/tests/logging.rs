@@ -95,3 +95,64 @@ async fn without_the_table_the_writer_gives_up_and_says_so() {
     );
     assert!(status.dropped >= 5);
 }
+
+#[tokio::test]
+async fn a_slow_statement_is_logged_with_its_sql_and_without_its_values() {
+    let mut config = settings(&[]);
+    config.set("database.slow_query_ms", 5);
+    let booted = Engine::new(config.clone(), "no-such-directory").boot().unwrap();
+    let connections = booted.services.get::<Connections>().unwrap();
+    let mut database = connections.get(None).unwrap();
+    Migrator::new(database.clone(), &booted.migrations)
+        .migrate()
+        .await
+        .unwrap();
+
+    let logs = Logs::new();
+    logs.configure(&lynx::LogSettings::from_config(&config, None).unwrap());
+    logs.attach_database(connections.clone()).unwrap();
+    let slow =
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) SELECT count(*) AS n FROM c";
+    with_logs(&logs, async {
+        use lynx::Executor as _;
+        let rows = database.fetch(slow, vec![2_000_123.into()]).await.unwrap();
+        assert_eq!(rows[0].int("n").unwrap(), 2_000_123);
+        // In a transaction too.
+        let mut tx = database.begin().await.unwrap();
+        tx.fetch(slow, vec![2_000_123.into()]).await.unwrap();
+        tx.rollback().await.unwrap();
+        tracing::info!(target: "app", "after");
+    })
+    .await;
+    logs.flush().await;
+
+    let rows = Query::table("logs")
+        .select(&["level_name", "channel", "message", "context"])
+        .order_by("id")
+        .get(&mut connections.get(None).unwrap())
+        .await
+        .unwrap();
+    let slow_lines: Vec<_> = rows
+        .iter()
+        .filter(|row| row.text("message").unwrap() == "slow query")
+        .collect();
+    assert_eq!(slow_lines.len(), 2, "{rows:?}");
+    for row in slow_lines {
+        assert_eq!(row.text("level_name").unwrap(), "warn");
+        assert_eq!(row.text("channel").unwrap(), "database");
+        let context: serde_json::Value = serde_json::from_str(row.text("context").unwrap()).unwrap();
+        assert_eq!(context["sql"], slow);
+        assert_eq!(context["connection"], "default");
+        assert!(context["ms"].as_u64().unwrap() >= 5, "{context}");
+        assert!(
+            !row.text("context").unwrap().contains("2000123"),
+            "the bound value is never logged"
+        );
+    }
+    // The log's own inserts are not timed.
+    assert!(
+        rows.iter()
+            .all(|row| !row.text("context").unwrap_or("").contains("INSERT INTO"))
+    );
+    logs.shutdown().await;
+}

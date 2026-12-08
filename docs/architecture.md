@@ -411,6 +411,8 @@ let mut encode = executor.start(&Command::new("ffmpeg").args([..])).await?;   //
   - **Failures.** A command that ran and failed is a `CommandResult` with its exit code and output. A `SystemError` means nothing ran.
 - **Policy.** `system.commands.allowed` and `.scripts` are allowlists of exact paths, compared after resolving links; either one, even empty, makes an allowlist. `CommandPolicy` in code adds argument patterns, folders and variable names. `system.execution.max_concurrent` (16) refuses commands past that many at once.
 - **Processes.** `Executor::start` returns a `Process` to check on, `terminate` or `wait` for. Its timeout still applies, and dropping it while it runs kills it. It is not a supervisor: work that must outlive its caller belongs on the queue.
+- **Stopping.** A command past its timeout, and a `Process` told to `terminate`, is asked to stop with SIGTERM, given `system.execution.grace` (1 s), then killed; its output so far is kept. Only the process itself is stopped, not what it started. Windows has no SIGTERM, so there it is killed at once.
+- **Inside a web request** no command runs longer than `system.execution.http_timeout` (10 s), whatever timeout it asks for: a visitor is waiting, and work that takes longer belongs on the queue. `0` is no cap. The HTTP pipeline marks the task that handles a request (`lynx_core::in_web_request()`); a task it spawns is not marked.
 - **Cron.**
   - `system:cron:install` puts the one line the application needs, `schedule:run` every minute, into the crontab of the user it runs as. Install it on exactly one machine. `system:cron:list` and `system:cron:remove` (`--all` for every line) manage it.
   - The application's lines sit in a marked block named for `system.cron.owner`, which by default is derived from the application's folder. Every line outside that block is kept byte for byte.
@@ -437,9 +439,9 @@ Differences from LPHP:
 
 - The program in a cron line or unit is the application's own binary (`--binary`, or the one running).
 - There are no filesystem or permission managers (`SystemFilesystem`, `PermissionManager`), and no disk space in `system:info`.
-- A timed-out command is killed at once, without SIGTERM first.
+- SIGTERM is sent by running `/bin/kill` (or `/usr/bin/kill`), since LYNX has no unsafe code to call the system itself; without one the process is killed at once. Dropping a running `Process` kills it at once, as there is no waiting in a drop.
 - The concurrency limit counts commands in one process, not across processes.
-- There is no `system.command.timeout` or `.max_output` filter, and no shorter timeout for commands inside a web request.
+- There is no `system.command.timeout` or `.max_output` filter. The web-request cap is a setting, `system.execution.http_timeout`; it covers the task that handles the request, not one it spawns.
 - Arguments are strings, with no `Secret` type.
 
 ### Updating the framework
@@ -538,7 +540,7 @@ Differences from LPHP:
 - `_token` is read from URL-encoded and multipart bodies. JSON requests use the header.
 - Whether the cookie is `Secure` is a setting, not read from the request, for the same reason as the session cookie.
 - On an exempt route the request context holds `CsrfExempt`, and `Auth` then takes no identity from the session. A handler there that reads the session itself must not trust it.
-- There is no `security:check` command. Without a key, `serve` refuses in production and warns elsewhere.
+- Without a key, `serve` refuses in production and warns elsewhere; `security:check` reports it too.
 - A response that holds the token or sets its cookie gets `Cache-Control: no-store` unless it set its own.
 
 ### Authentication
@@ -773,7 +775,7 @@ Differences from LPHP:
 - Tokens are LYNX's own and not readable by LPHP, nor the reverse.
 - The purpose names the table, column and row id, not the class and property: renaming the column or table, or changing the id, leaves old values unreadable. LPHP does not bind the row, so there a token copied to another row still decrypts. When the database chooses the id, `store` writes the row and then encrypts again for that id, in one transaction. Putting back an earlier token of the same row and column is not detected.
 - `Query` writes and reads what is stored. LPHP's `insertMany()` and `updateWhere()` encrypt.
-- No encrypted cookies yet, and no `security:check` to warn about a previous key left in place.
+- No encrypted cookies yet. `security:check` warns while a previous key is still listed.
 
 ### Rate limits
 
@@ -795,7 +797,7 @@ Differences from LPHP:
 - With shared counts, a route's limit is counted after the CSRF check, not before it, because the store has to be waited for. A counter that cannot be reached makes the request an error: nothing is let through unchecked. Every refused request costs two statements, one to count it and one to take it back. The count is approximate under a flood, as a refused attempt is counted for a moment.
 - A login attempt is counted before the password is checked and given back if it is not a failure, so guesses sent all at once cannot all be checked. As a result, more simultaneous correct logins than a limit allows can be refused.
 - An IPv6 client is counted as its /64 network.
-- An unreadable `trusted_proxies` entry, or a /0 block, stops the boot. LPHP ignores it and reports it in `security:check`.
+- An unreadable `trusted_proxies` entry, or a /0 block, stops the boot. LPHP ignores it and reports it in `security:check`, which in LYNX never sees one.
 - The limit is a method on the route, not route metadata.
 
 ### Cache
@@ -880,7 +882,22 @@ Differences from LPHP:
 
 - A source's secret is read from the environment, not `security.webhooks` in a file; mistakes are found at boot, not at the first delivery.
 - A delivery of a format that signs no id is told apart by its body; LPHP used the id header, which nobody signed.
-- `standard_signature` signs a delivery, for tests of a receiver or webhooks of your own. Sending webhooks with retries and a log of attempts is not built.
+- `standard_signature` signs a delivery, for tests of a receiver.
+
+**Sending webhooks.** `WebhookSender` (take `Arc<WebhookSender>`) sends them through the queue, in the Standard Webhooks format, which `standard` above checks:
+
+```rust
+let endpoint = WebhookEndpoint { url: hook.url, secret: hook.secret };   // stored per subscriber
+let id = sender.send(&request.ctx, &endpoint, "invoice.paid", &json!({ "invoice": 7 })).await?;
+```
+
+- **The message** is `{"type", "timestamp", "data"}` as JSON, with `webhook-id` (`msg_...`, returned by `send`), `webhook-timestamp` and `webhook-signature` (`v1,` and an HMAC-SHA256 of id, timestamp and body under the secret, which is `whsec_` and base64 or any text). The id is the same on every attempt, so a receiver can tell a retry from a new message; the timestamp and signature are made at each attempt, so a late retry is not refused as stale.
+- **Checked where it is given:** an address that is not `https` (plain `http` is allowed outside production, or with `webhooks.outgoing.allow_http`), has a user in it, or has no host; an empty secret; a body over `webhooks.outgoing.max_body` (256 KiB).
+- **Sent by the worker** as an engine job (`lynx.webhook`), with the client's `public_only()`: an address on this machine or a private network is refused, so whoever registers an address cannot reach inside. `webhooks.outgoing.allow_private` lifts that for development and stops the boot in production. No redirect is followed, and an attempt has `webhooks.outgoing.timeout` (10 s).
+- **Tried again** after no answer, a 5xx, a 408 or a 429, with the queue's waits and `queue.tries`. A webhook receiver can be down for longer than the default three tries cover (about 15 seconds), so raise `tries` where that matters. Any other answer of 400 or more is final: it is logged, `webhook.refused` fires with the id, address and status (a listener might switch the endpoint off after a 410), and the job ends.
+- **The secret** travels in the job's data, which is sealed in the `jobs` table when the application has a key. Under the `sync` queue the webhook is sent inside `send`, once, and a failure is the caller's.
+- **Logs** name the message id, the host and the status, never the path or query of the address.
+- **Not built:** a log of attempts to show a subscriber, fan-out to every endpoint subscribed to an event, and a separate number of tries for webhooks.
 
 ### Debug output
 
@@ -895,6 +912,16 @@ Differences from LPHP:
 - The default policy is always sent. LPHP withholds it in debug mode for its debug page, which LYNX does not have.
 - A setting of the wrong type or an unusable header stops the boot. LPHP ignores it.
 - The headers are added by the HTTP layer after the `response.instance` filters, not by a filter. A module changes one by setting it on its response, or through configuration.
+
+### Security check
+
+`security:check` puts what this deployment has switched on on one screen, from the settings the application resolved, and exits 1 if anything fails, so a deployment can run it as a step. It prints failures and warnings; `--verbose` (`-v`) also lists what was checked and is fine. As in LPHP:
+
+- **fail** is wrong now, in this environment: no application key in production, CSRF switched off, a session cookie that is not `Secure` in production, a file in `public/assets` that looks private (`.env`, a key, a database, a dump, a log).
+- **warn** is a weakness somebody may have chosen: the application down for maintenance, retired keys still listed, no route with a rate limit, the login throttle off, the Origin check off, a session cookie that is `SameSite=None`, sessions without an absolute lifetime, routes that change something and require nobody (listed; a signed route counts as protected), no Content-Security-Policy, no HSTS in production, a mail transport that sends nothing in production, operating-system commands without an allowlist or with shell scripts in production, an HTTP MCP endpoint without `app.url` or open to guests, webhook deliveries remembered only in memory.
+- **ok** is everything else: the routes that opt out of CSRF, how rate limits are counted, the body cap, the trusted proxies, the session lifetimes.
+
+Differences from LPHP: much of what LPHP checks here stops LYNX's boot instead (an unreadable trusted proxy, `openapi.route` in production without a login, webhooks with a `null` cache, `SameSite=None` without `Secure`), so the command never sees it. There is no debug mode or trusted-hosts list to check, and no web-server check beyond the published folder: LYNX serves `public/assets` itself, and nothing in it runs. It cannot see the proxy in front, so whether HTTPS is really used is for a request to tell.
 
 ### Maintenance mode
 
@@ -968,7 +995,9 @@ A disk with `url` set can say where a browser fetches a file from (`disk.url(pat
 
 Fields of the `tracing` spans an event is inside are written with it, outermost first; a field the event names itself is the event's. Span fields are hidden by the same rules.
 
-Query timing and profiling are not part of this.
+**Slow statements.** `database.slow_query_ms` (or `SLOW_QUERY_MS`), 0 and off by default, logs a warning on the `database` channel for every statement that takes at least that long, through any connection, in a transaction or not: `connection`, `ms` and `sql`. **The bound values are never logged**, as in LPHP, but SQL written by hand with a value inside it is logged as written. Inside a request or a job the line carries its ids like any other. The log's own database writes are not timed, so that a slow database does not fill the log about the log. The time is the statement's from where it is sent, waiting for a pooled connection included.
+
+Profiling (counts and times per request) is not part of this.
 
 ### Request and correlation ids
 
@@ -1090,21 +1119,21 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
+| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, request size rules per route. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Mail | `sendmail`, transports for provider APIs, inline images |
-| HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; sending webhooks with retries |
+| HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; a log of webhook attempts |
 | Queue | `file` and `memory` stores; a memory limit on systems other than Linux |
 | Scheduler | `file` and `redis` lock stores |
 | Storage | An S3 driver, streaming a file in or out, signed temporary URLs (a disk's own; routes have `SignedUrls`), `storage:*` commands, serving a disk |
 | Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |
-| Observability | Profiling, query diagnostics; shipping logs to another service, `syslog` |
+| Observability | Profiling (statements, hooks and time per request); shipping logs to another service, `syslog` |
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |
-| System | Filesystem and permission managers, disk space, SIGTERM before a kill, the web-request timeout cap, limit filters |
+| System | Filesystem and permission managers, disk space, limit filters |
 | Updates | Signed releases and bundles (only a checksum from the same place); deploying without stopping the services; undoing migrations with a deploy |
 
 ### Links and duplicates

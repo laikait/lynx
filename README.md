@@ -28,7 +28,7 @@ cargo run -p app -- serve                 # http://127.0.0.1:8080/notes (log in 
 cargo run -p app                          # list every command
 ```
 
-`app.env` counts as production unless configured otherwise, or `APP_ENV` says so. In production, `db:seed` needs `--force`, and `serve` needs `APP_KEY`: set it to the output of `security:key` and keep it the same between restarts.
+`app.env` counts as production unless configured otherwise, or `APP_ENV` says so. In production, `db:seed` needs `--force`, and `serve` needs `APP_KEY`: set it to the output of `security:key` and keep it the same between restarts. `security:check` says what a deployment has switched on, and exits 1 if something is wrong.
 
 The database is SQLite in `system/app.db`. For a server, set `url` in `config/database.toml`, or `LYNX_DATABASE_URL`, to `postgres://user:password@host/database` or `mysql://user:password@host/database` (MariaDB too); [what differs](docs/architecture.md#databases) is worth reading first.
 
@@ -218,7 +218,7 @@ Work that should not make a visitor wait is a job: a type holding its data, run 
 
 Values worth keeping for a while go in the `Cache` service, and `cache.lock(..)` makes work run on one instance at a time. `config/cache.toml` keeps them in memory, in the database for every instance, or nowhere; `rate_limits = "shared"` counts rate limits in the database too. See [Cache](docs/architecture.md#cache).
 
-To call another service, take `Arc<Client>`: `client.bearer(&key)?.retry(2).post(url).json(&body).send().await?.error_for_status()?`. It retries what may be retried, follows redirects without leaking credentials, and `public_only()` refuses any address that is not on the public internet, for a URL a user supplied. To receive webhooks, list the sender in `config/webhooks.toml`, put its secret in `WEBHOOK_<NAME>_SECRET`, and call `webhooks.receive("stripe", &request)`: it checks the signature (Stripe, GitHub, Shopify, Standard Webhooks, or any HMAC) and tells a repeated delivery from a new one. See [HTTP client](docs/architecture.md#http-client) and [Webhooks](docs/architecture.md#webhooks).
+To call another service, take `Arc<Client>`: `client.bearer(&key)?.retry(2).post(url).json(&body).send().await?.error_for_status()?`. It retries what may be retried, follows redirects without leaking credentials, and `public_only()` refuses any address that is not on the public internet, for a URL a user supplied. To receive webhooks, list the sender in `config/webhooks.toml`, put its secret in `WEBHOOK_<NAME>_SECRET`, and call `webhooks.receive("stripe", &request)`: it checks the signature (Stripe, GitHub, Shopify, Standard Webhooks, or any HMAC) and tells a repeated delivery from a new one. To send them, `sender.send(&ctx, &WebhookEndpoint { url, secret }, "invoice.paid", &data)` queues a signed Standard Webhooks message that the worker delivers and tries again while the receiver fails. See [HTTP client](docs/architecture.md#http-client) and [Webhooks](docs/architecture.md#webhooks).
 
 To change something the web must not see half done, run `down --retry=120 --message="Back at 14:00" --allow=10.0.0.0/8` and later `up`: the web gets a 503 while the console, queue workers and the scheduler keep running, and `--secret` gives you a link to look at the site meanwhile. See [Maintenance mode](docs/architecture.md#maintenance-mode).
 

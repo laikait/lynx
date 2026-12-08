@@ -8,6 +8,7 @@ mod error;
 mod hooks;
 mod inject;
 mod services;
+mod serving;
 mod trace;
 
 pub use cipher::Cipher;
@@ -19,4 +20,5 @@ pub use futures_util::future::BoxFuture;
 pub use hooks::{Filters, HookKey, Hooks, MAX_DEPTH};
 pub use inject::{Binder, Bound, Inject, binder};
 pub use services::{ServiceBuilder, Services};
+pub use serving::{in_web_request, serving};
 pub use trace::{CorrelationId, RequestId};

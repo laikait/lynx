@@ -38,8 +38,8 @@ pub use command::{Command, CommandPolicy, CommandResult, REFUSED_SHELL_ENVIRONME
 pub use cron::{CronChange, CronJob, CronManager, CronTable, SCHEDULE_RUN, owner_for, quote, schedule_run_job};
 pub use error::{SystemError, SystemResult};
 pub use executor::{
-    DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_OUTPUT, DEFAULT_TIMEOUT, Executor, ExecutorSettings, INHERITED_ENVIRONMENT,
-    INHERITED_ON_WINDOWS, Process, locate,
+    DEFAULT_GRACE, DEFAULT_HTTP_TIMEOUT, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_OUTPUT, DEFAULT_TIMEOUT, Executor,
+    ExecutorSettings, INHERITED_ENVIRONMENT, INHERITED_ON_WINDOWS, Process, locate,
 };
 pub use info::{Memory, SystemInfo};
 pub use service::{ServiceAction, ServiceManager, ServicePolicy, ServiceStatus, service_unit};
@@ -92,6 +92,27 @@ impl SystemSettings {
             shell: boolean(config, "system.shell.enabled", false)?,
             bash: text(config, "system.shell.binary")?.unwrap_or_else(|| "bash".into()),
             policy: policy(config)?,
+            http_timeout: match config.get("system.execution.http_timeout") {
+                None => Some(DEFAULT_HTTP_TIMEOUT),
+                Some(value) => match value.as_f64().filter(|s| s.is_finite() && *s >= 0.0) {
+                    Some(0.0) => None,
+                    Some(seconds) => Some(Duration::from_secs_f64(seconds)),
+                    None => {
+                        return Err(wrong(
+                            "system.execution.http_timeout",
+                            "a number of seconds, or 0 for no cap",
+                        ));
+                    }
+                },
+            },
+            grace: match config.get("system.execution.grace") {
+                None => DEFAULT_GRACE,
+                Some(value) => value
+                    .as_f64()
+                    .filter(|s| s.is_finite() && (0.0..=60.0).contains(s))
+                    .map(Duration::from_secs_f64)
+                    .ok_or_else(|| wrong("system.execution.grace", "a number of seconds from 0 to 60"))?,
+            },
         };
         executor.check().map_err(|e| Error::boot(e.to_string()))?;
         let owner = text(config, "system.cron.owner")?.filter(|o| !o.is_empty());

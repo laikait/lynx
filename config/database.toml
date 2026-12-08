@@ -1,5 +1,9 @@
 default = "default"
 
+# A warning on the "database" log channel for any statement slower than this many
+# milliseconds, with its SQL and never its values. 0 is off. SLOW_QUERY_MS overrides this.
+slow_query_ms = 0
+
 # sqlite:, or postgres:// or mysql://user:password@host/database. LYNX_DATABASE_URL overrides this. The system/ folder is created below.
 [connections.default]
 url = "sqlite://system/app.db"

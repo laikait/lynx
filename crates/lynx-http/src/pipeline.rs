@@ -237,7 +237,7 @@ impl HttpApp {
     pub async fn handle(&self, request: Request) -> Response {
         let ids = self.identify(&request);
         let span = tracing::info_span!("request", request_id = %ids.request, correlation_id = %ids.correlation);
-        let mut response = self.answer(request).instrument(span).await;
+        let mut response = lynx_core::serving(self.answer(request)).instrument(span).await;
         ids.stamp(&mut response);
         response
     }

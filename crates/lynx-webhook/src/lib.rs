@@ -1,4 +1,5 @@
 //! Receiving webhooks: is this really from Stripe, and have we seen it before?
+//! And sending them: see [`WebhookSender`].
 //!
 //! ```ignore
 //! // config/webhooks.toml:  [sources.stripe]   (the secret is in WEBHOOK_STRIPE_SECRET)
@@ -12,6 +13,10 @@
 //!     Ok(Response::text("")) // at once: the work is queued
 //! }
 //! ```
+
+mod outgoing;
+
+pub use outgoing::{Endpoint, Outgoing, Refused, SendSettings, WEBHOOK_REFUSED, WebhookSender};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

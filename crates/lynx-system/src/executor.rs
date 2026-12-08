@@ -19,6 +19,10 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_MAX_OUTPUT: usize = 1 << 20;
 /// Commands running at once in this process, unless configured.
 pub const DEFAULT_MAX_CONCURRENT: usize = 16;
+/// The longest a command may run inside a web request, unless configured.
+pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a process asked to stop has before it is killed.
+pub const DEFAULT_GRACE: Duration = Duration::from_secs(1);
 /// What a command with no environment of its own is given from this process.
 pub const INHERITED_ENVIRONMENT: [&str; 6] = ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"];
 /// Without these a Windows program cannot find its own libraries or temporary folder.
@@ -41,6 +45,12 @@ pub struct ExecutorSettings {
     pub bash: String,
     /// `None`, when `system.commands` names no list, is no allowlist at all.
     pub policy: Option<CommandPolicy>,
+    /// `system.execution.http_timeout`: the longest any command may run inside a
+    /// web request, whatever it asks for. `None` is no cap.
+    pub http_timeout: Option<Duration>,
+    /// `system.execution.grace`: how long a process asked to stop (SIGTERM) has
+    /// before it is killed. Zero kills at once.
+    pub grace: Duration,
 }
 
 impl Default for ExecutorSettings {
@@ -53,6 +63,8 @@ impl Default for ExecutorSettings {
             shell: false,
             bash: "bash".into(),
             policy: None,
+            http_timeout: Some(DEFAULT_HTTP_TIMEOUT),
+            grace: DEFAULT_GRACE,
         }
     }
 }
@@ -64,6 +76,11 @@ impl ExecutorSettings {
         }
         if self.max_output == 0 {
             return Err(invalid("system.execution.max_output is at least one byte"));
+        }
+        if self.http_timeout.is_some_and(|t| t.is_zero()) {
+            return Err(invalid(
+                "system.execution.http_timeout is above zero seconds, or absent for no cap",
+            ));
         }
         if self.max_concurrent == Some(0) {
             return Err(invalid("system.execution.max_concurrent is at least 1"));
@@ -98,6 +115,7 @@ struct Prepared {
     environment: Vec<(String, String)>,
     stdin: Option<Vec<u8>>,
     timeout: Duration,
+    grace: Duration,
     limit: usize,
 }
 
@@ -113,7 +131,9 @@ struct Prepared {
 /// file is refused: Windows runs those through cmd.exe, which reads the
 /// arguments as shell syntax.
 ///
-/// **A timeout kills the process**, and the output it wrote so far is kept.
+/// **A timeout stops the process**: it is asked to (SIGTERM), given the grace
+/// period, then killed. The output it wrote so far is kept. Inside a web
+/// request no command runs longer than `http_timeout`, whatever it asks for.
 /// Each stream keeps at most the output limit from its start; the rest is read
 /// and dropped, so a noisy process is never blocked by a full pipe.
 ///
@@ -212,6 +232,7 @@ impl Executor {
             pid,
             started: Instant::now(),
             timeout: prepared.timeout,
+            grace: prepared.grace,
             stdout,
             stderr,
             readers,
@@ -303,10 +324,56 @@ impl Executor {
             directory: command.directory.clone(),
             environment,
             stdin: command.stdin.clone(),
-            timeout: command.timeout.unwrap_or(self.settings.timeout),
+            timeout: self.timeout_for(command),
+            grace: self.settings.grace,
             limit: command.max_output.unwrap_or(self.settings.max_output),
         })
     }
+}
+
+impl Executor {
+    // A visitor is waiting for a command run inside a web request: work that
+    // takes longer belongs on the queue.
+    fn timeout_for(&self, command: &Command) -> Duration {
+        let asked = command.timeout.unwrap_or(self.settings.timeout);
+        match self.settings.http_timeout {
+            Some(cap) if lynx_core::in_web_request() => asked.min(cap),
+            _ => asked,
+        }
+    }
+}
+
+// Where `kill` is on a Unix system, so that PATH cannot choose another.
+const KILL: [&str; 2] = ["/bin/kill", "/usr/bin/kill"];
+
+// Asks a process to stop with SIGTERM. Without a `kill` program, or on
+// Windows, which has no such signal, it cannot be asked.
+async fn ask_to_stop(pid: Option<u32>) -> bool {
+    let Some(pid) = pid.filter(|_| cfg!(unix)) else {
+        return false;
+    };
+    let Some(kill) = KILL.iter().find(|path| Path::new(path).is_file()) else {
+        return false;
+    };
+    tokio::process::Command::new(kill)
+        .args(["-TERM", &pid.to_string()])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+// Asks, waits up to `grace`, then kills, and returns once it is gone. Only the
+// process itself is stopped: what it started of its own is not.
+async fn stop(child: &mut Child, grace: Duration) {
+    if !grace.is_zero() && ask_to_stop(child.id()).await && tokio::time::timeout(grace, child.wait()).await.is_ok() {
+        return;
+    }
+    let _ = child.kill().await;
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -453,7 +520,7 @@ async fn finish(mut child: Child, prepared: &Prepared, started: Instant) -> Syst
             false,
         ),
         Err(_) => {
-            let _ = child.kill().await;
+            stop(&mut child, prepared.grace).await;
             (None, true)
         }
     };
@@ -522,6 +589,7 @@ pub struct Process {
     pid: Option<u32>,
     started: Instant,
     timeout: Duration,
+    grace: Duration,
     stdout: Arc<Mutex<Captured>>,
     stderr: Arc<Mutex<Captured>>,
     readers: Vec<JoinHandle<()>>,
@@ -544,11 +612,12 @@ impl Process {
         self.ended.is_none()
     }
 
-    /// Kills it, if it still runs.
+    /// Stops it, if it still runs: asks (SIGTERM), waits the grace period,
+    /// then kills it.
     pub async fn terminate(&mut self) {
         self.observe();
         if self.ended.is_none() {
-            let _ = self.child.kill().await;
+            stop(&mut self.child, self.grace).await;
             self.end(None, false, true);
         }
     }
@@ -563,7 +632,7 @@ impl Process {
                     self.end(status.code(), false, false);
                 }
                 Err(_) => {
-                    let _ = self.child.kill().await;
+                    stop(&mut self.child, self.grace).await;
                     self.end(None, true, false);
                 }
             }

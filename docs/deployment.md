@@ -125,6 +125,12 @@ sudo -u lynx ./app accounts:create deploy@yourdomain.example
 sudo -u lynx ./app accounts:token:create deploy@yourdomain.example deploy --days 90
 ```
 
+Then ask the application what it thinks of its settings. It exits 1 on a real problem, and says what to change:
+
+```bash
+sudo -u lynx ./app security:check
+```
+
 ## 6. Run it
 
 `/etc/systemd/system/lynx.service`:
@@ -291,6 +297,8 @@ Limit connections per client at the proxy: LYNX only limits their total. LYNX se
 Do not open port 8080 to the network.
 
 ## 8. Upkeep
+
+**After a change of settings**, run `security:check` again.
 
 **Failed jobs** stay until somebody looks: `queue:failed` lists them and `queue:failed --retry-all` queues them again.
 
