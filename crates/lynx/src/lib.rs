@@ -51,8 +51,8 @@ pub use lynx_queue::{
 };
 pub use lynx_routing::Urls;
 pub use lynx_schedule::{
-    CommandRunner, SCHEDULE_FAILED, SCHEDULE_FINISHED, SCHEDULE_STARTED, Schedule, ScheduleCollector, ScheduleOutcome,
-    ScheduleRun, Scheduler, Task,
+    CommandRan, CommandRunner, SCHEDULE_FAILED, SCHEDULE_FINISHED, SCHEDULE_STARTED, Schedule, ScheduleCollector,
+    ScheduleOutcome, ScheduleRun, Scheduler, Task,
 };
 pub use lynx_schema::{Boolean, Field, Float, Integer, List, Object, Schema, Text};
 pub use lynx_security::{

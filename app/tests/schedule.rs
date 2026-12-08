@@ -134,13 +134,18 @@ fn seen(booted: &Booted) -> Arc<Seen> {
     booted.services.get::<Seen>().unwrap()
 }
 
-// Stands in for the console: "broken" exits 1.
+// Stands in for the console: "broken" exits 1, and each says what it was.
 fn commands(booted: &Booted) -> CommandRunner {
     let seen = seen(booted);
     Arc::new(move |line: Vec<String>| {
         seen.add(line.join(" "));
         let code = i32::from(line[0] == "broken");
-        Box::pin(async move { code })
+        let output = format!(
+            "this was {}
+",
+            line[0]
+        );
+        Box::pin(async move { lynx::CommandRan { code, output } })
     })
 }
 
@@ -437,4 +442,82 @@ fn a_wrong_declaration_stops_the_boot() {
     let mut config = Config::default();
     config.set("scheduler.timezone", "Mars/Olympus");
     assert!(boot(nothing, config).is_err());
+}
+
+fn conditional(m: &mut ModuleContext) {
+    m.schedules(|s| {
+        s.call("when.yes", |_: RequestContext, seen: Arc<Seen>| async move {
+            seen.add("yes");
+            Ok(())
+        })
+        .when(|_: RequestContext, seen: Arc<Seen>| async move {
+            seen.add("asked");
+            Ok(true)
+        });
+        s.call("when.no", |_: RequestContext, seen: Arc<Seen>| async move {
+            seen.add("no");
+            Ok(())
+        })
+        .when(|_: RequestContext| async { Ok(false) });
+        s.call("when.broken", |_: RequestContext| async { Ok(()) })
+            .when(|_: RequestContext| async { Err(Error::internal("no primary")) });
+    });
+}
+
+#[tokio::test]
+async fn a_condition_decides_whether_a_task_runs() {
+    let booted = boot(conditional, &[]).await;
+    let (scheduler, commands) = (scheduler(&booted), commands(&booted));
+    let run = async |id| scheduler.run_one(id, monday(), true, &commands).await.unwrap().unwrap();
+
+    let yes = run("when.yes").await;
+    let no = run("when.no").await;
+    let broken = run("when.broken").await;
+
+    assert_eq!(yes.outcome, Some(Ran));
+    assert_eq!(no.outcome, Some(Skipped));
+    assert!(no.message.contains("condition"), "{}", no.message);
+    assert_eq!(broken.outcome, Some(Failed));
+    assert!(broken.message.contains("no primary"), "{}", broken.message);
+    assert_eq!(seen(&booted).take(), ["asked", "yes"]);
+    let conditional: Vec<String> = scheduler
+        .tasks()
+        .into_iter()
+        .filter(|t| t.conditional)
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(conditional, ["when.yes", "when.no", "when.broken"]);
+}
+
+#[tokio::test]
+async fn what_a_command_printed_is_kept_with_its_run() {
+    let booted = boot(troubled, &[]).await;
+    let (scheduler, commands) = (scheduler(&booted), commands(&booted));
+
+    let report = scheduler
+        .run_one("report:send", monday(), true, &commands)
+        .await
+        .unwrap()
+        .unwrap();
+    let broken = scheduler
+        .run_one("broken", monday(), true, &commands)
+        .await
+        .unwrap()
+        .unwrap();
+    let call = scheduler
+        .run_one("trouble.fine", monday(), true, &commands)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        (report.outcome, report.output.as_str()),
+        (Some(Ran), "this was report:send\n")
+    );
+    assert_eq!(
+        (broken.outcome, broken.output.as_str()),
+        (Some(Failed), "this was broken\n")
+    );
+    assert_eq!(broken.message, "broken exited 1");
+    assert!(call.output.is_empty());
 }

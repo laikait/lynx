@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use lynx_asset::Assets;
@@ -20,7 +20,7 @@ use lynx_mail::{Mail, Mailer};
 use lynx_migration::{Migrator, seed, seed_pretend};
 use lynx_module::{Booted, Engine};
 use lynx_queue::{Queue, WorkOptions};
-use lynx_schedule::{CommandRunner, ScheduleOutcome, ScheduleRun, Scheduler};
+use lynx_schedule::{CommandRan, CommandRunner, ScheduleOutcome, ScheduleRun, Scheduler};
 use lynx_security::{Csrf, Maintenance, generate_key};
 use lynx_session::Sessions;
 
@@ -109,10 +109,7 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine, logs: &Logs) -> Re
     let services = booted.services.clone();
     logs.attach_database(services.get::<Connections>()?)?;
     let mut commands = with_builtins(booted, base, logs)?;
-    // `schedule:run` runs commands, this one's siblings, so it is handed them
-    // once they are all there.
-    let all: Arc<OnceLock<Weak<Commands>>> = Arc::default();
-    schedule_commands(&mut commands, all.clone(), services.clone())?;
+    schedule_commands(&mut commands)?;
     commands.check(&services)?;
     // A task naming a command that is not there stops every command, `serve`
     // among them: otherwise it would only be noticed when it was due.
@@ -123,10 +120,7 @@ fn start(base: &Path, install: impl FnOnce(Engine) -> Engine, logs: &Logs) -> Re
                 .map_err(|e| Error::boot(format!("schedule \"{}\" (module {}): {e}", task.id, task.module)))?;
         }
     }
-    let commands = Arc::new(commands);
-    // Only set here, so it cannot be taken already.
-    let _ = all.set(Arc::downgrade(&commands));
-    Ok((commands, services))
+    Ok((Arc::new(commands), services))
 }
 
 fn database(input: &Input, connections: &Connections) -> Result<Database> {
@@ -879,15 +873,45 @@ fn queue_commands(commands: &mut Commands) -> Result<()> {
     Ok(())
 }
 
-// What a scheduled command is run with.
-fn runner(all: &OnceLock<Weak<Commands>>, services: Services) -> Result<CommandRunner> {
-    let commands = all.get().and_then(Weak::upgrade);
-    let commands = commands.ok_or_else(|| Error::internal("the commands are not there"))?;
+// What a scheduled command is run with: this program again, in a process of its
+// own, so that what the command prints is kept as the task's. It has the same
+// folder and environment, so it finds the same application.
+fn runner() -> Result<CommandRunner> {
+    let program =
+        std::env::current_exe().map_err(|e| Error::internal(format!("this program cannot find itself: {e}")))?;
     Ok(Arc::new(move |line: Vec<String>| {
-        let (commands, services) = (commands.clone(), services.clone());
-        Box::pin(async move { commands.dispatch(&line, services).await })
+        let program = program.clone();
+        Box::pin(async move {
+            let ran = tokio::process::Command::new(&program)
+                .args(&line)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await;
+            match ran {
+                Ok(done) => {
+                    let mut output = String::from_utf8_lossy(&done.stdout).into_owned();
+                    let errors = String::from_utf8_lossy(&done.stderr);
+                    if !errors.is_empty() && !output.is_empty() && !output.ends_with('\n') {
+                        output.push('\n');
+                    }
+                    output.push_str(&errors);
+                    // Killed by a signal has no code: a failure all the same.
+                    CommandRan {
+                        code: done.status.code().unwrap_or(FAILURE_CODE),
+                        output,
+                    }
+                }
+                Err(error) => CommandRan {
+                    code: FAILURE_CODE,
+                    output: format!("it could not be started: {error}"),
+                },
+            }
+        })
     }))
 }
+
+const FAILURE_CODE: i32 = 1;
 
 fn report(run: &ScheduleRun) {
     let outcome = run.outcome.map_or("", ScheduleOutcome::name);
@@ -897,6 +921,9 @@ fn report(run: &ScheduleRun) {
         run.took.as_millis(),
         printable(&run.message)
     );
+    for line in run.output.lines() {
+        println!("    | {}", printable(line));
+    }
 }
 
 // On one line, and nothing in it may steer the terminal.
@@ -904,7 +931,7 @@ fn printable(text: &str) -> String {
     text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
-fn schedule_commands(commands: &mut Commands, all: Arc<OnceLock<Weak<Commands>>>, services: Services) -> Result<()> {
+fn schedule_commands(commands: &mut Commands) -> Result<()> {
     commands
         .add(
             "schedule:list",
@@ -919,11 +946,15 @@ fn schedule_commands(commands: &mut Commands, all: Arc<OnceLock<Weak<Commands>>>
                 let running = scheduler.running().await?;
                 for task in tasks {
                     let next = scheduler.next_run(&task.id, now)?;
-                    let state = match (running.contains(&task.id), task.overlaps) {
+                    let mut state = match (running.contains(&task.id), task.overlaps) {
                         (true, _) => "  (running)",
                         (false, true) => "  (may overlap)",
                         (false, false) => "",
-                    };
+                    }
+                    .to_owned();
+                    if task.conditional {
+                        state.push_str("  (when)");
+                    }
                     println!(
                         "{:<32} {:<16} next {} {}  {:<10} {}{state}",
                         task.id,
@@ -943,37 +974,41 @@ fn schedule_commands(commands: &mut Commands, all: Arc<OnceLock<Weak<Commands>>>
         .add(
             "schedule:run",
             ENGINE,
-            move |input: Input, scheduler: Arc<Scheduler>| {
-                let (all, services) = (all.clone(), services.clone());
-                async move {
-                    let commands = runner(&all, services)?;
-                    let now = SystemTime::now();
-                    let force = input.flag("force");
-                    let done = match input.value("id") {
-                        Some(id) => match scheduler.run_one(id, now, force, &commands).await? {
-                            Some(run) => vec![run],
-                            None => {
-                                println!("{id} is not due: --force runs it anyway");
-                                return Ok(());
-                            }
-                        },
-                        None if force => return Err(Error::internal("--force needs --id")),
-                        None => scheduler.run(now, &commands).await?,
-                    };
-                    if done.is_empty() {
-                        println!("nothing is due");
-                    }
-                    done.iter().for_each(report);
-                    match done.iter().any(|run| run.outcome == Some(ScheduleOutcome::Failed)) {
-                        false => Ok(()),
-                        true => Err(Error::internal("a scheduled task failed")),
-                    }
+            |input: Input, scheduler: Arc<Scheduler>| async move {
+                let now = SystemTime::now();
+                let force = input.flag("force");
+                if input.flag("dry-run") {
+                    return dry_run(&scheduler, input.value("id"), now, force);
+                }
+                let commands = runner()?;
+                let done = match input.value("id") {
+                    Some(id) => match scheduler.run_one(id, now, force, &commands).await? {
+                        Some(run) => vec![run],
+                        None => {
+                            println!("{id} is not due: --force runs it anyway");
+                            return Ok(());
+                        }
+                    },
+                    None if force => return Err(Error::internal("--force needs --id")),
+                    None => scheduler.run(now, &commands).await?,
+                };
+                if done.is_empty() {
+                    println!("nothing is due");
+                }
+                done.iter().for_each(report);
+                match done.iter().any(|run| run.outcome == Some(ScheduleOutcome::Failed)) {
+                    false => Ok(()),
+                    true => Err(Error::internal("a scheduled task failed")),
                 }
             },
         )?
         .describe("Run the tasks that are due this minute.")
         .option("id", None, None)
-        .flag("force", None);
+        .about("Only this task (see schedule:list)")
+        .flag("force", None)
+        .about("With --id: run it even if it is not due")
+        .flag("dry-run", None)
+        .about("Say what would run, and run nothing");
 
     commands
         .add(
@@ -992,6 +1027,40 @@ fn schedule_commands(commands: &mut Commands, all: Arc<OnceLock<Weak<Commands>>>
         .describe("Remove a task's lock, after a run died.")
         .option("id", None, None);
 
+    Ok(())
+}
+
+// Which tasks would run, without asking their conditions: those may do work.
+fn dry_run(scheduler: &Scheduler, id: Option<&str>, now: SystemTime, force: bool) -> Result<()> {
+    let due = match id {
+        Some(id) => {
+            let tasks = scheduler.tasks();
+            let task = tasks.iter().find(|t| t.id == id);
+            let task = task.ok_or_else(|| Error::internal(format!("no schedule is called \"{id}\"")))?;
+            if !force && !scheduler.due(now)?.contains(&task.id) {
+                println!("{id} is not due: --force runs it anyway");
+                return Ok(());
+            }
+            vec![task.clone()]
+        }
+        None if force => return Err(Error::internal("--force needs --id")),
+        None => {
+            let due = scheduler.due(now)?;
+            scheduler.tasks().into_iter().filter(|t| due.contains(&t.id)).collect()
+        }
+    };
+    if due.is_empty() {
+        println!("nothing is due");
+    }
+    for task in &due {
+        let when = if task.conditional {
+            "  (if its condition allows)"
+        } else {
+            ""
+        };
+        println!("would run {:<32} {}{when}", task.id, task.runs);
+    }
+    println!("Nothing ran: --dry-run.");
     Ok(())
 }
 

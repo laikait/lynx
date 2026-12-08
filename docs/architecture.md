@@ -1316,23 +1316,24 @@ m.schedules(|s| {
 });
 ```
 
-A **command** runs in the scheduler's process, as if typed. A **job** is pushed to its [queue](#queue), so it runs at once under `sync`. A **function** takes the context and any services. `Accounts` schedules `session:gc` this way.
+A **command** runs as this program again, in a process of its own with the same folder and environment, as if typed; what it prints, both streams, is kept with the run (its last 64 KiB), written to the log with the outcome, and shown under the task by `schedule:run`. A **job** is pushed to its [queue](#queue), so it runs at once under `sync`. A **function** takes the context and any services. `Accounts` schedules `session:gc` this way.
 
 **Times** are cron expressions (`cron(..)`, or `every_minute`, `every_minutes`, `hourly`, `hourly_at`, `daily`, `daily_at`, `weekly_on`, `monthly_on`; daily at midnight if none is said), with cron's rule that two restricted day fields are ORed. They are read on the clock of `timezone` in `config/scheduler.toml` (`app.timezone`, else UTC), or the task's own `.timezone(..)`. Where clocks change for summer time, a task in the skipped hour does not run that day and one in the repeated hour runs twice. A minute in which nothing calls `schedule:run` is missed, not made up. Tasks due together run one after another, so make long work a job.
 
+**Conditions.** `.when(|ctx, primary: Arc<Primary>| async move { Ok(primary.is_me()) })` takes the context and any services, and is asked each time the task is due, before its lock and with `--force` too. Only `Ok(true)` runs the task; `Ok(false)` skips it, and an error or panic is a failure.
+
 **Not twice.** A task is locked while it runs and skipped if it is still locked, unless `.allow_overlapping()`. The lock lapses after an hour (`.lock_for(..)`) in case whoever held it died; `schedule:unlock --id <id>` removes it at once. Each scheduled minute is also taken by one runner only, so several machines may call `schedule:run`. Locks are in the `schedule_locks` table, which `migrate` makes.
 
-**Commands.** `schedule:list` shows each task and when it is next due. `schedule:run` exits 1 if a task failed; the others still run, after a panic too. `--id <id>` runs only that one, if due, and `--force` with it runs it whatever the time, still not beside itself.
+**Commands.** `schedule:list` shows each task and when it is next due. `schedule:run` exits 1 if a task failed; the others still run, after a panic too. `--id <id>` runs only that one, if due, and `--force` with it runs it whatever the time, still not beside itself. `--dry-run` says what would run and runs nothing; it does not ask conditions, which may do work, and marks the tasks that have one. `schedule:list` marks them `(when)`.
 
 **Checked at boot:** a wrong expression, time or zone, two tasks with one id (a command's id is its name, a job's its job name; set another with `.id(..)`), a job no module declares, and a command that does not exist or does not understand its arguments. The last is checked where commands exist, in `lynx::run`.
 
-`schedule.started`, `schedule.finished` and `schedule.failed` fire with the task's id, module, outcome and message.
+`schedule.started`, `schedule.finished` and `schedule.failed` fire with the task's id, module, outcome, message and output.
 
 Differences from LPHP:
 
 - The only lock store is the database.
-- There is no `when(..)`: a function can look for itself.
-- What a command prints goes to the scheduler's output and is not captured into the result or log.
+- A command runs in a process of its own, not in the scheduler's.
 - A scheduled job is a value, so it may carry data, and its queue is its type's (no `onQueue`).
 - `schedule:list` shows the cron expression, not a sentence.
 
@@ -1365,7 +1366,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Mail | `sendmail`, transports for provider APIs, inline images |
 | HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; sending webhooks with retries |
 | Queue | `file` and `memory` stores; a memory limit on systems other than Linux |
-| Scheduler | Conditions on a task (`when`), keeping what a task printed, `file` and `redis` lock stores, `--dry-run` |
+| Scheduler | `file` and `redis` lock stores |
 | Storage | An S3 driver, streaming a file in or out, signed temporary URLs (a disk's own; routes have `SignedUrls`), `storage:*` commands, serving a disk |
 | Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |
 | Observability | Request ids, profiling, query diagnostics; shipping logs to another service, `syslog` |

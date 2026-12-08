@@ -44,8 +44,40 @@ const DAILY: &str = "0 0 * * *";
 // What would run the scheduler inside itself, or never return.
 const NEVER_SCHEDULED: [&str; 2] = ["schedule:run", "serve"];
 
-/// Runs a console command and returns its exit code. `lynx::run` gives it.
-pub type CommandRunner = Arc<dyn Fn(Vec<String>) -> BoxFuture<'static, i32> + Send + Sync>;
+// What is kept of a task's output: its end, where a failure is explained.
+const KEPT_OUTPUT: usize = 64 * 1024;
+
+/// What a scheduled command did: its exit code and what it printed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandRan {
+    pub code: i32,
+    pub output: String,
+}
+
+impl CommandRan {
+    pub fn code(code: i32) -> Self {
+        Self {
+            code,
+            output: String::new(),
+        }
+    }
+}
+
+/// Runs a console command. `lynx::run` gives one that runs it as a process of
+/// its own, so that what it prints is the task's and not the runner's.
+pub type CommandRunner = Arc<dyn Fn(Vec<String>) -> BoxFuture<'static, CommandRan> + Send + Sync>;
+
+// The last `KEPT_OUTPUT` bytes, cut where a character begins.
+fn tail(text: String) -> String {
+    if text.len() <= KEPT_OUTPUT {
+        return text;
+    }
+    let mut from = text.len() - KEPT_OUTPUT;
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    format!("[...]{}", &text[from..])
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduleOutcome {
@@ -77,6 +109,8 @@ pub struct ScheduleRun {
     pub outcome: Option<ScheduleOutcome>,
     /// Why it failed or was skipped.
     pub message: String,
+    /// What a command task printed, its end if it was long. Empty for other tasks.
+    pub output: String,
     pub took: Duration,
 }
 
@@ -93,6 +127,8 @@ pub struct Task {
     /// For a command task: the command and its arguments.
     pub command: Option<Vec<String>>,
     pub overlaps: bool,
+    /// It runs only when a condition says so.
+    pub conditional: bool,
 }
 
 enum Target {
@@ -112,9 +148,20 @@ pub struct Schedule {
     timezone: Option<String>,
     lock: Option<Duration>,
     target: Target,
+    condition: Option<Binder<RequestContext, Result<bool>>>,
 }
 
 impl Schedule {
+    /// Runs the task only when this returns `Ok(true)`; `Ok(false)` skips it,
+    /// and an error is a failure. It takes the context, then any services as
+    /// `Arc<Service>`, and is asked each time the task is due, before its lock.
+    /// For conditions that belong to the application, such as "only on the
+    /// primary machine".
+    pub fn when<Args>(&mut self, condition: impl Inject<RequestContext, Result<bool>, Args>) -> &mut Self {
+        self.condition = Some(binder(condition));
+        self
+    }
+
     /// Names the task. Needed when one command or job is scheduled twice.
     pub fn id(&mut self, id: &str) -> &mut Self {
         self.id = id.to_owned();
@@ -225,6 +272,7 @@ impl<'a> ScheduleCollector<'a> {
             timezone: None,
             lock: Some(LOCK),
             target,
+            condition: None,
         });
         self.schedules.last_mut().expect("just pushed")
     }
@@ -294,6 +342,7 @@ struct Entry {
     lock: Option<Duration>,
     job: bool,
     action: Action,
+    condition: Option<Bound<RequestContext, Result<bool>>>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -312,6 +361,10 @@ fn entry(schedule: Schedule, settings: &ScheduleSettings, services: &Services) -
     if let Some(mistake) = schedule.mistake {
         return Err(mistake);
     }
+    let condition = match schedule.condition {
+        Some(bind) => Some(bind(services).map_err(|e| format!("its condition: {e}"))?),
+        None => None,
+    };
     let cron = Cron::parse(&schedule.expression).map_err(|e| format!("\"{}\": {e}", schedule.expression))?;
     let timezone = schedule.timezone.unwrap_or_else(|| settings.timezone.clone());
     let zone = zone(&timezone)?;
@@ -345,12 +398,14 @@ fn entry(schedule: Schedule, settings: &ScheduleSettings, services: &Services) -
             runs,
             command,
             overlaps: schedule.lock.is_none(),
+            conditional: condition.is_some(),
         },
         cron,
         zone,
         lock: schedule.lock,
         job,
         action,
+        condition,
     })
 }
 
@@ -480,27 +535,44 @@ impl Scheduler {
             module: entry.task.module,
             outcome: None,
             message: String::new(),
+            output: String::new(),
             took: Duration::ZERO,
         };
-        let (outcome, message) = match self.locked(entry, minute, commands, &ctx, &run).await {
-            Ok(ended) => ended,
-            Err(error) => (ScheduleOutcome::Failed, error.to_string()),
+        let ended = match self.allowed(entry, &ctx).await {
+            Ok(true) => self.locked(entry, minute, commands, &ctx, &run).await,
+            Ok(false) => Ok(Ended::skipped("a condition on this schedule did not return true")),
+            Err(error) => Err(error),
         };
+        let ended = ended.unwrap_or_else(|error| Ended::failed(error.to_string()));
+        let outcome = ended.outcome;
         run.outcome = Some(outcome);
-        run.message = message;
+        run.message = ended.message;
+        run.output = tail(ended.output);
         run.took = began.elapsed();
+        let output = run.output.as_str();
         match outcome {
             ScheduleOutcome::Failed => {
-                tracing::error!(task = %run.id, error = %run.message, "scheduled task failed");
+                tracing::error!(task = %run.id, error = %run.message, output, "scheduled task failed");
                 self.announce(SCHEDULE_FAILED, &ctx, &run).await;
             }
             ScheduleOutcome::Skipped => {
                 tracing::warn!(task = %run.id, why = %run.message, "scheduled task skipped");
             }
-            _ => tracing::info!(task = %run.id, outcome = outcome.name(), "scheduled task done"),
+            _ => tracing::info!(task = %run.id, outcome = outcome.name(), output, "scheduled task done"),
         }
         self.announce(SCHEDULE_FINISHED, &ctx, &run).await;
         run
+    }
+
+    // Whether the task's condition, if it has one, says to run it.
+    async fn allowed(&self, entry: &Entry, ctx: &RequestContext) -> Result<bool> {
+        let Some(condition) = &entry.condition else {
+            return Ok(true);
+        };
+        match tokio::spawn(condition(ctx.clone())).await {
+            Ok(answer) => answer.map_err(|e| Error::internal(format!("its condition failed: {e}"))),
+            Err(_) => Err(Error::internal("its condition panicked")),
+        }
     }
 
     async fn locked(
@@ -510,7 +582,7 @@ impl Scheduler {
         commands: &CommandRunner,
         ctx: &RequestContext,
         started: &ScheduleRun,
-    ) -> Result<(ScheduleOutcome, String)> {
+    ) -> Result<Ended> {
         let mut database = self.database()?;
         let now = timestamp(SystemTime::now())?.as_second();
         let want = Want {
@@ -521,14 +593,11 @@ impl Scheduler {
         };
         let owner = match store::claim(&mut database, &want).await? {
             Claim::Taken(owner) => owner,
-            Claim::AlreadyRan => {
-                let why = "it was already run for this minute".to_owned();
-                return Ok((ScheduleOutcome::Skipped, why));
-            }
+            Claim::AlreadyRan => return Ok(Ended::skipped("it was already run for this minute")),
             Claim::Running(until) => {
                 let left = (until - now).max(0);
                 let why = format!("it is still running, locked for {left}s more (see schedule:unlock)");
-                return Ok((ScheduleOutcome::Skipped, why));
+                return Ok(Ended::skipped(why));
             }
         };
         self.announce(SCHEDULE_STARTED, ctx, started).await;
@@ -541,27 +610,42 @@ impl Scheduler {
 
     // As a task of its own, so that a panic ends this schedule and not the run,
     // and the lock is still given back.
-    async fn execute(&self, entry: &Entry, commands: &CommandRunner, ctx: RequestContext) -> (ScheduleOutcome, String) {
+    async fn execute(&self, entry: &Entry, commands: &CommandRunner, ctx: RequestContext) -> Ended {
         let ran = match entry.job && self.queue.deferred() {
             true => ScheduleOutcome::Queued,
             false => ScheduleOutcome::Ran,
         };
-        let work: BoxFuture<'static, Result<()>> = match &entry.action {
-            Action::Run(run) => run(ctx),
-            Action::Command(line) => {
-                let (code, name) = (commands(line.clone()), line[0].clone());
+        let work: BoxFuture<'static, Result<String, (String, String)>> = match &entry.action {
+            Action::Run(run) => {
+                let run = run(ctx);
                 Box::pin(async move {
-                    match code.await {
-                        0 => Ok(()),
-                        code => Err(Error::internal(format!("{name} exited {code}"))),
+                    run.await
+                        .map(|()| String::new())
+                        .map_err(|e| (e.to_string(), String::new()))
+                })
+            }
+            Action::Command(line) => {
+                let (done, name) = (commands(line.clone()), line[0].clone());
+                Box::pin(async move {
+                    let done = done.await;
+                    match done.code {
+                        0 => Ok(done.output),
+                        code => Err((format!("{name} exited {code}"), done.output)),
                     }
                 })
             }
         };
         match tokio::spawn(work).await {
-            Ok(Ok(())) => (ran, String::new()),
-            Ok(Err(error)) => (ScheduleOutcome::Failed, error.to_string()),
-            Err(_) => (ScheduleOutcome::Failed, "it panicked".to_owned()),
+            Ok(Ok(output)) => Ended {
+                outcome: ran,
+                message: String::new(),
+                output,
+            },
+            Ok(Err((message, output))) => Ended {
+                output,
+                ..Ended::failed(message)
+            },
+            Err(_) => Ended::failed("it panicked"),
         }
     }
 
@@ -586,8 +670,47 @@ impl Scheduler {
     }
 }
 
+// How a task ended.
+struct Ended {
+    outcome: ScheduleOutcome,
+    message: String,
+    output: String,
+}
+
+impl Ended {
+    fn skipped(why: impl Into<String>) -> Self {
+        Self {
+            outcome: ScheduleOutcome::Skipped,
+            message: why.into(),
+            output: String::new(),
+        }
+    }
+
+    fn failed(why: impl Into<String>) -> Self {
+        Self {
+            outcome: ScheduleOutcome::Failed,
+            message: why.into(),
+            output: String::new(),
+        }
+    }
+}
+
 impl Entry {
     fn due(&self, at: Timestamp) -> bool {
         self.cron.matches(self.zone.to_datetime(at))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_end_of_long_output_is_kept_whole_characters_and_all() {
+        assert_eq!(tail("short".to_owned()), "short");
+        let long = format!("{}é{}", "a".repeat(10), "b".repeat(KEPT_OUTPUT - 1));
+        let kept = tail(long);
+        assert!(kept.starts_with("[...]b") && kept.ends_with('b'), "{}", &kept[..10]);
+        assert_eq!(kept.len(), "[...]".len() + KEPT_OUTPUT - 1);
     }
 }

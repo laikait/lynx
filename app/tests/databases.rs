@@ -1148,7 +1148,7 @@ async fn of_several_runners_one_runs_each_scheduled_minute() {
             .await
             .unwrap();
         let scheduler = booted.services.get::<Scheduler>().unwrap();
-        let none: CommandRunner = Arc::new(|_| Box::pin(async { 0 }));
+        let none: CommandRunner = Arc::new(|_| Box::pin(async { lynx::CommandRan::code(0) }));
         let now = SystemTime::now();
 
         // The first round also writes the task's row, which all of them try to.
