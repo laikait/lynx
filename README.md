@@ -164,7 +164,7 @@ To keep a text field encrypted in the database, name its column in the model:
 const ENCRYPTED: &'static [&'static str] = &["tax_number"];
 ```
 
-`find`, `load` and `store` then encrypt and decrypt it; a `Query` of your own sees the stored token. A token belongs to its row: copied to another one, or left behind when the id changes, it no longer decrypts. The `Encrypter` service does the same for other values: `encrypter.encrypt(token, "billing.api-token")?`, and `decrypt` with the same purpose. Both need `APP_KEY`. Keep it safe: what it encrypted cannot be read without it.
+`find`, `load` and `store` then encrypt and decrypt it; a `Query` of your own sees the stored token. A token belongs to its row: copied to another one, or left behind when the id changes, it no longer decrypts. The `Encrypter` service does the same for other values: `encrypter.encrypt(token, "billing.api-token")?`, and `decrypt` with the same purpose. Both need `APP_KEY`. A cookie the browser should neither read nor change is `Cookie::encrypted(encrypter.as_ref(), "cart", &value)?`, read back with `request.decrypted_cookie(encrypter.as_ref(), "cart")`, which is `None` when it was changed or is missing. Keep it safe: what it encrypted cannot be read without it.
 
 To replace the key, set the new one as `APP_KEY` and the old one in `APP_PREVIOUS_KEYS` (comma separated), run `lynx::reseal` over every row with encrypted fields, encrypt again anything you stored yourself, and then remove the old key.
 

@@ -3,7 +3,7 @@
 use std::fmt;
 
 use http::header::{COOKIE, HeaderMap};
-use lynx_core::{Error, Result};
+use lynx_core::{Cipher, Error, Result};
 
 /// The cookies a request arrived with. The pipeline puts them in the request
 /// context, so code that only has the context can read them.
@@ -26,6 +26,20 @@ impl Cookies {
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
     }
+
+    /// A cookie made by [`Cookie::encrypted`], decrypted. `None` when it is
+    /// missing, was changed, was copied from another cookie, or was made
+    /// with a key this application no longer has.
+    pub fn decrypted(&self, cipher: &(impl Cipher + ?Sized), name: &str) -> Option<String> {
+        let value = self.get(name).filter(|value| !value.is_empty())?;
+        cipher.open(value, &purpose(name))
+    }
+}
+
+/// What an encrypted cookie's value is bound to: its name, so that a value
+/// cannot be moved from one cookie to another.
+fn purpose(name: &str) -> String {
+    format!("cookie.{name}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +90,19 @@ impl Cookie {
             http_only: true,
             same_site: SameSite::Lax,
         }
+    }
+
+    /// A cookie whose value the browser can neither read nor change. Read it
+    /// back with [`Cookies::decrypted`] or `Request::decrypted_cookie`.
+    ///
+    /// It is the value that is protected, not the cookie: a browser can still
+    /// delete it, or send back an older value it kept until that expires. An
+    /// expiry inside the value is the caller's to add when that matters.
+    /// Fails without `security.key`, rather than sending the value as it is.
+    pub fn encrypted(cipher: &(impl Cipher + ?Sized), name: impl Into<String>, value: &str) -> Result<Self> {
+        let name = name.into();
+        let sealed = cipher.seal(value, &purpose(&name))?;
+        Ok(Self::new(name, sealed))
     }
 
     /// The header value. Refuses anything that could add an attribute or a header.

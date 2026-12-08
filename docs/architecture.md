@@ -770,12 +770,14 @@ Differences from LPHP:
 
 A model's `ENCRYPTED` columns are encrypted by `store` and decrypted by `find` and `load`, for the purpose `<table>.<column>:<id>`. The key reaches them with the database connection, which the engine sets up; a `Database` opened by hand needs `with_cipher`. Nothing is stored as plain text when something is wrong: no key, a name matching no field, or a field that is not text all fail. A column that does not decrypt is an error, never a quiet `NULL`. `reseal` writes the encrypted columns again under the current key.
 
+A cookie whose value the browser can neither read nor change is made with `Cookie::encrypted(encrypter.as_ref(), "cart", &value)?` and read back with `request.decrypted_cookie(encrypter.as_ref(), "cart")`, as in LPHP. The purpose is `cookie.<name>`, so a value moved to another cookie does not decrypt; a changed or plain value, or one made with a key no longer listed, reads as `None`. The value is protected, not the cookie: a browser can delete it, or send back an older value it kept until that expires, so an expiry inside the value is the caller's to add when that matters. Without a key, `encrypted` fails rather than send the value as it is. The token is `v1.` and URL-safe base64, which a cookie holds without escaping.
+
 Differences from LPHP:
 
 - Tokens are LYNX's own and not readable by LPHP, nor the reverse.
 - The purpose names the table, column and row id, not the class and property: renaming the column or table, or changing the id, leaves old values unreadable. LPHP does not bind the row, so there a token copied to another row still decrypts. When the database chooses the id, `store` writes the row and then encrypts again for that id, in one transaction. Putting back an earlier token of the same row and column is not detected.
 - `Query` writes and reads what is stored. LPHP's `insertMany()` and `updateWhere()` encrypt.
-- No encrypted cookies yet. `security:check` warns while a previous key is still listed.
+- Encrypted cookies take the encrypter as an argument, as in LPHP; nothing encrypts or decrypts cookies for every request. `security:check` warns while a previous key is still listed.
 
 ### Rate limits
 
@@ -1119,7 +1121,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, request size rules per route. **Not reviewed; not ready for production.** |
+| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, request size rules per route. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |

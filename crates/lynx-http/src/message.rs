@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, SET_COOKIE};
 use http::{HeaderMap, Method, StatusCode};
-use lynx_core::{Error, RequestContext, Result};
+use lynx_core::{Cipher, Error, RequestContext, Result};
 use lynx_schema::Schema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -191,6 +191,11 @@ impl Request {
 
     pub fn cookie(&self, name: &str) -> Option<String> {
         Cookies::parse(&self.headers).get(name).map(str::to_owned)
+    }
+
+    /// A cookie made by [`Cookie::encrypted`], decrypted: see [`Cookies::decrypted`].
+    pub fn decrypted_cookie(&self, cipher: &(impl Cipher + ?Sized), name: &str) -> Option<String> {
+        Cookies::parse(&self.headers).decrypted(cipher, name)
     }
 
     pub fn wants_json(&self) -> bool {
