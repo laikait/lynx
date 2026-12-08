@@ -108,6 +108,7 @@ Commands are declared in `module.php`, never discovered from a folder. Declared 
 - Batches, rollback, `--pretend`, and a database advisory lock (none on SQLite).
 - All pending files are loaded before any runs. Transactional where the database supports it.
 - Seeders are not recorded: each must be safe to run again, and each runs in its own transaction.
+- `db:seed --pretend` runs the seeders in order in one transaction that is then rolled back, so a later seeder sees what an earlier one wrote, and prints each statement with its values. It needs no `--force` in production, since nothing is kept. The statements do run: a sequence or auto-increment moves on, and DDL on MySQL commits by itself, which a seeder should not contain. A failing seeder stops it.
 
 ### 3.7 Templates
 
@@ -1280,9 +1281,9 @@ Pass an id and read the row when the job runs: it may have changed. Pushing a jo
 
 **Outbox.** `queue.push_in(&mut tx, &job)` (and `later_in` with a delay) writes the job as a row of the caller's transaction: it is queued if the transaction commits and never existed if it rolls back or is dropped. An order and its confirmation mail are saved together or not at all. The transaction must be on the queue's connection. Under `sync` nothing can wait for a commit, so it is refused; it needs `store = "database"`. `job.queued` is not announced, because the job is not queued until the commit.
 
-**Workers.** `queue:work` takes one job at a time from one queue (`--queue`, `default` unless said) until it is interrupted or sent `SIGTERM`, finishing the job in hand first. Run more processes to do more at once. `--max-jobs`, `--max-time` (seconds) and `--until-empty` bound a run, and it exits 1 if it gave up on a job. Any number of workers, on any number of machines, may share the table: a job is claimed by one `UPDATE` that only succeeds if it is still as it was read.
+**Workers.** `queue:work` takes one job at a time from one queue (`--queue`, `default` unless said) until it is interrupted or sent `SIGTERM`, finishing the job in hand first. Run more processes to do more at once. `--max-jobs`, `--max-time` (seconds) and `--until-empty` bound a run, and it exits 1 if it gave up on a job. `--memory` (MB) stops it between jobs once its resident memory passes the limit, for systemd to start it again; it reads `VmRSS` in `/proc/self/status`, so on a system without it a limit is refused rather than ignored. Any number of workers, on any number of machines, may share the table: a job is claimed by one `UPDATE` that only succeeds if it is still as it was read.
 
-**Failure.** A job that returns an error or panics is tried again after 5 s, then 10 s, doubling up to ten minutes. After `tries` attempts (3) it is kept as failed: `queue:failed` lists these, `--retry <id>` or `--retry-all` queues them again with their attempts reset, and `--forget <id>` deletes one. With the default 3 attempts, an outage of more than a few seconds puts jobs on that list, to be retried by hand. `queue:status` counts each queue.
+**Failure.** A job that returns an error or panics is tried again after 5 s, then 10 s, doubling up to ten minutes. Each wait is a random point between half of that and all of it, so jobs that failed together, when a service they call went down, do not all return at once. After `tries` attempts (3) it is kept as failed: `queue:failed` lists these, `--retry <id>` or `--retry-all` queues them again with their attempts reset, and `--forget <id>` deletes one. With the default 3 attempts, an outage of more than a few seconds puts jobs on that list, to be retried by hand. `queue:status` counts each queue.
 
 **A job may run twice**, so make that harmless: a worker may die, or lose the database, after the work and before saying so. The job of a worker that died is free again once its claim lapses, 30 s after `timeout`, and one that was started `tries` times without ever ending is given up on rather than run again.
 
@@ -1300,7 +1301,7 @@ Differences from LPHP:
 - The data is encrypted, where LPHP signs it.
 - The queue is a property of the job's type, not an argument of `push`.
 - The `jobs` table is made whichever store is set.
-- Not built: backoff jitter and a memory limit for workers. `system:systemd:install` writes and starts the worker units (see [System](#system)).
+- `system:systemd:install` writes and starts the worker units (see [System](#system)); a worker exits after 1000 jobs, an hour or 256 MB, and systemd starts it again.
 
 ### Scheduler
 
@@ -1358,13 +1359,12 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 |---|---|
 | Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, encrypted cookies, request size rules per route, `security:check`. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
-| Migrations | `--pretend` for seeders |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges, request id headers |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Mail | `sendmail`, transports for provider APIs, inline images |
 | HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; sending webhooks with retries |
-| Queue | `file` and `memory` stores, backoff jitter, a worker memory limit |
+| Queue | `file` and `memory` stores; a memory limit on systems other than Linux |
 | Scheduler | Conditions on a task (`when`), keeping what a task printed, `file` and `redis` lock stores, `--dry-run` |
 | Storage | An S3 driver, streaming a file in or out, signed temporary URLs (a disk's own; routes have `SignedUrls`), `storage:*` commands, serving a disk |
 | Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |

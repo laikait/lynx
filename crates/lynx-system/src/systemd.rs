@@ -15,6 +15,8 @@ pub const RUNTIME_DIRECTORY: &str = "/run/systemd/system";
 /// What a worker does before it exits for systemd to start it again.
 pub const MAX_JOBS: u32 = 1000;
 pub const MAX_TIME: u32 = 3600;
+/// In MB of resident memory, checked between jobs.
+pub const MAX_MEMORY: u32 = 256;
 
 static PREFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$").expect("a valid pattern"));
@@ -171,6 +173,7 @@ impl SystemdUnits {
             "--queue=%i",
             &format!("--max-jobs={MAX_JOBS}"),
             &format!("--max-time={MAX_TIME}"),
+            &format!("--memory={MAX_MEMORY}"),
         ])?;
         let mut service = self.account();
         service.extend([

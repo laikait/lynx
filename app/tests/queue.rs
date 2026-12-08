@@ -210,7 +210,28 @@ async fn a_worker_stops_when_told_or_when_it_has_done_enough() {
     let waited = tokio::time::timeout(Duration::from_secs(10), queue.work(&options, stop));
     assert_eq!(waited.await.unwrap().unwrap(), done(0));
 
-    assert_eq!(said(&booted), ["one", "two", "three"]);
+    // Over its memory limit it stops between jobs; without a way to read it, it does not start.
+    queue.push(&ctx, &Say("four".to_owned())).await.unwrap();
+    let heavy = WorkOptions {
+        max_memory: 100,
+        memory: || Some(200),
+        until_empty: true,
+        ..WorkOptions::default()
+    };
+    let worked = queue.work(&heavy, std::future::pending()).await.unwrap();
+    assert!(worked.over_memory && worked.done == 0, "{worked:?}");
+    let blind = WorkOptions {
+        memory: || None,
+        ..heavy.clone()
+    };
+    assert!(queue.work(&blind, std::future::pending()).await.is_err());
+    let light = WorkOptions {
+        memory: || Some(50),
+        ..heavy
+    };
+    assert_eq!(queue.work(&light, std::future::pending()).await.unwrap(), done(1));
+
+    assert_eq!(said(&booted), ["one", "two", "three", "four"]);
 }
 
 #[tokio::test]

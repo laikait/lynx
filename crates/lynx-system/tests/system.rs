@@ -663,7 +663,7 @@ async fn systemd_units_are_generated_and_owned() {
     assert!(worker.contains(&format!("WorkingDirectory=\"{base}\"\n")), "{worker}");
     assert!(
         worker.contains(&format!(
-            "ExecStart=\"{base}/bin/50%%\" queue:work --queue=%i --max-jobs=1000 --max-time=3600\n"
+            "ExecStart=\"{base}/bin/50%%\" queue:work --queue=%i --max-jobs=1000 --max-time=3600 --memory=256\n"
         )),
         "{worker}"
     );

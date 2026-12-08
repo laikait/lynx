@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use lynx_core::{BoxFuture, Error, Result};
-use lynx_database::{Database, Dialect, Executor, Query, Tables, Transaction, Value};
+use lynx_database::{Database, Dialect, Executor, Query, Sent, Tables, Transaction, Value};
 
 const TABLE: &str = "migrations";
 
@@ -226,6 +226,31 @@ pub async fn seed(database: &Database, seeders: &[Owned<Seeder>], module: Option
     Ok(ran)
 }
 
+/// What each seeder would send, by running them all in one transaction that is
+/// then rolled back, so that a later seeder sees what an earlier one wrote. The
+/// statements really run: a sequence or auto-increment still moves on, and a
+/// statement that commits by itself (DDL on MySQL) is not undone.
+pub async fn seed_pretend(
+    database: &Database,
+    seeders: &[Owned<Seeder>],
+    module: Option<&str>,
+) -> Result<Vec<(String, Vec<Sent>)>> {
+    let mut sent = Vec::new();
+    let mut transaction = database.begin().await?;
+    transaction.record();
+    for seeder in seeders.iter().filter(|s| module.is_none_or(|m| s.module == m)) {
+        let outcome = (seeder.item)(&mut transaction).await;
+        let statements = transaction.take_log();
+        if let Err(e) = outcome {
+            transaction.rollback().await?;
+            return Err(Error::internal(format!("seeder {} failed: {e}", seeder.id())));
+        }
+        sent.push((seeder.id(), statements));
+    }
+    transaction.rollback().await?;
+    Ok(sent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +314,78 @@ mod tests {
             .await
             .unwrap();
         assert!(tables.is_empty());
+    }
+
+    fn first(t: &mut Transaction) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            Query::table("notes").insert(t, vec![("title", "first".into())]).await?;
+            Ok(())
+        })
+    }
+
+    // Sees what `first` wrote, as it would in a real run.
+    fn second(t: &mut Transaction) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let rows = t.fetch("SELECT COUNT(*) AS n FROM notes", Vec::new()).await?;
+            let title = format!("after {}", rows[0].int("n")?);
+            Query::table("notes").insert(t, vec![("title", title.into())]).await?;
+            Ok(())
+        })
+    }
+
+    fn failing(t: &mut Transaction) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            t.execute("INSERT INTO nowhere (x) VALUES (1)", Vec::new()).await?;
+            Ok(())
+        })
+    }
+
+    fn seeder(name: &'static str, item: Seeder) -> Owned<Seeder> {
+        Owned {
+            module: "Notes",
+            name,
+            item,
+        }
+    }
+
+    async fn count(database: &Database) -> i64 {
+        let mut database = database.clone();
+        let rows = database
+            .fetch("SELECT COUNT(*) AS n FROM notes", Vec::new())
+            .await
+            .unwrap();
+        rows[0].int("n").unwrap()
+    }
+
+    #[tokio::test]
+    async fn pretending_to_seed_shows_each_seeders_statements_and_keeps_nothing() {
+        let database = Database::open("sqlite::memory:", 1).unwrap();
+        Migrator::new(database.clone(), &[notes()]).migrate().await.unwrap();
+        let seeders = [seeder("first", first), seeder("second", second)];
+
+        let sent = seed_pretend(&database, &seeders, None).await.unwrap();
+
+        assert_eq!(count(&database).await, 0);
+        let ids: Vec<&str> = sent.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["Notes:first", "Notes:second"]);
+        assert_eq!(sent[0].1.len(), 1);
+        assert!(sent[0].1[0].sql.starts_with("INSERT INTO"), "{:?}", sent[0].1);
+        assert_eq!(sent[0].1[0].bindings, [Value::from("first")]);
+        assert_eq!(sent[1].1[1].bindings, [Value::from("after 1")]);
+
+        let only = seed_pretend(&database, &seeders, Some("Other")).await.unwrap();
+        assert!(only.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failing_seeder_stops_the_pretence_and_keeps_nothing() {
+        let database = Database::open("sqlite::memory:", 1).unwrap();
+        Migrator::new(database.clone(), &[notes()]).migrate().await.unwrap();
+        let seeders = [seeder("first", first), seeder("failing", failing)];
+
+        let error = seed_pretend(&database, &seeders, None).await.unwrap_err().to_string();
+
+        assert!(error.contains("seeder Notes:failing failed"), "{error}");
+        assert_eq!(count(&database).await, 0);
     }
 }

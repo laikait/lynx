@@ -130,6 +130,7 @@ impl Database {
         Ok(Transaction {
             inner: self.driver.begin().await?,
             cipher: self.cipher.clone(),
+            log: None,
         })
     }
 }
@@ -164,9 +165,36 @@ impl Executor for Database {
 pub struct Transaction {
     inner: Box<dyn DriverTransaction>,
     cipher: Option<Arc<dyn Cipher>>,
+    log: Option<Vec<Sent>>,
+}
+
+/// A statement a recording transaction sent, with its values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sent {
+    pub sql: String,
+    pub bindings: Vec<Value>,
 }
 
 impl Transaction {
+    /// Keeps every statement sent from now on, for [`Transaction::take_log`].
+    pub fn record(&mut self) {
+        self.log.get_or_insert_with(Vec::new);
+    }
+
+    /// What was sent since [`Transaction::record`] or the last call, in order.
+    pub fn take_log(&mut self) -> Vec<Sent> {
+        self.log.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    fn note(&mut self, sql: &str, bindings: &[Value]) {
+        if let Some(log) = &mut self.log {
+            log.push(Sent {
+                sql: sql.to_owned(),
+                bindings: bindings.to_vec(),
+            });
+        }
+    }
+
     pub async fn commit(self) -> Result<()> {
         self.inner.commit().await
     }
@@ -216,10 +244,9 @@ impl Transaction {
 
     async fn point(&mut self, statement: &str, name: &str) -> Result<()> {
         let name = self.inner.dialect().alias(name)?;
-        self.inner
-            .execute(&format!("{statement} {name}"), Vec::new())
-            .await
-            .map(|_| ())
+        let sql = format!("{statement} {name}");
+        self.note(&sql, &[]);
+        self.inner.execute(&sql, Vec::new()).await.map(|_| ())
     }
 }
 
@@ -229,14 +256,17 @@ impl Executor for Transaction {
     }
 
     fn fetch<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>> {
+        self.note(sql, &bindings);
         self.inner.fetch(sql, bindings)
     }
 
     fn execute<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>> {
+        self.note(sql, &bindings);
         self.inner.execute(sql, bindings)
     }
 
     fn insert<'a>(&'a mut self, sql: &'a str, bindings: Vec<Value>, key: &'a str) -> BoxFuture<'a, Result<i64>> {
+        self.note(sql, &bindings);
         self.inner.insert(sql, bindings, key)
     }
 

@@ -176,7 +176,7 @@ After=network.target
 User=lynx
 WorkingDirectory=/opt/lynx
 EnvironmentFile=/etc/lynx/env
-ExecStart=/opt/lynx/app queue:work
+ExecStart=/opt/lynx/app queue:work --max-jobs=1000 --max-time=3600 --memory=256
 Restart=always
 RestartSec=5
 
@@ -189,6 +189,8 @@ ReadWritePaths=/opt/lynx/system
 [Install]
 WantedBy=multi-user.target
 ```
+
+The worker exits after 1000 jobs, an hour, or once it holds more than 256 MB, and `Restart=always` starts a fresh one. `system:systemd:install` writes an equivalent unit for each queue.
 
 ```bash
 sudo systemctl daemon-reload

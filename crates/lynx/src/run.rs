@@ -17,7 +17,7 @@ use lynx_i18n::Translator;
 use lynx_idempotency::Keys as IdempotencyKeys;
 use lynx_log::{LogSettings, Logs, Record};
 use lynx_mail::{Mail, Mailer};
-use lynx_migration::{Migrator, seed};
+use lynx_migration::{Migrator, seed, seed_pretend};
 use lynx_module::{Booted, Engine};
 use lynx_queue::{Queue, WorkOptions};
 use lynx_schedule::{CommandRunner, ScheduleOutcome, ScheduleRun, Scheduler};
@@ -260,8 +260,24 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
             move |input: Input, db: Arc<Connections>, config: Arc<Config>| {
                 let seeders = seeders.clone();
                 async move {
+                    let database = database(&input, &db)?;
+                    // Nothing is kept, so it needs no --force in production.
+                    if input.flag("pretend") {
+                        let sent = seed_pretend(&database, &seeders, input.value("module")).await?;
+                        for (id, statements) in &sent {
+                            println!("{id}");
+                            for statement in statements {
+                                match statement.bindings.as_slice() {
+                                    [] => println!("  {};", statement.sql),
+                                    values => println!("  {};  -- {values:?}", statement.sql),
+                                }
+                            }
+                        }
+                        println!("{} seeder(s) ran and were rolled back. Nothing was kept.", sent.len());
+                        return Ok(());
+                    }
                     guard(&input, &config)?;
-                    for id in seed(&database(&input, &db)?, &seeders, input.value("module")).await? {
+                    for id in seed(&database, &seeders, input.value("module")).await? {
                         println!("seeded {id}");
                     }
                     Ok(())
@@ -271,6 +287,9 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
         .describe("Run every module's seeders.")
         .option("connection", None, None)
         .option("module", None, None)
+        .about("Only this module's seeders")
+        .flag("pretend", None)
+        .about("Run them in a transaction that is rolled back, and print what they sent")
         .flag("force", None);
 
     commands
@@ -777,6 +796,8 @@ fn queue_commands(commands: &mut Commands) -> Result<()> {
                 max_time: Duration::from_secs(number(&input, "max-time")?),
                 sleep: Duration::from_secs(number(&input, "sleep")?.max(1)),
                 until_empty: input.flag("until-empty"),
+                max_memory: number(&input, "memory")?.saturating_mul(1024 * 1024),
+                ..WorkOptions::default()
             };
             // Before the first job: a stop sent during it must be seen.
             let stop = stop_requested();
@@ -786,6 +807,9 @@ fn queue_commands(commands: &mut Commands) -> Result<()> {
                 "{} done, {} to be tried again, {} given up on",
                 worked.done, worked.retrying, worked.gave_up
             );
+            if worked.over_memory {
+                println!("stopped: over the memory limit of {} MB", input.required("memory")?);
+            }
             match worked.gave_up {
                 0 => Ok(()),
                 _ => Err(Error::internal("some jobs were given up on: see queue:failed")),
@@ -796,6 +820,9 @@ fn queue_commands(commands: &mut Commands) -> Result<()> {
         .option("max-jobs", None, Some("0"))
         .option("max-time", None, Some("0"))
         .option("sleep", None, Some("1"))
+        .about("Seconds to wait before looking again at an empty queue")
+        .option("memory", None, Some("0"))
+        .about("Stop between jobs past this many MB of resident memory (Linux; 0 is no limit)")
         .flag("until-empty", None);
 
     commands

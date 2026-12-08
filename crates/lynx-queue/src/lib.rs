@@ -71,6 +71,12 @@ pub struct WorkOptions {
     /// How long to wait before looking again at an empty queue.
     pub sleep: Duration,
     pub until_empty: bool,
+    /// Resident memory, in bytes, past which the worker stops between jobs, for
+    /// its supervisor to start it again. 0 is no limit.
+    pub max_memory: u64,
+    /// What reads the worker's resident memory. [`resident_memory`] unless a
+    /// test says otherwise.
+    pub memory: fn() -> Option<u64>,
 }
 
 impl Default for WorkOptions {
@@ -81,6 +87,8 @@ impl Default for WorkOptions {
             max_time: Duration::ZERO,
             sleep: Duration::from_secs(1),
             until_empty: false,
+            max_memory: 0,
+            memory: resident_memory,
         }
     }
 }
@@ -90,6 +98,17 @@ pub struct Worked {
     pub done: u64,
     pub retrying: u64,
     pub gave_up: u64,
+    /// It stopped because it used more memory than `max_memory`.
+    pub over_memory: bool,
+}
+
+/// This process's resident memory in bytes, where the system says: `VmRSS` in
+/// `/proc/self/status` on Linux. `None` elsewhere.
+pub fn resident_memory() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+    let kilobytes: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some(kilobytes.saturating_mul(1024))
 }
 
 /// What `config/queue.toml` says.
@@ -148,6 +167,23 @@ fn purpose(name: &str) -> String {
 fn backoff(attempt: u32) -> Duration {
     let seconds = FIRST_BACKOFF.saturating_mul(1 << attempt.saturating_sub(1).min(20));
     Duration::from_secs(seconds).min(LONGEST_BACKOFF)
+}
+
+// Between half the backoff and all of it, so that jobs which failed together,
+// when a service they call went down, do not all come back at the same moment.
+fn jittered(attempt: u32, random: u64) -> Duration {
+    let wait = backoff(attempt).as_millis() as u64;
+    let half = wait / 2;
+    Duration::from_millis(half + random % (wait - half + 1))
+}
+
+fn random() -> u64 {
+    let mut bytes = [0; 8];
+    // Without randomness the wait is the whole backoff, as before.
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => u64::from_le_bytes(bytes),
+        Err(_) => u64::MAX,
+    }
 }
 
 fn event(name: &str, queue: &str, id: Option<i64>, attempt: u32) -> JobEvent {
@@ -351,7 +387,7 @@ impl Queue {
             Err(error) => {
                 told.retrying = told.attempt < self.settings.tries;
                 let outcome = if told.retrying {
-                    store::release(&mut database, &job, backoff(told.attempt), &error).await?;
+                    store::release(&mut database, &job, jittered(told.attempt, random()), &error).await?;
                     tracing::warn!(job = %job.name, id = job.id, %error, "job failed, will be tried again");
                     Outcome::Retrying
                 } else {
@@ -401,6 +437,11 @@ impl Queue {
                 "queue.store is sync: jobs run where they are pushed, and none wait for a worker",
             ));
         }
+        if options.max_memory > 0 && (options.memory)().is_none() {
+            return Err(Error::internal(
+                "a memory limit needs the process's memory, which only Linux reports here",
+            ));
+        }
         let mut stop = std::pin::pin!(stop);
         let began = tokio::time::Instant::now();
         let mut worked = Worked::default();
@@ -409,6 +450,10 @@ impl Queue {
             let enough = (options.max_jobs > 0 && ran >= options.max_jobs)
                 || (!options.max_time.is_zero() && began.elapsed() >= options.max_time);
             if enough {
+                break;
+            }
+            if options.max_memory > 0 && (options.memory)().is_some_and(|used| used >= options.max_memory) {
+                worked.over_memory = true;
                 break;
             }
             tokio::select! {
@@ -463,5 +508,29 @@ mod tests {
             .into();
 
         assert_eq!(seconds, [5, 10, 20, 600, 600, 600]);
+    }
+
+    #[test]
+    fn the_wait_is_between_half_the_backoff_and_all_of_it() {
+        assert_eq!(jittered(1, 0), Duration::from_millis(2500));
+        assert_eq!(jittered(1, 2500), Duration::from_secs(5));
+        assert_eq!(jittered(1, 2501), Duration::from_millis(2500));
+        for _ in 0..200 {
+            let wait = jittered(3, random());
+            assert!(
+                wait >= Duration::from_secs(10) && wait <= Duration::from_secs(20),
+                "{wait:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resident_memory_is_read_where_the_system_says() {
+        let read = resident_memory();
+        if cfg!(target_os = "linux") {
+            assert!(read.is_some_and(|bytes| bytes > 0));
+        } else {
+            assert!(read.is_none());
+        }
     }
 }
