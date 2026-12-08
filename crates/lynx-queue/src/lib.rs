@@ -11,11 +11,13 @@ use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use lynx_core::{Cipher, Config, Error, HookKey, Hooks, RequestContext, Result, Services};
+use lynx_core::{Cipher, Config, CorrelationId, Error, HookKey, Hooks, RequestContext, Result, Services};
 use lynx_database::{Connections, Database, Executor};
+use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
 
 pub use job::{Handler, Job};
-pub use store::{Count, Failed, MIGRATION, MIGRATION_NAME};
+pub use store::{CORRELATION_MIGRATION, CORRELATION_MIGRATION_NAME, Count, Failed, MIGRATION, MIGRATION_NAME};
 
 use job::Run;
 use store::Claimed;
@@ -35,6 +37,29 @@ const FIRST_BACKOFF: u64 = 5;
 // How much longer than `queue.timeout` a claim lasts, so that a job is stopped
 // well before another worker may take it.
 const GRACE: Duration = Duration::from_secs(30);
+
+tokio::task_local! {
+    // The correlation of the job running here, for the jobs it queues: a job's
+    // handler is given its data and no context.
+    static RUNNING: CorrelationId;
+}
+
+/// The correlation a job queued now carries: the context's (a request's), else
+/// that of the job that is queuing it. `None` for work nothing traced, such as
+/// a command.
+fn correlation(ctx: &RequestContext) -> Option<CorrelationId> {
+    ctx.get::<CorrelationId>()
+        .map(|id| (*id).clone())
+        .or_else(|| RUNNING.try_with(Clone::clone).ok())
+}
+
+// `work`, with `correlation` as the one jobs it queues carry.
+async fn carrying<T>(correlation: Option<CorrelationId>, work: impl Future<Output = T>) -> T {
+    match correlation {
+        Some(correlation) => RUNNING.scope(correlation, work).await,
+        None => work.await,
+    }
+}
 
 /// What a hook is told. It does not carry the job's data.
 #[derive(Debug, Clone)]
@@ -291,7 +316,9 @@ impl Queue {
             Some(cipher) => cipher.seal(&data, &purpose(J::NAME))?,
             None => data,
         };
-        let id = store::insert(&mut self.database()?, J::QUEUE, J::NAME, data, delay).await?;
+        let correlation = correlation(ctx);
+        let correlation = correlation.as_ref().map(CorrelationId::as_str);
+        let id = store::insert(&mut self.database()?, J::QUEUE, J::NAME, data, delay, correlation).await?;
         self.announce(JOB_QUEUED, ctx, &event(J::NAME, J::QUEUE, Some(id), 0))
             .await;
         Ok(())
@@ -305,12 +332,18 @@ impl Queue {
     /// The transaction must be on the queue's connection (`queue.connection`, else
     /// the default one). Nothing can wait for a commit under `sync`, so this
     /// refuses there. `job.queued` is not announced: the job is not queued yet.
-    pub async fn push_in<J: Job>(&self, on: &mut dyn Executor, job: &J) -> Result<()> {
-        self.later_in(on, Duration::ZERO, job).await
+    pub async fn push_in<J: Job>(&self, ctx: &RequestContext, on: &mut dyn Executor, job: &J) -> Result<()> {
+        self.later_in(ctx, on, Duration::ZERO, job).await
     }
 
     /// [`Queue::push_in`], not before `delay` has passed after it commits.
-    pub async fn later_in<J: Job>(&self, on: &mut dyn Executor, delay: Duration, job: &J) -> Result<()> {
+    pub async fn later_in<J: Job>(
+        &self,
+        ctx: &RequestContext,
+        on: &mut dyn Executor,
+        delay: Duration,
+        job: &J,
+    ) -> Result<()> {
         self.accepted(job)?;
         if !self.settings.deferred {
             return Err(Error::internal(
@@ -323,7 +356,11 @@ impl Queue {
             Some(cipher) => cipher.seal(&data, &purpose(J::NAME))?,
             None => data,
         };
-        store::insert(on, J::QUEUE, J::NAME, data, delay).await.map(drop)
+        let correlation = correlation(ctx);
+        let correlation = correlation.as_ref().map(CorrelationId::as_str);
+        store::insert(on, J::QUEUE, J::NAME, data, delay, correlation)
+            .await
+            .map(drop)
     }
 
     // What is read back is what a worker would be given.
@@ -339,7 +376,7 @@ impl Queue {
         self.announce(JOB_QUEUED, ctx, &told).await;
         told.attempt = 1;
         self.announce(JOB_STARTED, ctx, &told).await;
-        let outcome = (registered.run)(data).await;
+        let outcome = carrying(correlation(ctx), (registered.run)(data)).await;
         match &outcome {
             Ok(()) => self.announce(JOB_FINISHED, ctx, &told).await,
             Err(error) => {
@@ -364,7 +401,28 @@ impl Queue {
         let Some(job) = store::claim(&mut database, queue, hold).await? else {
             return Ok(None);
         };
+        // A job queued by nothing traced starts a chain of its own.
+        let correlation = job
+            .correlation_id
+            .as_deref()
+            .and_then(CorrelationId::parse)
+            .unwrap_or_default();
+        let span = tracing::info_span!("job", job = %job.name, job_id = job.id, correlation_id = %correlation);
+        self.run_claimed(database, queue, job, correlation)
+            .instrument(span)
+            .await
+            .map(Some)
+    }
+
+    async fn run_claimed(
+        &self,
+        mut database: Database,
+        queue: &str,
+        job: Claimed,
+        correlation: CorrelationId,
+    ) -> Result<Outcome> {
         let ctx = RequestContext::new();
+        ctx.insert(correlation.clone());
         let started = u32::try_from(job.attempts).unwrap_or(u32::MAX);
         let mut told = event(&job.name, queue, Some(job.id), started.saturating_add(1));
 
@@ -374,25 +432,25 @@ impl Queue {
             Err(format!("it was started {started} times and never finished"))
         } else {
             self.announce(JOB_STARTED, &ctx, &told).await;
-            self.run_stored(&job).await
+            self.run_stored(&job, correlation).await
         };
 
         let outcome = match result {
             Ok(()) => {
                 store::delete(&mut database, &job).await?;
                 self.announce(JOB_FINISHED, &ctx, &told).await;
-                tracing::info!(job = %job.name, id = job.id, "job done");
+                tracing::info!("job done");
                 Outcome::Done
             }
             Err(error) => {
                 told.retrying = told.attempt < self.settings.tries;
                 let outcome = if told.retrying {
                     store::release(&mut database, &job, jittered(told.attempt, random()), &error).await?;
-                    tracing::warn!(job = %job.name, id = job.id, %error, "job failed, will be tried again");
+                    tracing::warn!(%error, "job failed, will be tried again");
                     Outcome::Retrying
                 } else {
                     store::fail(&mut database, &job, &error).await?;
-                    tracing::error!(job = %job.name, id = job.id, %error, "job given up on");
+                    tracing::error!(%error, "job given up on");
                     Outcome::GaveUp
                 };
                 told.error = Some(error);
@@ -400,12 +458,12 @@ impl Queue {
                 outcome
             }
         };
-        Ok(Some(outcome))
+        Ok(outcome)
     }
 
     // As a task of its own, so that a panic ends the job and not the worker, and
     // so that it can be stopped when its time is up.
-    async fn run_stored(&self, job: &Claimed) -> Result<(), String> {
+    async fn run_stored(&self, job: &Claimed, correlation: CorrelationId) -> Result<(), String> {
         let handlers = self.handlers.get();
         let Some(registered) = handlers.and_then(|handlers| handlers.get(job.name.as_str())) else {
             return Err("no module declares this job".to_owned());
@@ -417,7 +475,10 @@ impl Queue {
             None => job.payload.clone(),
         };
         let run = registered.run.clone();
-        let mut task = tokio::spawn(async move { run(data).await });
+        // The task logs where the worker does, in the job's span, and the jobs it
+        // queues carry its correlation.
+        let work = RUNNING.scope(correlation, async move { run(data).await });
+        let mut task = tokio::spawn(work.in_current_span().with_current_subscriber());
         match tokio::time::timeout(self.settings.timeout, &mut task).await {
             Ok(Ok(outcome)) => outcome.map_err(|e| e.to_string()),
             Ok(Err(_)) => Err("it panicked".to_owned()),

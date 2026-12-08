@@ -9,7 +9,11 @@ use lynx_routing::{Match, Route, Router};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tracing::Instrument;
 
-use crate::{Bearer, Cookies, REQUEST_ID_HEADER, Request, RequestId, Response, SecurityHeaders, TrustedProxies};
+use crate::request_id::sent;
+use crate::{
+    Bearer, CORRELATION_ID_HEADER, Cookies, CorrelationId, REQUEST_ID_HEADER, Request, RequestId, Response,
+    SecurityHeaders, TrustedProxies,
+};
 
 pub type Handler = Bound<Request, Result<Response>>;
 
@@ -168,8 +172,8 @@ impl HttpApp {
         self
     }
 
-    /// Whether an `X-Request-Id` sent by a trusted proxy is used as the
-    /// request's id. From anybody else it never is.
+    /// Whether an `X-Request-Id` and an `X-Correlation-Id` sent by a trusted
+    /// proxy are used. From anybody else they never are.
     pub fn trusting_request_ids(mut self, trust: bool) -> Self {
         self.trust_request_ids = trust;
         self
@@ -188,25 +192,39 @@ impl HttpApp {
     }
 
     // For the documents the server makes without a request reaching `handle`.
-    pub(crate) fn protected(&self, mut response: Response, id: &RequestId) -> Response {
+    pub(crate) fn protected(&self, mut response: Response, ids: &Ids) -> Response {
         self.headers.apply(&mut response.headers, false);
-        identified(&mut response, id);
+        ids.stamp(&mut response);
         response
     }
 
-    /// The request's id, left in its context: the one it already has, the one a
-    /// trusted proxy sent if that is allowed and usable, or a new one.
-    pub fn identify(&self, request: &Request) -> RequestId {
-        if let Some(id) = request.ctx.get::<RequestId>() {
-            return (*id).clone();
+    /// The request's ids, left in its context: those it already has, those a
+    /// trusted proxy sent if that is allowed and they are usable, or new ones.
+    /// A correlation id not sent is the request's own id.
+    pub fn identify(&self, request: &Request) -> Ids {
+        let ctx = &request.ctx;
+        if let (Some(request), Some(correlation)) = (ctx.get::<RequestId>(), ctx.get::<CorrelationId>()) {
+            return Ids {
+                request: (*request).clone(),
+                correlation: (*correlation).clone(),
+            };
         }
         let from_proxy = self.trust_request_ids && request.peer.is_some_and(|peer| self.proxies.trusts(peer));
+        let headers = &request.headers;
         let id = from_proxy
-            .then(|| RequestId::sent(&request.headers))
+            .then(|| sent(headers, REQUEST_ID_HEADER, RequestId::parse))
             .flatten()
             .unwrap_or_default();
-        request.ctx.insert(id.clone());
-        id
+        let correlation = from_proxy
+            .then(|| sent(headers, CORRELATION_ID_HEADER, CorrelationId::parse))
+            .flatten()
+            .unwrap_or_else(|| CorrelationId::from(&id));
+        ctx.insert(id.clone());
+        ctx.insert(correlation.clone());
+        Ids {
+            request: id,
+            correlation,
+        }
     }
 
     pub fn router(&self) -> &Router<Handler> {
@@ -217,10 +235,10 @@ impl HttpApp {
     /// Whatever is logged while it runs carries the request's id, and so does
     /// the response.
     pub async fn handle(&self, request: Request) -> Response {
-        let id = self.identify(&request);
-        let span = tracing::info_span!("request", request_id = %id);
+        let ids = self.identify(&request);
+        let span = tracing::info_span!("request", request_id = %ids.request, correlation_id = %ids.correlation);
         let mut response = self.answer(request).instrument(span).await;
-        identified(&mut response, &id);
+        ids.stamp(&mut response);
         response
     }
 
@@ -417,9 +435,32 @@ impl HttpApp {
     }
 }
 
-fn identified(response: &mut Response, id: &RequestId) {
-    if let Ok(value) = HeaderValue::from_str(id.as_str()) {
-        response.headers.insert(REQUEST_ID_HEADER, value);
+/// The ids of one request, as [`HttpApp::identify`] settles them.
+#[derive(Debug, Clone)]
+pub struct Ids {
+    pub request: RequestId,
+    pub correlation: CorrelationId,
+}
+
+impl Ids {
+    // For a request that never reached the pipeline.
+    pub(crate) fn new() -> Self {
+        let request = RequestId::new();
+        let correlation = CorrelationId::from(&request);
+        Self { request, correlation }
+    }
+
+    // `X-Request-Id` always; `X-Correlation-Id` when it says something more.
+    fn stamp(&self, response: &mut Response) {
+        let headers = &mut response.headers;
+        if let Ok(value) = HeaderValue::from_str(self.request.as_str()) {
+            headers.insert(REQUEST_ID_HEADER, value);
+        }
+        if self.correlation.as_str() != self.request.as_str()
+            && let Ok(value) = HeaderValue::from_str(self.correlation.as_str())
+        {
+            headers.insert(CORRELATION_ID_HEADER, value);
+        }
     }
 }
 

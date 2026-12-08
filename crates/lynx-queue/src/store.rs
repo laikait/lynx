@@ -33,6 +33,17 @@ pub const MIGRATION: Migration = Migration::new(|tables| {
 })
 .reversible(|tables| tables.drop(TABLE));
 
+pub const CORRELATION_MIGRATION_NAME: &str = "2026_12_08_000000_add_correlation_to_jobs";
+
+/// The correlation id of the work that queued a job, so that what the job logs
+/// can be found with what caused it.
+pub const CORRELATION_MIGRATION: Migration = Migration::new(|tables| {
+    tables.alter(TABLE, |t| {
+        t.string("correlation_id").nullable();
+    });
+})
+.reversible(|tables| tables.alter(TABLE, |t| t.drop_column("correlation_id")));
+
 /// How many jobs a queue holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Count {
@@ -53,6 +64,8 @@ pub struct Failed {
     /// Seconds since 1970.
     pub failed_at: i64,
     pub error: Option<String>,
+    /// The correlation id of the work that queued it.
+    pub correlation_id: Option<String>,
 }
 
 // A job a worker has made its own.
@@ -63,6 +76,7 @@ pub(crate) struct Claimed {
     pub payload: String,
     /// How often it had been started before this.
     pub attempts: i64,
+    pub correlation_id: Option<String>,
     #[serde(skip)]
     pub reservation: String,
 }
@@ -90,8 +104,10 @@ pub(crate) async fn insert(
     name: &str,
     payload: String,
     delay: Duration,
+    correlation: Option<&str>,
 ) -> Result<i64> {
     let row = vec![
+        ("correlation_id", correlation.map_or(Value::Null, Into::into)),
         ("queue", queue.into()),
         ("name", name.into()),
         ("payload", payload.into()),
@@ -116,7 +132,7 @@ pub(crate) async fn claim(database: &mut Database, queue: &str, hold: Duration) 
     loop {
         let now = now();
         let due = Query::table(TABLE)
-            .select(&["id", "name", "payload", "attempts"])
+            .select(&["id", "name", "payload", "attempts", "correlation_id"])
             .filter("queue", "=", queue)
             .filter("available_at", "<=", now);
         let candidates: Vec<Claimed> = free(due, now)
@@ -207,7 +223,15 @@ pub(crate) async fn counts(database: &mut Database) -> Result<Vec<Count>> {
 
 pub(crate) async fn failed(database: &mut Database, limit: u64) -> Result<Vec<Failed>> {
     Query::table(TABLE)
-        .select(&["id", "queue", "name", "attempts", "failed_at", "error"])
+        .select(&[
+            "id",
+            "queue",
+            "name",
+            "attempts",
+            "failed_at",
+            "error",
+            "correlation_id",
+        ])
         .filter_not_null("failed_at")
         .order_by_desc("failed_at")
         .order_by_desc("id")

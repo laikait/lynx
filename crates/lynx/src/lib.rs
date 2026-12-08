@@ -15,8 +15,8 @@ pub use lynx_cache::{Cache, CacheSettings, DatabaseStore, Lock, MemoryStore, Nul
 pub use lynx_client::{Client, ClientSent, Fake, HTTP_SENT, Pending, Recorded, Reply, Response as ClientResponse};
 pub use lynx_console::{Command, Input};
 pub use lynx_core::{
-    BoxFuture, Cipher, Config, Error, Filters, HookKey, Hooks, Inject, Invalid, RequestContext, Result, ServiceBuilder,
-    Services,
+    BoxFuture, Cipher, Config, CorrelationId, Error, Filters, HookKey, Hooks, Inject, Invalid, RequestContext, Result,
+    ServiceBuilder, Services,
 };
 pub use lynx_database::{
     Aggregate, Conditions, Connections, CursorPage, Database, Dialect, Executor, ForeignAction, ForeignKey, JoinClause,
@@ -25,9 +25,9 @@ pub use lynx_database::{
 };
 pub use lynx_feature::{FEATURE_ACTIVE, Feature, Features, Flag, Flags};
 pub use lynx_http::{
-    BasePath, Bearer, Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp, PageRequest,
-    REQUEST_FAILED, REQUEST_ID_HEADER, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request, RequestId,
-    RequestInfo, Response, SameSite, ServerOptions, UploadedFile, serve,
+    BasePath, Bearer, CORRELATION_ID_HEADER, Cookie, Cookies, DISPATCH_AFTER, DISPATCH_BEFORE, ERROR_RESPONSE, HttpApp,
+    PageRequest, REQUEST_FAILED, REQUEST_ID_HEADER, REQUEST_RECEIVED, RESPONSE_INSTANCE, ROUTE_MATCHED, Request,
+    RequestId, RequestInfo, Response, SameSite, ServerOptions, UploadedFile, serve,
 };
 pub use lynx_http::{Begun, Idempotency};
 pub use lynx_i18n::{Comparison, Locale, Translator, canonical as language_tag};

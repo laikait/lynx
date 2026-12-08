@@ -527,7 +527,7 @@ impl Transfers {
         let job = RunTransfer { id: id.to_owned() };
         if self.queue.deferred() {
             // Queued with the transfer's row, or not at all.
-            self.queue.push_in(&mut tx, &job).await?;
+            self.queue.push_in(ctx, &mut tx, &job).await?;
             tx.commit().await
         } else {
             tx.commit().await?;

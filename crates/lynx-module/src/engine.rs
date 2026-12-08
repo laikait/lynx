@@ -211,6 +211,11 @@ impl Engine {
             },
             Owned {
                 module: ENGINE,
+                name: lynx_queue::CORRELATION_MIGRATION_NAME,
+                item: lynx_queue::CORRELATION_MIGRATION,
+            },
+            Owned {
+                module: ENGINE,
                 name: lynx_idempotency::MIGRATION_NAME,
                 item: lynx_idempotency::MIGRATION,
             },

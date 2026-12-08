@@ -970,297 +970,18 @@ Fields of the `tracing` spans an event is inside are written with it, outermost 
 
 Query timing and profiling are not part of this.
 
-### Request ids
+### Request and correlation ids
 
 Every request has an id, `RequestId` in its context (`request.ctx.get::<RequestId>()`). It is sent back in the `X-Request-Id` header of every response, errors, timeouts and refused bodies included. Every log line written while the request is handled carries it as `request_id`, because the pipeline runs the request inside a `request` span. A user can quote it to support, and it finds the lines that belong to that request.
 
+A request also has a `CorrelationId`, which the work it causes shares: the jobs it queues, and the jobs those queue. Its log lines carry it as `correlation_id`, as do the lines of every job in the chain, so one value finds "what did that request lead to", even an hour later on another machine. A request's correlation id is its own request id unless a trusted proxy sent one.
+
 - **Made here:** 24 hex characters. The first 8 are the time in seconds, so ids sort roughly by when they were made, and the rest are random. LPHP makes them the same way.
-- **From a proxy:** with `http.trust_request_ids = true`, an `X-Request-Id` sent by a proxy in `http.trusted_proxies` is used instead, so a load balancer's log and this one agree. From anybody else, or when the setting is off (the default), the header is ignored, because a client should not choose the id its own requests are logged under. An id from outside must be 8 to 128 letters, digits and `. _ : -`, beginning with a letter or digit, and must come alone; otherwise a new one is made. Turning the setting on with no trusted proxies stops the boot.
-- **Where it does not reach:** work a handler starts with `tokio::spawn`, unless it is `.in_current_span()`, and queued jobs and commands, which run apart from any request.
-- **Differences from LPHP:** LPHP believes an incoming id from any client when `observability.trust_incoming_ids` is on; LYNX only from a trusted proxy. There is no `X-Correlation-Id`, and queued jobs do not carry the id of the request that queued them.
-
-### Signed URLs
-
-A link that carries proof it was made here: an unsubscribe link, a download that works for ten minutes. A route asks for it with `.signed()`; `SignedUrls` (take `Arc<SignedUrls>`) makes the links.
-
-```rust
-r.get("/unsubscribe/{id}", unsubscribe).name("unsubscribe").signed();
-
-let link = signed.to(&urls, "unsubscribe", &[("id", "7")], Some(Duration::from_secs(7 * 86400)))?;
-// /unsubscribe/7?expires=1760000000&signature=...
-let in_mail = signed.full(&urls, "unsubscribe", &[("id", "7")], None)?;   // needs app.url
-```
-
-`sign(url, expires_at)` and `sign_for(url, lifetime)` do the same for a path of your own.
-
-- **What is signed:** the path and every query parameter, sorted and in one spelling, under a purpose of their own (so a CSRF token is never valid as a link). A changed value, an added or removed parameter or a stretched `expires` is a 403, as is a missing, malformed or doubled `signature`. The scheme, the host and the base path are not signed, so a link survives a proxy or CDN in front, and a proxy that strips or keeps the prefix does not matter.
-- **Expiry:** `expires` is Unix seconds, signed with the rest. Past it the link is a 410. Without a lifetime a link works for ever.
-- **Key:** `security.key`, with `security.previous_keys` still accepted for checking, so a key can be replaced without breaking mailed links. Without a key `sign` fails, and a `.signed()` route stops the boot.
-- **Order:** the check comes before CSRF, after a route's rate limit. A signed route that changes something still wants its CSRF token; a signature proves where a link came from, not that the person who followed it meant to.
-- **A link is a bearer credential:** anybody who has it can use it until it expires, and it is in browser history, logs and `Referer`. Keep lifetimes short, and let the handler check anything that matters (that the account still exists, that the download is still allowed). `route:list` marks a signed route.
-- **Not built:** a link that works once (that needs a place to remember it), and a template function: make the link in Rust and pass it to the template.
-
-### Translations
-
-`lynx-i18n` follows LPHP's localization, with TOML files in place of PHP arrays. The application's messages are `lang/<tag>.toml`, and a module's are `Lang/<tag>.toml` in its folder, embedded like its templates. **The files are the list of languages**: `lang/de.toml` is what makes `de` available, and there is no list to keep in step. A file is named by its canonical tag (`en`, `pt-BR`, `zh-Hant`, `es-419`); `pt_BR.toml` or `EN.toml` stops the boot rather than being skipped. Files are read once, when the application starts, so an edit shows after a restart (LPHP read them on each request).
-
-```toml
-updated = "Updated"
-greeting = "Hello, :name"
-
-[cart]                         # a table whose keys are all plural forms is one message
-"=0" = "Your cart is empty"
-one = ":count item in your cart"
-other = ":count items in your cart"
-
-[billing]                      # any other table is a group: billing.paid
-paid = "Paid"
-```
-
-- **In a template:** `{{ "updated"|local }}`, `{{ "greeting"|local(name=user.name) }}` or the function `local("cart", count=cart.size)`. The result is text and is escaped like any other value, so a parameter holding `<script>` prints as `&lt;script&gt;`, and so does HTML written into a message: there is no way to mark a message as trusted HTML. The page's language is the variable `locale` (`<html lang="{{ locale }}">`); a handler that passes its own `locale` replaces it, and then `local` reads that.
-- **In Rust:** take `Arc<Translator>`: `translator.get_for(&request.ctx, "greeting", &[("name", name)])`, or `get(locale, key, params)` for a language you chose, as for a mail in the recipient's. `has`, `available`, `default_locale`. A command or a job has no request and gets the default language.
-- **Placeholders** are `:name`, replaced in one pass: a value holding `:other` is not read again, a `:name` without a parameter stays as written, and `12:30` is not a placeholder.
-- **Plurals:** a `count` parameter chooses the form by the language's own CLDR rules (`zero`, `one`, `two`, `few`, `many`, `other`; Russian has `few` and `many`, Bengali counts 0 as `one`). `"=0"`, `"=1"` match exactly and are tried first. `other` is required, and is used when there is no count or it is not a whole number. A language the rules do not know reads as English does. A message found in the fallback language is pluralised by *that* language's rules.
-- **Modules:** a module's key is prefixed with its name, `Notes.title`, so no two modules collide and a removed one takes its keys with it. The application's `lang/en.toml` may change one by writing `[Notes]` and the key: it is read after the modules'.
-- **A missing key** is looked up in the language, then each less specific form of it (`bn-BD`, `bn`), then the default language, and if all miss the key is shown, so that it is visible on the page. It is logged at `debug` on the channel `i18n`.
-
-**Which language a request has**, the first that names one there is a file for: the `language` cookie (the visitor chose), then the visitor's country, then `Accept-Language` in its order of preference (at most 1 KiB and 20 entries are read), then `localization.locale`, then `en`, then the first file. Each is tried from the most to the least specific form, and a value that is not a language tag at all (`../../config`) is skipped. With one language nothing is chosen and nothing is done. The country is the value of the header `localization.country_header` names (`CF-IPCountry`), **read only when the request came from a proxy in `http.trusted_proxies`** (anybody else could write their own), mapped to a language by `[countries]` in `config/localization.toml`, the application's policy for visitors from each country: a visitor in Bangladesh whose browser is in English sees Bengali until they choose otherwise. `Translator::remember("bn")` makes the cookie, and a 400 for a language there is not a file for, so a form's value can be passed to it as it is:
-
-```rust
-r.post("/language", |request: Request, translator: Arc<Translator>| async move {
-    let cookie = translator.remember(&request.input("locale").unwrap_or_default())?;
-    Response::redirect("/")?.with_cookie(&cookie)
-});
-```
-
-The framework renders no language picker.
-
-**Caches:** a response whose page was made with the visitor's language says `Vary: cookie, accept-language` (and the country header, when one is set), so that a CDN keeps one copy of it for each. Every page rendered by a template counts, since each is given `locale`; a response that rendered no template does not. A country that is found some other way, such as from an address, has no header to name, so do not put a shared page cache in front of pages localized that way.
-
-`lang:list` shows the languages and how many messages each has; `lang:check` lists what each language lacks that the default has, what it has that the default does not, and placeholders that differ (a `:name` dropped or invented), and exits with an error if there is any.
-
-Not built: a MaxMind database as a country source (the header is the only one), a `CountryResolver` to replace it, a language subdirectory such as `lang/admin/`, `setLocale` that is not per call (pass the language to `get`), numbers and dates in a locale's format, translations kept in the database, and right-to-left handling.
-
-### Audit history and the webhook inbox
-
-Two more tools for changes that take several steps, as in LPHP.
-
-**Audit history.** `audit.record(&mut tx, AuditChange::new(actor, action, entity, entity_id).before(json).after(json))` writes who changed what as a row of the caller's transaction, so the entry exists if the change commits and not if it rolls back. It takes a `Transaction`, so it cannot be called outside one. `before` and `after` are JSON and default to `null`: leave out `before` when the change created the record and `after` when it deleted it. Fields whose names look like secrets (`password`, `token`, `card_number`, and `logging.redact` names more) are stored as `[redacted]`, long text is cut and nesting is limited, by the same rules as the log. `audit.history(db, entity, id, limit)` returns the latest entries, newest first, at most 1000. If record ids are per tenant, put the tenant in `entity`.
-
-**Webhook inbox.** `Webhooks::receive` remembers deliveries in the cache, which can lose them. `inbox.accept(&ctx, &delivery, &job)` takes a delivery from `Webhooks::verify` and, in one transaction, claims its key in `webhook_inbox` and writes the job to the queue (`push_in`). It returns `true` for a new delivery and `false` for a duplicate, which should be answered 200. A crash leaves neither a claim without a job nor a job without a claim. Under the `sync` queue the claim is committed, the job runs, and if it fails the claim is let go so the sender's retry is a new delivery. Old rows can be deleted by age (`received_at`) once the sender has stopped retrying.
-
-`Transaction::insert_unique(table, row)` is the building block: it inserts behind a savepoint and returns `false` for a duplicate key, leaving the transaction usable (PostgreSQL otherwise refuses every statement after a failed one).
-
-### MCP
-
-The Model Context Protocol is how an AI client (a desktop assistant, an editor, an agent) asks the application to do something. A module offers tools to call, resources to read and prompts to fill in, as it declares routes:
-
-```rust
-m.capability("invoice.read", "See invoices.");
-let number = Schema::new().field(Field::string("number").pattern("INV-[0-9]{1,6}", "an invoice number"));
-m.mcp_tool(
-    McpTool::new("invoice.find", "Find an invoice by its number.", number, |call: ToolCall, invoices: Arc<Invoices>| async move {
-        match invoices.find(call.arguments["number"].as_str().unwrap_or_default(), &call.identity).await? {
-            Some(i) => Ok(ToolReply::structured(json!({ "number": i.number, "total": i.total }), "Found it.")),
-            None => Ok(ToolReply::error("No invoice has that number.")),
-        }
-    })
-    .permission("invoice.read"),
-);
-m.mcp_resource(McpResource::new("invoice://{number}", "One invoice.", read_invoice).permission("invoice.read"));
-m.mcp_prompt(McpPrompt::new("invoice.chase", "Draft a reminder.", vec![PromptArgument::new("number", "The invoice number.", true)], chase));
-```
-
-MCP holds no business logic and offers nothing a module did not name: no generic query, no files, no shell. A handler takes its call, then services as `Arc<Service>`, like a route.
-
-- **Names.** A tool or prompt is `a-z`, digits, `.`, `_`, `-`, starting with a letter, at most 128 characters. A resource is an absolute URI (`status://app`), or a template whose placeholders are whole segments (`invoice://{number}`). A placeholder is percent-decoded and refused if it holds a `/` or a control character, but it is still the client's text: look it up, never use it as a path. A name declared twice, a bad name, or a permission no module declares stops the boot and names the module.
-- **Permissions.** A capability may name an auth capability, granted through roles. A caller without it cannot tell the capability exists: it is not listed, and using it answers exactly as an unknown name would. The refusal is logged as a warning on the `mcp` target. Guests get nothing unless `mcp.allow_guests`, and then only what names no permission. The permission is the first check, not the only one: pass `call.identity` to your service to check the record itself.
-- **Tool input** is checked with the tool's `Schema` (listed as its `inputSchema`, with `additionalProperties: false`). A key the schema does not name is refused, and so is anything over 256 KiB. Problems come back as invalid params with up to ten `{path, message}` entries, never echoing a value. An `Error::Invalid` from the handler is reported the same way; any other error is logged and the client is told only "The tool failed."
-- **Answers.** `ToolReply::text`, `::structured(data, summary)` (build the value you mean to send) and `::error(text)` for a failure the model may work around. `McpContent::text`, `::json` and `::blob` for a resource; `Error::not_found()` is "Resource not found." `PromptReply::new(vec![PromptMessage::user(..)])` for a prompt, whose arguments are text: an unknown one or a missing required one is refused before the handler runs.
-- **Logging.** Calls, reads and prompts are logged at info on the `mcp` target with the transport, caller id, capability, module and time. Arguments, results and contents never are.
-
-**STDIO.** `mcp:stdio --user=ada` (a login, then an id; without it, a guest) serves one client over the pipe: one message per line in, one answer per line out, until stdin closes. The session is that user for its whole life, chosen by whoever may run the console. A line over 1 MiB is skipped whole and answered as an invalid request. Keep stdout for protocol messages only: a handler that prints to it breaks the client. `mcp.stdio = false` turns it off.
-
-**HTTP.** With `mcp.http = true`, `POST mcp.path` (`/mcp`) takes one JSON-RPC message per request and answers it (200), or accepts a notification (202). It is stateless: no session id, no event stream. It is a route without the CSRF check, so the session cookie identifies nobody: only a bearer token from the application's token provider does. No token, or a refused one, is a 401 with `WWW-Authenticate: Bearer realm="mcp"` (a refused token is never taken for a guest). An `Origin` that is not `app.url`'s (or, without `app.url`, the `Host`) is a 403, which stops another site and DNS rebinding. A body that is not `application/json` is a 415, an `Accept` without JSON a 406, an `MCP-Protocol-Version` this server does not speak a 400. Supported versions are 2025-06-18, 2025-03-26 and 2024-11-05.
-
-**Settings.** `mcp.enabled` (true) switches all of it; `mcp.name` and `mcp.version` are what `initialize` reports; `mcp.stdio` (true), `mcp.http` (false), `mcp.path` (`/mcp`) and `mcp.allow_guests` (false). `mcp:list` shows every capability, its module and what a caller needs. `modules/Notes` has an example of each kind: `notes.latest` for anyone signed in, `notes.add` behind `notes.write`, and the `note://{id}` resource. Not built: hooks and filters around calls, batches, paging of lists, and subscriptions.
-
-### OpenAPI
-
-The API is described as an OpenAPI 3.1 document, built once at boot from what the routes declare. A route is listed only if it says so with `.document(Operation)`, so a page or a login form never appears by accident:
-
-```rust
-r.get("/customers/{id}", show)
-    .name("customers.show")
-    .auth()
-    .document(
-        Operation::new()
-            .summary("One customer")
-            .path(Schema::new().field(Field::int("id").described("The customer id.")))
-            .respond(200, ApiResponse::new("The customer").item(customer()))
-            .respond(404, ApiResponse::new("No such customer")),
-    );
-```
-
-An operation can set `summary`, `description`, `tag` (default: the module), `operation_id` (default: the route name with `_` for `.`), `path`, `query`, `headers`, `body`, `body_type`, `respond(status, ..)`, `respond_otherwise`, `secured` and `deprecated`. A response's body is `.json(schema)`, `.list(schema)`, `.item(schema)` (`{"data": ..}`) or `.collection(schema)` (`{"data": [..], "meta": {..}}`). A path parameter nobody described is a string with the route's `constrain` pattern.
-
-The framework adds what its guards answer before a handler runs, in the error document's shape (`status`, `title`, `message`, `fields`): a 401 and bearer security for a route with `auth` or `can`, a 403 for `can`, a 429 for `rate_limit`. A response you declare yourself wins. `/reports/{year?}` is listed as two paths, because OpenAPI has no optional segment.
-
-Schemas become JSON Schema: types, lengths, ranges, `enum`, `default`, nullable, nesting and `described` words. A `check` closure cannot be handed on, so its expectation is added to the field's description ("Must be kind."). A `pattern` is passed on, anchored, only when a JavaScript-style validator would read it the same way; one that uses flags (`(?i)`), POSIX classes, `\p{..}`, `\A`, `\z`, possessive quantifiers and the like becomes words instead, because a client that checks different input than the server is worse than none.
-
-Handlers are not run, so responses are never guessed: a route without `respond` lists only what the framework adds. Nothing is checked against the document either: `body` describes the request, and the handler still validates it.
-
-A mistake (a described path parameter the path does not have, an operation id used twice, two documented routes at one method and path, a header OpenAPI describes itself) stops the boot with a message naming the route. The same routes give the same bytes, so the file can be committed and diffed. `servers` is `app.url` plus the base path, never read from a request.
-
-`openapi:export` prints the document, or `--file=openapi.json` writes it. Setting `openapi.route = "/openapi.json"` serves it too, with an `ETag` and a 304. It is an ordinary route, so `openapi.auth = true` or `openapi.can = "capability"` guards it, and **in production the boot refuses `openapi.route` with neither**, since the document maps the whole API. `openapi.title` (default `app.name`, else `API`), `openapi.version` (`1.0.0`) and `openapi.description` fill `info`. Not built: the Swagger UI page, the console switches, and `components.schemas` for named schemas, which are written inline.
-
-### CSV imports
-
-A module declares a kind of import, and any code can start one on a file that sits on a storage disk:
-
-```rust
-m.import(Import::new("people", schema, |row, tx| Box::pin(async move {
-    Query::table("people").insert(tx, vec![("name", row["name"].as_str().unwrap_or_default().into())]).await.map(drop)
-})));
-
-let id = imports.start(&ctx, "people", "uploads", "people.csv").await?;
-imports.status(id).await?;   // state, total, processed, accepted, rejected
-imports.report(id).await?;   // the rejected rows, as a CSV
-```
-
-`start` reads the file once and refuses what no row could fix, with a 422 safe to show: not UTF-8, quoting that never closes, an empty header name, a header name twice, a required column of the schema missing, or a file over `imports.max_mb` (100). It then records the import with a fingerprint of the file and pushes the job `workflow.import`. A queue of `sync` runs it before `start` returns.
-
-The job reads each row from the first one not yet done, builds a form from the header and the cells (a blank cell is absent, columns the schema does not name are ignored), and checks it with the schema. A row that fails the schema, or that the handler refuses with `Error::Invalid` or a duplicate (a unique key), is written to `csv_import_rejections` with its line and the reason, and the import goes on. Anything else the handler returns stops the import with an error, which the queue retries.
-
-Each row is committed in its own transaction together with the progress counters, and what the handler wrote for a refused row is rolled back to a savepoint. A retry therefore continues after the last committed row and never imports one twice. It first checks the file's fingerprint: if the file was replaced, the import is marked `failed` ("The file changed after the import started") and not retried, because the rows done could no longer be told. The handler's transaction and the progress tables use `imports.connection` (the default connection if unset).
-
-An import whose rows need to know who they are for is declared with `Import::given(name, schema, |row, given, tx| ..)`. The code that knows calls `prepare` (the checks and the record, without the job), queues work of its own, and calls `run_with(id, Some(Arc::new(..)))`; each row is handed that value. Transfers works this way. `forget(id)` deletes one import with its rejections.
-
-The report has the columns `line`, `problem`, then the file's own header, so the sender can fix the rows and send them again. A cell that starts with `=`, `+`, `-` or `@` and is not a number is written with a leading `'`, because a spreadsheet would run it as a formula. The same goes for such a cell after leading spaces or control characters, and for one starting with a tab or carriage return. `write_csv_record` writes a line the same way. The `error` of a failed import says only that it stopped on an error; the cause is in the log. The file stays on its disk until you delete it.
-
-`workflow:prune` (put it on the schedule) deletes what has outlived its retention: `workflow.inbox_days` for webhook inbox records (default 30; keep it longer than the sender retries, or a late repeat is handled again), `workflow.audit_days` for audit entries (default 0, which keeps them for ever; they are pruned on `audit.connection`, the default connection if unset, so set it if the changes are written elsewhere) and `workflow.imports_days` for finished or failed imports with their rejections (default 0, keep). A setting of 0 deletes nothing.
-
-### Idempotency
-
-A client that times out and sends the same request again must not pay twice. A route marked `.idempotent()` runs once for each `Idempotency-Key` header; without the header it runs as always.
-
-- The first request runs and its answer is kept for `idempotency.ttl_hours` (24).
-- The same key again, from the same caller, gets that answer back with `Idempotency-Replayed: true`, and the handler does not run.
-- The same key while the first request is still running is a **409**. If that request died, its lock lapses after `idempotency.lock_seconds` (60) and a retry takes the key over.
-- The same key for a different request (another route, query or body) is a **422**.
-- A request that failed (an error, or a 5xx) lets its key go, so retrying runs it again. A 2xx, 3xx or 4xx answer is kept, up to `idempotency.max_body_kb` (1024); a larger one is not kept and the key is released.
-- A key is 1 to 255 printable characters, once. Anything else is a 400.
-
-A key belongs to the logged-in user, or to the client address for a guest, so a key somebody else guessed returns nothing. The key is stored hashed, and the answer is encrypted when there is a `security.key`. `Set-Cookie` is never replayed. `idempotency:prune` deletes what has expired, so run it now and then (a scheduled task does it); `route:list` marks the routes. The table comes with `migrate`.
-
-
-### Feature flags
-
-`lynx-feature` follows LPHP: code switched on for some people before everyone, without a deployment in between. Flags are `config/features.toml`:
-
-```toml
-dark-mode = true
-old-search = false
-new-checkout = { roles = ["staff"], percent = 10 }
-```
-
-A flag is `true`, `false`, or a table of rules, **any one of which** switches it on:
-
-| Rule | On for |
-|---|---|
-| `accounts` | these identity ids |
-| `roles` | identities holding any of these roles, declared by a module or kept by the provider |
-| `percent` | that share of signed-in identities, 0 to 100 |
-
-**A percentage is stable.** Who is in is decided by a hash of the flag's name and the identity's id (SHA-256, the first four bytes, modulo 100: the number LPHP computes, so nobody changes sides in a move from it). The same person is in or out on every request and on every machine, raising the number only adds people, and two flags at 10% reach different tenths. A guest has no id to hash or to list, so a percentage and `accounts` never include guests; a role can (`Identity::guest()` has none, as guest roles are not built).
-
-**A flag nobody wrote is off.** Rules that do not parse (an unknown key, a `percent` of 120 or 10.5, a role given as a string, a name with a space) stop the boot, naming the flag and not what it held, so that a typo cannot quietly switch a feature off. So does a route behind a flag that is not in `features.toml`: add it as `false` to leave it off, or have the module that owns the route give it that default with `m.config`.
-
-- **On a route:** `r.get("/checkout/v2", handler).feature("new-checkout")` answers 404 while the flag is off for the caller. It is checked after the route's rate limit and before the login, so that a page that is switched off looks like no page at all, also to a guest. **The CSRF check comes first**, so an unsafe request without a token is a 403 even for a page that does not exist for it.
-- **In a template:** `{% if feature("new-checkout") %}…{% endif %}`. A template cannot wait for the lookup of who the request is, so when there are flags at all, every render first works them all out for the request (the identity is looked up once and kept) and gives the page a `features` table; `feature("x")` reads it, and a flag that is not there is off. Without flags nothing is looked up.
-- **In Rust:** take `Arc<Features>`: `features.active(&request.ctx, "new-checkout").await?` for the caller, `active_for(&ctx, name, &identity)` for somebody else, `all(&ctx)` for every flag. `feature:list` shows the flags and their rules.
-- **The last word** belongs to the filter `FEATURE_ACTIVE` (`feature.active`), which receives a `Feature { name, identity, active }` with what the rules said and returns it, changed or not: an override kept in a database, a switch for staff. It sees every answer, including that of a flag nobody wrote.
-
-Not built: flags that change while the application runs (they are read at boot, so a change is a restart, or a filter that reads a table), flags per tenant or per request, a flag's history, and guest roles to which a rule could apply.
-
-### Request limits and route replacement
-
-The server reads a request body before it routes the request, so bodies are bounded there: `http.max_body_bytes` (1 MiB) each, past it a 413, and `http.max_buffered_bytes` (128 MiB) for all requests in progress, past it a 503. Slow clients can use up the second for as long as `http.request_timeout` allows; it bounds memory, not who gets it.
-
-A client slow to read its response is given up on. Once a write has had to wait, what is being sent must be gone within `http.write_timeout` (30 s) plus its size at `http.min_write_rate` (8 KiB a second), so taking a few bytes now and then earns no time, and a large response to a slow but steady reader is not cut off. The size counts what the system has buffered but the client may not have read, which makes the bound loose where it buffers much: with 4 MiB buffered, a client reading nothing keeps its connection for about nine minutes. The server offers the system at most 64 KiB at a time, because Windows otherwise accepts a whole response of any size at once and there is never a wait. A response small enough to be buffered whole never waits, and the connection is closed by the header timeout (10 s) if no further request comes. The response stays in memory until then; nothing bounds the memory of all responses together.
-
-As in LPHP, the last declaration of a method and path wins. Unlike it, one that drops the login requirement, a capability, the CSRF check or the rate limit of the route it replaces stops the boot.
-
-### File uploads
-
-LPHP's `UploadedFile` and `UploadPolicy`:
-
-```rust
-async fn avatar(request: Request) -> Result<Response> {
-    let Some(file) = request.file("avatar")? else {
-        return Ok(Response::text("Choose a file."));
-    };
-    let disk = storage.default_disk()?;
-    let name = UploadPolicy::images().max_bytes(512 * 1024).store_on(&file, &disk, "avatars").await?;
-    // Keep `name` (a path on the disk), and file.display_name(120) if wanted, in a column.
-    Response::redirect("/profile")
-}
-```
-
-The form needs `enctype="multipart/form-data"`; `csrf_field()` works in it, and `input`, `read` and `data` see its other fields. `request.files(name)` gives every file of a `multiple` input.
-
-**A whole request must fit `http.max_body_bytes`, 1 MiB unless changed.** That is less than a policy's own 4 MiB, so raise it in `config/http.toml` to take larger files. The limit is for every route, and past it the answer is a 413 before any handler runs. The body is held in memory, counted in `http.max_buffered_bytes`, and must arrive within `http.request_timeout` (30 s).
-
-What a policy checks:
-
-- The extension is on its list, and no part of the name after a dot is that of a program (`avatar.php.jpg`).
-- The size, and for an image the pixels, read from its header.
-- For `jpg`, `jpeg`, `png`, `gif`, `webp`, `pdf`, `txt` and `csv`, that the contents begin as that kind of file does. This is not proof the whole file is sound or harmless: it is not decoded or scanned. Other extensions are taken at their word.
-
-`store_on` (onto a [storage disk](#storage-disks)) and `store` (into a folder) check again, write under a random name, and are not part of any database transaction: remove the file if saving its row fails. A disk or permission failure is a 500.
-
-**Keep uploads outside `public/` and `templates/`**, whose assets are served to anyone. Serve them through a route that decides who may have which, setting the `content-type` from the extension you allowed.
-
-Differences from LPHP:
-
-- The contents are checked by their first bytes, without libmagic, and for every kind listed above whether or not the policy was made by `images` or `documents`.
-- The stored name is always generated.
-- A file is memory, not a temporary file: there is no `move_to`.
-
-### Mail
-
-LPHP's mailer, over the `lettre` library:
-
-```rust
-async fn receipt(request: Request, mailer: Arc<Mailer>) -> Result<Response> {
-    let mail = Mail::new()
-        .to("ana@example.com")
-        .subject("Your receipt")
-        .view("@Shop/emails/receipt", serde_json::json!({ "total": "12.50" }))
-        .attach("receipt.pdf", "application/pdf", pdf);
-    mailer.send(&request.ctx, mail).await?;
-    Response::redirect("/thanks")
-}
-```
-
-A command passes `&RequestContext::new()`.
-
-**Nothing is sent until a transport is chosen** with `transport` in `config/mail.toml`. `log`, the default, writes each mail to the log instead, with its text outside production and only recipients and subject in production, where its links would let a reader of the log in. `memory` keeps mail for tests to read with `mailer.kept()`. `smtp` takes `[smtp]` `host`, `port`, `encryption`, `username` and `timeout`, and the password from `MAIL_PASSWORD`. `encryption` is `tls` (STARTTLS, and a server without it is refused), `ssl` (TLS from the first byte) or `none`, which does not take a password for another machine. Certificates are verified. `mail:test <address>` sends a short mail to check all this.
-
-**`send` waits for the mail server**, up to `timeout` (30 s). To send later, push the mail to the [queue](#queue) instead: `queue.push(&request.ctx, &mail)`. The view is then rendered by the worker, and a failed send is tried again. A page that mails only some visitors while they wait would tell by its timing which ones it mailed.
-
-`view` renders the template as HTML, and the one of the same name ending `.txt` as the plain text, if there is one: `Templates/emails/receipt.html` and `receipt.txt` in a module, or under `templates/`. A `.txt` template is not escaped. A view is rendered with no theme and nothing of the current request. `url()` gives a path, which is no use in a mail: make the link with `urls.full("route.name", &[..])` and pass it in the data. It starts with `app.url` (or `APP_URL`), such as `https://example.com`, and never with what a request says its host is.
-
-Addresses, names, the subject and headers with a line break or other control character are refused when sending, and `to` takes one bare address (`to_named` adds the name). Blind copies are not named in the message. A `mail.message` filter sees every mail and may change it or return `None` to stop it; `mail.sent` fires after the transport accepts one.
-
-Differences from LPHP:
-
-- A mail is queued like any job; there is no `mailer.queue`. There is no `sendmail` transport.
-- One filter, `mail.message`, does the work of LPHP's `mail.message` and `mail.allowed`.
-- A message is checked when it is sent, not as each part is set.
-- An attachment is given as bytes, not as a path.
-- There is no `security:check` to warn that production is still on `log`; each unsent mail is logged as a warning.
-- Modules cannot supply a transport of their own.
+- **From a proxy:** with `http.trust_request_ids = true`, an `X-Request-Id` and an `X-Correlation-Id` sent by a proxy in `http.trusted_proxies` are used instead, so a gateway's log and this one agree. From anybody else, or when the setting is off (the default), the headers are ignored, because a client should not choose the ids its own requests are logged under. An id from outside must be 8 to 128 letters, digits and `. _ : -`, beginning with a letter or digit, and must come alone; otherwise a new one is made. Turning the setting on with no trusted proxies stops the boot.
+- **On the response:** `X-Request-Id` always; `X-Correlation-Id` only when it differs from the request id, that is when a trusted proxy sent it.
+- **Jobs:** a job is stored with the correlation id of the work that queued it (`jobs.correlation_id`), `push_in` included. A worker runs it inside a `job` span with `job` (its name), `job_id` and `correlation_id`, so its lines carry them. A job that queues another passes its correlation on, though its handler is given no context: the worker holds it for the job's task. A job queued by nothing traced, such as a command, is stored without one and starts a chain of its own when it runs. `queue:failed` shows a failed job's correlation id, and a retry keeps it. Under `sync` a job runs inside the request, in its span.
+- **Where it does not reach:** work a handler starts with `tokio::spawn`, unless it is `.in_current_span()`; commands and scheduled tasks, which have no ids.
+- **Differences from LPHP:** LPHP believes incoming ids from any client when `observability.trust_incoming_ids` is on; LYNX only from a trusted proxy. A job's lines carry `job_id` rather than a `request_id` of its own, and there is no `trace` field (the span says which kind of work it is).
 
 ### Queue
 
@@ -1290,11 +1011,11 @@ Pass an id and read the row when the job runs: it may have changed. Pushing a jo
 - `sync`, the default: the job runs inside `push`, and its error is the caller's. Nothing else is needed. A delay is ignored.
 - `database`: it waits in the `jobs` table, which `migrate` makes, until a worker takes it. `connection` names another database connection for the table.
 
-**Outbox.** `queue.push_in(&mut tx, &job)` (and `later_in` with a delay) writes the job as a row of the caller's transaction: it is queued if the transaction commits and never existed if it rolls back or is dropped. An order and its confirmation mail are saved together or not at all. The transaction must be on the queue's connection. Under `sync` nothing can wait for a commit, so it is refused; it needs `store = "database"`. `job.queued` is not announced, because the job is not queued until the commit.
+**Outbox.** `queue.push_in(&ctx, &mut tx, &job)` (and `later_in` with a delay) writes the job as a row of the caller's transaction: it is queued if the transaction commits and never existed if it rolls back or is dropped. An order and its confirmation mail are saved together or not at all. The transaction must be on the queue's connection. Under `sync` nothing can wait for a commit, so it is refused; it needs `store = "database"`. `job.queued` is not announced, because the job is not queued until the commit.
 
 **Workers.** `queue:work` takes one job at a time from one queue (`--queue`, `default` unless said) until it is interrupted or sent `SIGTERM`, finishing the job in hand first. Run more processes to do more at once. `--max-jobs`, `--max-time` (seconds) and `--until-empty` bound a run, and it exits 1 if it gave up on a job. `--memory` (MB) stops it between jobs once its resident memory passes the limit, for systemd to start it again; it reads `VmRSS` in `/proc/self/status`, so on a system without it a limit is refused rather than ignored. Any number of workers, on any number of machines, may share the table: a job is claimed by one `UPDATE` that only succeeds if it is still as it was read.
 
-**Failure.** A job that returns an error or panics is tried again after 5 s, then 10 s, doubling up to ten minutes. Each wait is a random point between half of that and all of it, so jobs that failed together, when a service they call went down, do not all return at once. After `tries` attempts (3) it is kept as failed: `queue:failed` lists these, `--retry <id>` or `--retry-all` queues them again with their attempts reset, and `--forget <id>` deletes one. With the default 3 attempts, an outage of more than a few seconds puts jobs on that list, to be retried by hand. `queue:status` counts each queue.
+**Failure.** A job that returns an error or panics is tried again after 5 s, then 10 s, doubling up to ten minutes. Each wait is a random point between half of that and all of it, so jobs that failed together, when a service they call went down, do not all return at once. After `tries` attempts (3) it is kept as failed: `queue:failed` lists these, `--retry <id>` or `--retry-all` queues them again with their attempts reset, and `--forget <id>` deletes one; each failure's correlation id is shown, to find its lines in the log (see [Request and correlation ids](docs/architecture.md#request-and-correlation-ids)). With the default 3 attempts, an outage of more than a few seconds puts jobs on that list, to be retried by hand. `queue:status` counts each queue.
 
 **A job may run twice**, so make that harmless: a worker may die, or lose the database, after the work and before saying so. The job of a worker that died is free again once its claim lapses, 30 s after `timeout`, and one that was started `tries` times without ever ending is given up on rather than run again.
 
@@ -1380,7 +1101,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Scheduler | `file` and `redis` lock stores |
 | Storage | An S3 driver, streaming a file in or out, signed temporary URLs (a disk's own; routes have `SignedUrls`), `storage:*` commands, serving a disk |
 | Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |
-| Observability | Correlation ids across queued jobs, profiling, query diagnostics; shipping logs to another service, `syslog` |
+| Observability | Profiling, query diagnostics; shipping logs to another service, `syslog` |
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |
 | System | Filesystem and permission managers, disk space, SIGTERM before a kill, the web-request timeout cap, limit filters |

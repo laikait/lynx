@@ -70,7 +70,7 @@ trusted_proxies = ["127.0.0.1"]
 
 List only your proxies. Anyone listed can claim to be any client address.
 
-Every response carries an `X-Request-Id`, and every log line written for that request has the same id as `request_id`. If the proxy stamps its own request ids, add `trust_request_ids = true` to `config/http.toml` so that its log and LYNX's use the same id. LYNX takes the header only from the proxies listed above.
+Every response carries an `X-Request-Id`, and every log line written for that request has the same id as `request_id`. If the proxy stamps its own request ids (`X-Request-Id`, `X-Correlation-Id`), add `trust_request_ids = true` to `config/http.toml` so that its log and LYNX's use the same ids. LYNX takes these headers only from the proxies listed above.
 
 `config/security.toml`, once HTTPS works:
 

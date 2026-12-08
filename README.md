@@ -214,7 +214,7 @@ Files sent by a form with `enctype="multipart/form-data"` are read with `request
 
 Mail is built with `Mail` and sent with the `Mailer` service. It is only logged until `config/mail.toml` says `transport = "smtp"`; give the password in `MAIL_PASSWORD` and check with `mail:test you@example.com`. See [Mail](docs/architecture.md#mail).
 
-Work that should not make a visitor wait is a job: a type holding its data, run by a handler a module declares with `m.job(..)` and pushed with `queue.push(&request.ctx, &job)`. A `Mail` is a job too. By default it runs at once; with `store = "database"` in `config/queue.toml`, run `migrate` and keep `queue:work` running. `queue.push_in(&mut tx, &job)` queues it inside a database transaction, so it exists only if the transaction commits. A failed job is tried again, then listed by `queue:failed`. See [Queue](docs/architecture.md#queue).
+Work that should not make a visitor wait is a job: a type holding its data, run by a handler a module declares with `m.job(..)` and pushed with `queue.push(&request.ctx, &job)`. A `Mail` is a job too. By default it runs at once; with `store = "database"` in `config/queue.toml`, run `migrate` and keep `queue:work` running. `queue.push_in(&request.ctx, &mut tx, &job)` queues it inside a database transaction, so it exists only if the transaction commits. A failed job is tried again, then listed by `queue:failed`. See [Queue](docs/architecture.md#queue).
 
 Values worth keeping for a while go in the `Cache` service, and `cache.lock(..)` makes work run on one instance at a time. `config/cache.toml` keeps them in memory, in the database for every instance, or nowhere; `rate_limits = "shared"` counts rate limits in the database too. See [Cache](docs/architecture.md#cache).
 
@@ -226,7 +226,7 @@ Files are kept on a named disk, so that code says where in a file and `config/st
 
 To serve the application under a prefix of a host it shares, set `app.base_path = "/shop"` (or `APP_BASE_PATH`): links, redirects and asset URLs carry it, and a request is routed with or without it, so a proxy may strip the prefix or leave it. See [Base path](docs/architecture.md#base-path).
 
-Code logs with the `tracing` macros, and `config/logging.toml` says where it goes: standard error, a file a day, a `logs` table, or any of them. Fields named like a secret are never written. `log:status` shows whether the writers work and `log:prune` removes old files and rows. Every response carries an `X-Request-Id`, and every line logged while handling it carries the same id. See [Logging](docs/architecture.md#logging) and [Request ids](docs/architecture.md#request-ids).
+Code logs with the `tracing` macros, and `config/logging.toml` says where it goes: standard error, a file a day, a `logs` table, or any of them. Fields named like a secret are never written. `log:status` shows whether the writers work and `log:prune` removes old files and rows. Every response carries an `X-Request-Id`, and every line logged while handling it carries the same id; the jobs a request queues log its `correlation_id`. See [Logging](docs/architecture.md#logging) and [Request and correlation ids](docs/architecture.md#request-and-correlation-ids).
 
 To make a link that only this application can have made, such as an unsubscribe link or a download good for ten minutes, add `.signed()` to the route and make the link with `SignedUrls`: a changed link is a 403 and an expired one a 410. See [Signed URLs](docs/architecture.md#signed-urls).
 

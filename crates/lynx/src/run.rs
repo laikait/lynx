@@ -861,6 +861,10 @@ fn queue_commands(commands: &mut Commands) -> Result<()> {
                         "{:<6} {:<12} {:<28} {} attempt(s): {error}",
                         job.id, job.queue, job.name, job.attempts
                     );
+                    // What to look for in the log.
+                    if let Some(correlation) = &job.correlation_id {
+                        println!("       correlation_id={}", printable(correlation));
+                    }
                 }
             }
             Ok(())

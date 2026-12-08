@@ -64,7 +64,7 @@ impl Inbox {
             return Ok(false);
         }
         if self.queue.deferred() {
-            self.queue.push_in(&mut tx, job).await?;
+            self.queue.push_in(ctx, &mut tx, job).await?;
             tx.commit().await?;
             return Ok(true);
         }
