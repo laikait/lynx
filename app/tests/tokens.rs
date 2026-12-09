@@ -15,11 +15,14 @@ const ADA: &str = "ada@example.test";
 fn probe(m: &mut ModuleContext) {
     m.capability("report.read", "Read the report.");
     m.role("reader", &["report.read"], &[]);
+    m.capability("report.write", "Change the report.");
+    m.role("writer", &["report.write"], &[]);
     m.routes(|r| {
         r.get("/who", who);
         // As an API route is written: no CSRF check, so no session either.
         r.post("/api/who", who).without_csrf().auth();
         r.post("/api/report", who).without_csrf().can("report.read");
+        r.post("/api/publish", who).without_csrf().can("report.write");
         r.post("/form", who);
     });
 }
@@ -245,4 +248,105 @@ async fn tokens_are_made_listed_and_revoked_on_the_command_line() {
     assert_ne!(run(&format!("accounts:token:revoke {ADA} {}", listed[0].id)).await, 0);
     assert_ne!(run(&format!("accounts:token:revoke {ADA} first")).await, 0);
     assert_eq!(accounts(&booted).tokens(ADA).await.unwrap().len(), 1);
+}
+
+// What a route answers a request carrying this token.
+async fn status_of(booted: &Booted, path: &str, token: &str) -> StatusCode {
+    let bearer = format!("Bearer {token}");
+    send(booted, Method::POST, path, &[(header::AUTHORIZATION, &bearer)])
+        .await
+        .status
+}
+
+#[tokio::test]
+async fn a_scoped_token_does_only_what_its_scopes_and_its_account_both_allow() {
+    let booted = boot().await;
+    let accounts = accounts(&booted);
+    accounts.grant(ADA, "reader").await.unwrap();
+    accounts.grant(ADA, "writer").await.unwrap();
+    let scoped = async |scopes: &[&str]| {
+        accounts
+            .create_scoped_token(ADA, "limited", None, scopes)
+            .await
+            .unwrap()
+    };
+
+    // No limit: all of the account's access.
+    let free = token(&booted).await;
+    assert_eq!(status_of(&booted, "/api/report", &free).await, StatusCode::OK);
+    assert_eq!(status_of(&booted, "/api/publish", &free).await, StatusCode::OK);
+
+    // One capability, a whole family, and everything.
+    let read = scoped(&["report.read"]).await;
+    assert_eq!(status_of(&booted, "/api/report", &read).await, StatusCode::OK);
+    assert_eq!(status_of(&booted, "/api/publish", &read).await, StatusCode::FORBIDDEN);
+    let family = scoped(&["report.*"]).await;
+    assert_eq!(status_of(&booted, "/api/publish", &family).await, StatusCode::OK);
+    let all = scoped(&["*"]).await;
+    assert_eq!(status_of(&booted, "/api/publish", &all).await, StatusCode::OK);
+
+    // A route that only asks for a login takes any token of the account.
+    assert!(allowed(&booted, &read).await);
+
+    // A scope cannot give what the account lacks: taking the role takes it from the token.
+    accounts.revoke(ADA, "writer").await.unwrap();
+    assert_eq!(status_of(&booted, "/api/publish", &family).await, StatusCode::FORBIDDEN);
+    assert_eq!(status_of(&booted, "/api/report", &family).await, StatusCode::OK);
+    let write = scoped(&["report.write"]).await;
+    assert_eq!(status_of(&booted, "/api/publish", &write).await, StatusCode::FORBIDDEN);
+    assert_eq!(status_of(&booted, "/api/report", &write).await, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_token_is_scoped_only_by_scopes_that_mean_something() {
+    let booted = boot().await;
+    let accounts = accounts(&booted);
+    for bad in [
+        &[][..],
+        &["  "],
+        &["Report.Read"],
+        &["report."],
+        &["report*"],
+        &["report.raed"],
+        &["nothing.*"],
+    ] {
+        assert!(
+            accounts.create_scoped_token(ADA, "x", None, bad).await.is_err(),
+            "{bad:?}"
+        );
+    }
+    assert!(accounts.tokens(ADA).await.unwrap().is_empty());
+
+    // Repeated and padded ones are kept once, in order.
+    accounts
+        .create_scoped_token(ADA, "x", None, &[" report.write", "report.read", "report.write"])
+        .await
+        .unwrap();
+    let listed = accounts.tokens(ADA).await.unwrap();
+    assert_eq!(listed[0].scopes.as_deref(), Some("report.read,report.write"));
+}
+
+#[tokio::test]
+async fn scopes_are_given_on_the_command_line() {
+    let booted = boot().await;
+    let run = async |line: &str| {
+        let args: Vec<String> = line.split(' ').map(str::to_owned).collect();
+        booted.commands.dispatch(&args, booted.services.clone()).await
+    };
+    assert_eq!(
+        run(&format!("accounts:token:create {ADA} ci --scopes report.read")).await,
+        0
+    );
+    assert_ne!(
+        run(&format!("accounts:token:create {ADA} ci --scopes report.raed")).await,
+        0
+    );
+    assert_ne!(run(&format!("accounts:token:create {ADA} ci --scopes ,")).await, 0);
+    assert_eq!(run(&format!("accounts:token:create {ADA} free")).await, 0);
+
+    let listed = accounts(&booted).tokens(ADA).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].scopes.as_deref(), Some("report.read"));
+    assert_eq!(listed[1].scopes, None);
+    assert_eq!(run(&format!("accounts:token:list {ADA}")).await, 0);
 }

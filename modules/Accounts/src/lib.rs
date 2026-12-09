@@ -91,6 +91,7 @@ impl Stored {
                 roles,
                 stored_roles,
                 verified_email: self.verified_at.map(|_| self.email),
+                scopes: None,
             },
             password_hash: Some(self.password_hash),
             active: self.active,
@@ -569,10 +570,13 @@ pub fn module(m: &mut ModuleContext) {
             .describe("Delete a database role and take it from every account.")
             .argument("role", true);
         c.add("accounts:token:create", tokens::create)?
-            .describe("Make an API token for an account; --days 0 for one that does not expire.")
+            .describe(
+                "Make an API token for an account; --days 0 for one that does not expire,                  --scopes orders.read,invoice.* to limit what it may do.",
+            )
             .argument("email", true)
             .argument("name", true)
-            .option("days", None, None);
+            .option("days", None, None)
+            .option("scopes", None, None);
         c.add("accounts:token:list", tokens::list)?
             .describe("List an account's API tokens.")
             .argument("email", true);

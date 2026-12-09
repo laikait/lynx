@@ -57,6 +57,11 @@ pub struct Identity {
     /// link sent to it. Never shown or logged with the identity.
     #[serde(skip)]
     pub verified_email: Option<String>,
+    /// Set when the request was made with an API token that is limited to part of
+    /// its account's access: capabilities in the form roles grant them (`orders.read`,
+    /// `invoice.*`). The identity then holds only what its roles and these both
+    /// cover. `None` for a session, and for a token with no limit.
+    pub scopes: Option<Vec<String>>,
 }
 
 impl Identity {

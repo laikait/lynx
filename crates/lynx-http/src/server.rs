@@ -22,7 +22,7 @@ use http::StatusCode;
 
 #[derive(Clone, Copy)]
 pub struct ServerOptions {
-    /// The largest request body; past it, a 413.
+    /// The largest request body, unless the route says otherwise; past it, a 413.
     pub max_body_bytes: usize,
     /// The memory the bodies of all requests in progress may take together; past
     /// it, a 503. Never less than one body.
@@ -64,7 +64,7 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let connections = Arc::new(Semaphore::new(options.max_connections));
     let graceful = GracefulShutdown::new();
-    let budget = options.max_buffered_bytes.max(options.max_body_bytes);
+    let budget = options.max_buffered_bytes.max(app.largest_body(options.max_body_bytes));
     let budget = Arc::new(Semaphore::new(budget.min(Semaphore::MAX_PERMITS)));
     let mut shutdown = std::pin::pin!(shutdown);
 
@@ -135,7 +135,8 @@ async fn respond(
     let ids = app.identify(&request);
     let work = async {
         // `_held` counts the body against the budget until the request is over.
-        let (bytes, _held) = match buffer(body, options.max_body_bytes, &budget).await {
+        let limit = app.body_limit(&request, options.max_body_bytes);
+        let (bytes, _held) = match buffer(body, limit, &budget).await {
             Ok(buffered) => buffered,
             Err(status) => {
                 let reason = StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason());

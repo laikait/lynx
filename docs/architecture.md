@@ -549,6 +549,11 @@ Differences from LPHP:
 
 `modules/Accounts` is an optional account store with an `accounts` table, `/login`, `/logout`, `/account`, and the commands `accounts:list`, `accounts:create`, `accounts:password`, `accounts:suspend` and `accounts:restore`. It keeps API tokens in `account_tokens`, as SHA-256 fingerprints, managed by `accounts:token:create`, `accounts:token:list` and `accounts:token:revoke`.
 
+**Scopes.** `accounts:token:create ada@example.com ci --scopes orders.read,invoice.*` (or `create_scoped_token`) makes a token that may do only what its scopes cover. A scope is a capability name, `name.*` for a family or `*`, as a role grants them, and it must cover something a module declares, so that a misspelt one is refused rather than giving a token that can do nothing. A token holds what its account's roles and its scopes **both** cover, asked on every request: taking a role from the account takes it from its tokens, and a scope can never give what the account lacks. `Identity::scopes` is `Some` for such a request and `None` for a session or a token without a limit; `Authorizer` applies it, so `.can(..)`, `allows` and `authorize` all see it. `accounts:token:list` shows them. A token made without scopes keeps all its account's access, as before.
+
+- A route that only asks for a login (`.auth()`) takes any token of the account, scoped or not; a scope limits capabilities, so name one with `.can(..)` where a token should be limited.
+- Scopes are fixed when the token is made: to change them, make another and revoke the first.
+
 Differences from LPHP:
 
 - Passwords are hashed with Argon2id on blocking threads, at most one per core at a time.
@@ -575,7 +580,7 @@ Differences from LPHP:
 - API tokens do not ask for a code, as in LPHP. Logging in with a password is the only way in that asks for one, since there is no other first factor yet; when social login comes it has to ask too.
 - Not built: events (`auth.two_factor_*`), and "remember this browser".
 - As with a reset, LPHP puts verification in the engine, behind an `EmailVerifiable` provider; here it is the `EmailVerification` service of `Accounts`. The token is encrypted rather than signed. With a queue the mail is a job; under `sync` the request waits for it.
-- API tokens follow LPHP: the token goes before the session, one that stands for nobody leaves the session to speak (except on a route without the CSRF check, where the session never does), and only a fingerprint is stored. A token has all its account's roles; there are no narrower scopes. A new password does not end it.
+- API tokens follow LPHP: the token goes before the session, one that stands for nobody leaves the session to speak (except on a route without the CSRF check, where the session never does), and only a fingerprint is stored. A token has all its account's roles unless it is made with scopes (below). A new password does not end it.
 - `TokenProvider` is declared with `token_provider`, apart from the user provider, where LPHP's extends it. The token reaches `Auth` as `Bearer` in the request context.
 - LPHP leaves storing tokens to the application. `Accounts` does it here, with commands only: there is no page or endpoint where users make their own. A token expires after 90 days unless told otherwise.
 
@@ -801,6 +806,17 @@ Differences from LPHP:
 - An IPv6 client is counted as its /64 network.
 - An unreadable `trusted_proxies` entry, or a /0 block, stops the boot. LPHP ignores it and reports it in `security:check`, which in LYNX never sees one.
 - The limit is a method on the route, not route metadata.
+
+### Request size
+
+A request body may be `http.max_body_bytes` (1 MiB), and the bodies of all requests in progress together `http.max_buffered_bytes` (128 MiB); past the first the answer is a 413, past the second a 503. Bytes are counted as they arrive, so a body that is only claimed in `Content-Length` takes nothing.
+
+A route takes its own limit with `.max_body(20 * 1024 * 1024)`: more for an upload, less for a route that takes a few fields. The route is found before the body is read, as the pipeline will find it, so a body over the route's limit is refused before it is held. A route that raises the limit also raises what is held for bodies in progress, to the largest limit of any route if that is more than `max_buffered_bytes`. `route:list` shows `(body up to …)`, and `security:check` warns about a route that raises the limit and requires nobody. A module that replaces another's route may not raise or remove its limit, as it may not drop a login requirement.
+
+Differences from LPHP:
+
+- LPHP has one limit, `security.max_request_bytes` (8 MiB); LYNX's is `http.max_body_bytes` (1 MiB), and routes may differ.
+- A request with no route, or for a method the route does not take, gets the general limit.
 
 ### Cache
 
@@ -1121,7 +1137,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Guest roles, pages to manage roles, API token scopes and self-service, social login, request size rules per route. **Not reviewed; not ready for production.** |
+| Security | Guest roles, pages to manage roles, self-service for API tokens, social login. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |

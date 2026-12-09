@@ -180,7 +180,7 @@ cargo run -p app -- accounts:token:create you@example.com deploy   # printed onc
 curl -H "Authorization: Bearer lynx_..." http://127.0.0.1:8080/account
 ```
 
-`accounts:token:list` shows an account's tokens and `accounts:token:revoke you@example.com <number>` ends one; `--days` sets how long one lasts, and `--days 0` means it does not expire. A token may do everything its account may. It stops working when it expires, is revoked or the account is suspended, but not when the password changes. A route that changes something and is meant for programs declares `.without_csrf().auth()` (or `.can(..)`): there only a token says who the caller is, never the session cookie. To keep tokens yourself, implement `TokenProvider`, store `lynx::token_fingerprint` of each and name the service with `m.token_provider::<Service>()`.
+`accounts:token:list` shows an account's tokens and `accounts:token:revoke you@example.com <number>` ends one; `--days` sets how long one lasts, and `--days 0` means it does not expire. A token may do everything its account may, unless it is limited with `--scopes orders.read,invoice.*`: it then does only what its scopes and its account both allow (a scope names a capability, `name.*` or `*`). It stops working when it expires, is revoked or the account is suspended, but not when the password changes. A route that changes something and is meant for programs declares `.without_csrf().auth()` (or `.can(..)`): there only a token says who the caller is, never the session cookie. To keep tokens yourself, implement `TokenProvider`, store `lynx::token_fingerprint` of each and name the service with `m.token_provider::<Service>()`.
 
 To require more than a login, a module declares capabilities and roles, and a route asks for one:
 
@@ -208,7 +208,7 @@ Behind a reverse proxy, list it in `config/http.toml`, for example `trusted_prox
 
 Every response gets LPHP's security headers, and HTML pages a Content-Security-Policy under which only scripts from your own origin run: inline `<script>` and `onclick` do not. Change it with `csp` in `config/security.toml` under `[headers]`, add or remove headers under `[headers.extra]` (an empty value removes one), and set `hsts_days` once the site is on HTTPS behind a trusted proxy.
 
-A request body may be 1 MiB, and all the bodies in progress 128 MiB together; past these the answer is a 413 or a 503. Change them with `max_body_bytes` and `max_buffered_bytes` in `config/http.toml`.
+A request body may be 1 MiB, and all the bodies in progress 128 MiB together; past these the answer is a 413 or a 503. Change them with `max_body_bytes` and `max_buffered_bytes` in `config/http.toml`. A route that takes more (an upload) or less (a few fields) says so with `.max_body(20 * 1024 * 1024)`.
 
 Files sent by a form with `enctype="multipart/form-data"` are read with `request.file(name)`, and checked and stored with `UploadPolicy`; a whole upload must fit `max_body_bytes`. See [File uploads](docs/architecture.md#file-uploads).
 

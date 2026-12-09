@@ -632,8 +632,12 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
                         Some(Ok(limit)) => format!("  ({} per {}s)", limit.attempts, limit.window.as_secs()),
                         _ => String::new(),
                     };
+                    let sized = route
+                        .max_body
+                        .map(|bytes| format!("  (body up to {})", crate::security_check::size(bytes as u64)))
+                        .unwrap_or_default();
                     println!(
-                        "{:<7} {:<24} {:<14} {access:<7} {name}{exempt}{signed}{once}{flagged}{limited}",
+                        "{:<7} {:<24} {:<14} {access:<7} {name}{exempt}{signed}{once}{flagged}{limited}{sized}",
                         route.method, route.path, route.module
                     );
                 }

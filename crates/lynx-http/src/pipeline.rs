@@ -227,6 +227,30 @@ impl HttpApp {
         }
     }
 
+    /// The largest body this request may have: its route's `max_body`, or
+    /// `default`. Asked before the body is read, so the route is found as
+    /// `handle` will find it.
+    pub fn body_limit(&self, request: &Request, default: usize) -> usize {
+        let inner = (!self.base_path.is_empty())
+            .then(|| inside(&self.base_path, &request.path))
+            .flatten();
+        let path = inner.as_deref().unwrap_or(&request.path);
+        match self.router.find(request.method.as_str(), path) {
+            Match::Found { route, .. } => route.max_body.unwrap_or(default),
+            _ => default,
+        }
+    }
+
+    /// The largest body any request may have, for sizing what is held for
+    /// bodies in progress.
+    pub fn largest_body(&self, default: usize) -> usize {
+        self.router
+            .routes()
+            .iter()
+            .filter_map(|route| route.max_body)
+            .fold(default, usize::max)
+    }
+
     pub fn router(&self) -> &Router<Handler> {
         &self.router
     }

@@ -60,6 +60,8 @@ pub(crate) struct RouteFacts {
     pub signed: bool,
     pub protected: bool,
     pub limited: bool,
+    /// The body this route takes instead of the general limit.
+    pub max_body: Option<usize>,
 }
 
 impl RouteFacts {
@@ -71,6 +73,7 @@ impl RouteFacts {
             signed: route.signed,
             protected: route.auth || !route.can.is_empty(),
             limited: matches!(route.rate_limit, Some(Ok(_))),
+            max_body: route.max_body,
         }
     }
 
@@ -197,8 +200,37 @@ fn limits(config: &Config, routes: &[RouteFacts]) -> Vec<Finding> {
         ));
     }
     let body = config.u64("http.max_body_bytes", 1024 * 1024);
-    found.push(ok(format!("Request bodies are capped at {} KiB.", body / 1024)));
+    found.push(ok(format!("Request bodies are capped at {}.", size(body))));
+    // Anybody can send each of these that much, and every one in progress is held in memory.
+    let large: Vec<String> = routes
+        .iter()
+        .filter(|r| !r.protected && !r.signed)
+        .filter_map(|r| r.max_body.filter(|max| *max as u64 > body).map(|max| (r, max)))
+        .map(|(r, max)| format!("{} (up to {})", r.named(), size(max as u64)))
+        .collect();
+    if !large.is_empty() {
+        found.push(finding(
+            Severity::Warn,
+            format!(
+                "{} route(s) take a larger body than http.max_body_bytes and require nobody.",
+                large.len()
+            ),
+            format!(
+                "{}. Add `.auth()` unless anybody should be able to upload that much.",
+                large.join(", ")
+            ),
+        ));
+    }
     found
+}
+
+/// A size for people: `512 KiB`, `20 MiB`.
+pub(crate) fn size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1024 * 1024 && b % (1024 * 1024) == 0 => format!("{} MiB", b / (1024 * 1024)),
+        b if b >= 1024 => format!("{} KiB", b / 1024),
+        b => format!("{b} bytes"),
+    }
 }
 
 fn proxies(config: &Config) -> Vec<Finding> {
@@ -513,6 +545,7 @@ mod tests {
             signed: false,
             protected: false,
             limited: false,
+            max_body: None,
         }
     }
 
@@ -559,6 +592,32 @@ mod tests {
         ] {
             assert!(warned.contains(expected), "{expected} missing from:\n{warned}");
         }
+    }
+
+    #[test]
+    fn an_open_route_that_takes_more_than_the_general_limit_is_named() {
+        let mut upload = route("POST", "/upload");
+        upload.max_body = Some(20 * 1024 * 1024);
+        let mut small = route("POST", "/note");
+        small.max_body = Some(1024);
+        let mut owned = route("POST", "/avatar");
+        owned.max_body = Some(8 * 1024 * 1024);
+        owned.protected = true;
+        let found = findings(&config(&[]), &[upload, small, owned], false, &nothing());
+        let warned = titles(&found, Severity::Warn).join(
+            "
+",
+        );
+        assert!(warned.contains("1 route(s) take a larger body"), "{warned}");
+        let detail = found.iter().find(|f| f.title.contains("larger body")).unwrap();
+        assert!(
+            detail.detail.contains("POST /upload (up to 20 MiB)"),
+            "{}",
+            detail.detail
+        );
+        assert!(!detail.detail.contains("/note") && !detail.detail.contains("/avatar"));
+        assert_eq!(size(1024 * 1024), "1 MiB");
+        assert_eq!(size(1536 * 1024), "1536 KiB");
     }
 
     #[test]

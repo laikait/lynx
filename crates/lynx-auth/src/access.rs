@@ -195,16 +195,36 @@ impl Authorizer {
         is_name(name)
     }
 
-    // A role nothing declares grants nothing.
+    /// Whether `text` can be a token's scope: a capability name, `invoice.*` or `*`.
+    pub fn is_scope(text: &str) -> bool {
+        is_grant(text)
+    }
+
+    /// Whether the scope covers at least one declared capability: one that
+    /// covers none is a typo, and would give a token that can do nothing.
+    pub fn scope_is_used(&self, scope: &str) -> bool {
+        self.access
+            .permissions
+            .keys()
+            .any(|capability| covers(scope, capability))
+    }
+
+    // A role nothing declares grants nothing. A token's scopes only narrow: what
+    // they cover and the roles do not is still refused.
     fn granted(&self, identity: &Identity, capability: &str) -> bool {
         let declared = identity
             .roles
             .iter()
             .filter_map(|role| self.flattened.get(role))
             .flatten();
-        declared
+        let by_role = declared
             .chain(identity.stored_roles.values().flatten())
-            .any(|grant| covers(grant, capability))
+            .any(|grant| covers(grant, capability));
+        by_role
+            && identity
+                .scopes
+                .as_ref()
+                .is_none_or(|scopes| scopes.iter().any(|scope| covers(scope, capability)))
     }
 
     /// The declared capabilities this identity's roles cover.

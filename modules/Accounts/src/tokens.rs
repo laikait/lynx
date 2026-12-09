@@ -1,11 +1,13 @@
 //! API tokens of accounts. A token acts as its account, with all its roles, until
 //! it expires, is revoked, or the account is suspended. Changing the password
-//! does not end it.
+//! does not end it. A token may be limited to some of what its account may do
+//! (its scopes), never more.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use lynx::{
-    Account, BoxFuture, Error, Input, Query, Result, TokenProvider, UserProvider, Value, generate_token,
+    Account, Authorizer, BoxFuture, Error, Input, Query, Result, TokenProvider, UserProvider, generate_token,
     token_fingerprint,
 };
 use serde::Deserialize;
@@ -24,12 +26,56 @@ pub struct ListedToken {
     /// Seconds since 1970.
     pub created_at: i64,
     pub expires_at: Option<i64>,
+    /// What the token is limited to, separated by commas; none for all its account's access.
+    pub scopes: Option<String>,
+}
+
+fn split(scopes: &str) -> impl Iterator<Item = &str> {
+    scopes.split(',').map(str::trim).filter(|s| !s.is_empty())
 }
 
 impl Accounts {
     /// A new token for an account, to be handed over now: only its fingerprint
     /// is kept. With no `days` it does not expire.
     pub async fn create_token(&self, email: &str, name: &str, days: Option<u32>) -> Result<String> {
+        self.insert_token(email, name, days, None).await
+    }
+
+    /// `create_token` for one that may do only what `scopes` cover, such as
+    /// `orders.read` or `invoice.*`, and only if its account may too. At least
+    /// one is needed, each must be a capability name, `name.*` or `*`, and each
+    /// must cover something a module declares: a misspelt scope would give a
+    /// token that can do nothing.
+    pub async fn create_scoped_token(
+        &self,
+        email: &str,
+        name: &str,
+        days: Option<u32>,
+        scopes: &[&str],
+    ) -> Result<String> {
+        let wanted: BTreeSet<&str> = scopes.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        if wanted.is_empty() {
+            return Err(Error::internal(
+                "name at least one scope, or make a token without any to give it all its account's access",
+            ));
+        }
+        for scope in &wanted {
+            if !Authorizer::is_scope(scope) {
+                return Err(Error::internal(format!(
+                    "\"{scope}\" is not a scope: a capability name, \"name.*\" or \"*\""
+                )));
+            }
+            if !self.authorizer.scope_is_used(scope) {
+                return Err(Error::internal(format!(
+                    "no capability matches the scope \"{scope}\"; auth:access lists them"
+                )));
+            }
+        }
+        let joined = wanted.into_iter().collect::<Vec<_>>().join(",");
+        self.insert_token(email, name, days, Some(joined)).await
+    }
+
+    async fn insert_token(&self, email: &str, name: &str, days: Option<u32>, scopes: Option<String>) -> Result<String> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > LONGEST_NAME {
             return Err(Error::internal(format!(
@@ -47,6 +93,9 @@ impl Accounts {
         if let Some(days) = days {
             row.push(("expires_at", (created + i64::from(days) * 86400).into()));
         }
+        if let Some(scopes) = scopes {
+            row.push(("scopes", scopes.into()));
+        }
         Query::table(TABLE).insert(&mut self.db()?, row).await?;
         Ok(token)
     }
@@ -55,7 +104,7 @@ impl Accounts {
     pub async fn tokens(&self, email: &str) -> Result<Vec<ListedToken>> {
         let account = self.existing(email).await?;
         let query = Query::table(TABLE)
-            .select(&["id", "name", "created_at", "expires_at"])
+            .select(&["id", "name", "created_at", "expires_at", "scopes"])
             .filter("account_id", "=", id_of(&account)?)
             .order_by("id");
         query.get_as(&mut self.db()?).await
@@ -79,12 +128,20 @@ impl TokenProvider for Accounts {
         Box::pin(async move {
             let now = now()?;
             let query = Query::table(TABLE)
+                .select(&["account_id", "scopes"])
                 .filter("fingerprint", "=", token_fingerprint(token))
                 .filter_any(|any| any.filter_null("expires_at").filter("expires_at", ">", now));
-            match query.value(&mut self.db()?, "account_id").await? {
-                Some(Value::Int(id)) => self.by_id(&id.to_string()).await,
-                _ => Ok(None),
+            let Some(row) = query.first(&mut self.db()?).await? else {
+                return Ok(None);
+            };
+            let Some(mut account) = self.by_id(&row.int("account_id")?.to_string()).await? else {
+                return Ok(None);
+            };
+            // No scopes in the row: all its account's access. Empty ones: none.
+            if let Ok(scopes) = row.text("scopes") {
+                account.identity.scopes = Some(split(scopes).map(str::to_owned).collect());
             }
+            Ok(Some(account))
         })
     }
 }
@@ -98,7 +155,13 @@ pub(crate) async fn create(input: Input, accounts: Arc<Accounts>) -> Result<()> 
         None => DEFAULT_DAYS,
     };
     let days = Some(days).filter(|d| *d > 0);
-    let token = accounts.create_token(email, name, days).await?;
+    let token = match input.value("scopes") {
+        Some(scopes) => {
+            let scopes: Vec<&str> = split(scopes).collect();
+            accounts.create_scoped_token(email, name, days, &scopes).await?
+        }
+        None => accounts.create_token(email, name, days).await?,
+    };
     // The token alone on standard output, so that a script can take it.
     println!("{token}");
     let until = match days {
@@ -124,8 +187,12 @@ pub(crate) async fn list(input: Input, accounts: Arc<Accounts>) -> Result<()> {
             Some(at) if at <= now => format!("expired {} UTC", utc(at)),
             Some(at) => format!("expires {} UTC", utc(at)),
         };
+        let scopes = match &token.scopes {
+            Some(scopes) => format!("  [{scopes}]"),
+            None => String::new(),
+        };
         println!(
-            "{:<6} made {} UTC  {until:<28} {}",
+            "{:<6} made {} UTC  {until:<28} {}{scopes}",
             token.id,
             utc(token.created_at),
             token.name

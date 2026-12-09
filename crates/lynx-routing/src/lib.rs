@@ -73,6 +73,9 @@ pub struct Route<H> {
     pub can: Vec<&'static str>,
     /// Per client address. An unreadable one keeps its text, to stop the boot.
     pub rate_limit: Option<std::result::Result<Limit, String>>,
+    /// The largest request body this route takes, in bytes, instead of
+    /// `http.max_body_bytes`; past it, a 413.
+    pub max_body: Option<usize>,
     /// What the API description says about the route; without it the route is left out.
     pub openapi: Option<lynx_openapi::Operation>,
     constraints: HashMap<String, String>,
@@ -93,6 +96,7 @@ impl<H> Route<H> {
             auth: false,
             can: Vec::new(),
             rate_limit: None,
+            max_body: None,
             openapi: None,
             constraints: HashMap::new(),
         }
@@ -113,6 +117,7 @@ impl<H> Route<H> {
             auth: self.auth,
             can: self.can,
             rate_limit: self.rate_limit,
+            max_body: self.max_body,
             openapi: self.openapi,
             constraints: self.constraints,
         })
@@ -166,6 +171,15 @@ impl<H> Route<H> {
     /// At most this often from one client address, as in `"60/1m"`; past it, a 429.
     pub fn rate_limit(&mut self, limit: &str) -> &mut Self {
         self.rate_limit = Some(Limit::parse(limit).map_err(|_| limit.to_owned()));
+        self
+    }
+
+    /// The largest request body this route takes, in bytes, instead of
+    /// `http.max_body_bytes`: more for an upload, less for a route that takes
+    /// a few fields. A body over it is refused with a 413 before the handler
+    /// runs. Every request in progress counts against `http.max_buffered_bytes`.
+    pub fn max_body(&mut self, bytes: usize) -> &mut Self {
+        self.max_body = Some(bytes);
         self
     }
 
@@ -512,6 +526,8 @@ fn keeps_protections<H>(new: &Route<H>, old: &Route<H>) -> Result<()> {
         "the CSRF check"
     } else if old.rate_limit.is_some() && new.rate_limit.is_none() {
         "the rate limit"
+    } else if old.max_body.is_some_and(|old| new.max_body.is_none_or(|new| new > old)) {
+        "the body size limit"
     } else {
         return Ok(());
     };
@@ -657,6 +673,25 @@ mod tests {
             assert!(compile(path, drops[2], exempt).is_err(), "{path}");
             assert!(compile(path, exempt, drops[2]).is_ok(), "{path}");
         }
+    }
+
+    #[test]
+    fn a_replacement_may_not_take_a_larger_body_than_the_route_it_replaces() {
+        let compile = |old: Option<usize>, new: Option<usize>| {
+            let make = |max: Option<usize>, module: &'static str| {
+                let mut route = Route::new("POST", "/a", module, 1u8);
+                if let Some(max) = max {
+                    route.max_body(max);
+                }
+                route
+            };
+            Router::compile(vec![make(old, "First"), make(new, "Second")])
+        };
+        assert!(compile(Some(10), Some(100)).is_err());
+        assert!(compile(Some(10), None).is_err());
+        assert!(compile(Some(10), Some(10)).is_ok());
+        assert!(compile(Some(10), Some(1)).is_ok());
+        assert!(compile(None, Some(100)).is_ok());
     }
 
     #[test]
