@@ -94,6 +94,33 @@ impl Accounts {
         held.delete(&mut db).await.map(drop)
     }
 
+    /// The emails of the accounts that hold a role, declared or kept in the database.
+    pub async fn holders(&self, role: &str) -> Result<Vec<String>> {
+        let mut db = self.db()?;
+        let table = if self.authorizer.has_role(role) {
+            crate::ROLES
+        } else {
+            HELD
+        };
+        let ids = Query::table(table)
+            .filter("role", "=", role)
+            .column(&mut db, "account_id")
+            .await?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let found = Query::table(crate::TABLE)
+            .select(&["email"])
+            .filter_in("id", ids)
+            .order_by("email");
+        found
+            .get(&mut db)
+            .await?
+            .iter()
+            .map(|row| row.text("email").map(str::to_owned))
+            .collect()
+    }
+
     pub(crate) async fn grant_stored(&self, account_id: i64, role: &str) -> Result<()> {
         let mut db = self.db()?;
         let defined = Query::table(DEFINITIONS).filter("role", "=", role);

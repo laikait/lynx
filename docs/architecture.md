@@ -582,7 +582,8 @@ Differences from LPHP:
 - As with a reset, LPHP puts verification in the engine, behind an `EmailVerifiable` provider; here it is the `EmailVerification` service of `Accounts`. The token is encrypted rather than signed. With a queue the mail is a job; under `sync` the request waits for it.
 - API tokens follow LPHP: the token goes before the session, one that stands for nobody leaves the session to speak (except on a route without the CSRF check, where the session never does), and only a fingerprint is stored. A token has all its account's roles unless it is made with scopes (below). A new password does not end it.
 - `TokenProvider` is declared with `token_provider`, apart from the user provider, where LPHP's extends it. The token reaches `Auth` as `Bearer` in the request context.
-- LPHP leaves storing tokens to the application. `Accounts` does it here, with commands only: there is no page or endpoint where users make their own. A token expires after 90 days unless told otherwise.
+- LPHP leaves storing tokens to the application. `Accounts` does it here: on the command line, and at `/account/tokens`, where somebody makes, sees and ends their own. A token made on the command line expires after 90 days unless told otherwise.
+- **Self-service.** Making a token asks for the password again, as changing how an account is protected does, so that a browser left logged in, or a token, cannot make another. The maker names it, picks 30, 90 or 365 days (a token that does not expire is for an administrator, on the command line), and either ticks what it may do or chooses everything they may do. Only capabilities the maker holds are offered, and each is checked again, so a token never holds more than its maker does. An account holds at most 25 tokens, expired ones included; making one is limited to 5 a minute. The token is shown once, on the page that answers, with `Cache-Control: no-store`; the list shows names, dates and scopes, never the token. A token limited to some scopes is refused these pages with a 403.
 
 Not yet: social login. `accounts:password` also sets a password, for whoever has no mail.
 
@@ -598,6 +599,10 @@ LPHP's model: a module declares capabilities and roles, a role grants capabiliti
 - It cannot take the name of a declared role. Should a module declare that name later, the two stay apart: the database assignment gets only what the database role holds.
 - Deleting a role takes it from every account.
 
+**Guests.** `auth.guest_roles = ["viewer"]` gives those declared roles to everybody who is not logged in, so a check in code, such as a handler that calls `authorizer.authorize`, MCP with `mcp.allow_guests`, or a feature flag for a role, sees them. A guest still has no id and is still `is_guest()`: a refusal is a 401, a route with `.auth()` or `.can(..)` still wants a login first, and a role the database keeps is never given to a guest. `Auth::guest()` is the identity a guest gets.
+
+**Pages.** `Accounts` declares the capability `accounts.roles.manage` (the `admin` role holds it). Whoever holds it has `/account/roles`: every role with what it holds and who has it; a form to make a database role or replace one; and for each role, forms to give it to an account by email, take it away, and delete it if it is kept in the database. A module's roles are shown and given and taken, never changed. The same limits as for API tokens: each change asks for the password again, a token limited to some scopes gets a 403, and nobody gives, takes away, changes or deletes a role that holds anything they do not hold themselves, so managing roles is not a way to become an administrator. Only the capabilities the manager holds are offered, and each is checked again. Nobody changes their own roles on this page. Each change is limited to 20 a minute.
+
 Differences from LPHP:
 
 - The declarations are `m.capability` and `m.role`, and the route method is `.can`.
@@ -606,8 +611,8 @@ Differences from LPHP:
 - Database roles are set as a comma-separated list, where LPHP reads a JSON file of booleans. There `{}` empties a role; here an empty role is refused and `accounts:role:delete`, which LPHP does not have, removes it.
 - `accounts:grant` and `accounts:revoke` serve both kinds, where LPHP has `accounts:role:grant` and `accounts:role:revoke`. Giving or taking a database role does not log the account out, as it does in LPHP.
 - Assignments of database roles have a table of their own, where LPHP marks them with a column.
-- Roles are managed on the command line only.
-- Guests hold no roles; there is no setting to give them some.
+- Roles are managed on the command line and at `/account/roles` (below), which LPHP has no page for.
+- `auth.guest_roles` is as in LPHP, with two differences: it takes declared roles only (a role nothing declares stops the boot, where LPHP drops it), and a route still asks a guest to log in before it looks at `.can`, as LPHP's guard does. Guest roles count in checks in code (`authorizer.authorize` in a handler, MCP, feature flags).
 - Templates have no `can` function: a handler or slot data function decides what to show.
 
 ### Validation
@@ -1137,7 +1142,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Guest roles, pages to manage roles, self-service for API tokens, social login. **Not reviewed; not ready for production.** |
+| Security | Social login. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |

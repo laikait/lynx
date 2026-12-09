@@ -72,6 +72,15 @@ impl Identity {
         }
     }
 
+    /// A guest holding these declared roles: what `auth.guest_roles` gives to
+    /// everybody who is not logged in. A guest never holds a role of the provider's.
+    pub fn guest_with(roles: &[String]) -> Self {
+        Self {
+            roles: roles.to_vec(),
+            ..Self::guest()
+        }
+    }
+
     pub fn is_guest(&self) -> bool {
         self.id.is_empty()
     }
@@ -154,6 +163,8 @@ pub struct Auth {
     devices: Arc<KnownDevices>,
     // None when no module keeps API tokens.
     tokens: Option<Arc<dyn TokenProvider>>,
+    // Declared roles that everybody not logged in holds (`auth.guest_roles`).
+    guest_roles: Vec<String>,
 }
 
 impl Auth {
@@ -173,7 +184,21 @@ impl Auth {
             throttle,
             devices,
             tokens: None,
+            guest_roles: Vec::new(),
         }
+    }
+
+    /// Gives these declared roles to everybody who is not logged in. Checks
+    /// of what a guest may do, in code, then see them; a route that is
+    /// `.auth()` or `.can(..)` still asks for a login first.
+    pub fn with_guest_roles(mut self, roles: Vec<String>) -> Self {
+        self.guest_roles = roles;
+        self
+    }
+
+    /// Who somebody not logged in is.
+    pub fn guest(&self) -> Identity {
+        Identity::guest_with(&self.guest_roles)
     }
 
     /// Lets requests say who they are with an API token.
@@ -191,7 +216,7 @@ impl Auth {
         let current = ctx.get_or_insert_with(Current::default);
         if let Some((identity, by_session)) = current.lock().as_ref() {
             return Ok(if exempt && *by_session {
-                Identity::guest()
+                self.guest()
             } else {
                 identity.clone()
             });
@@ -201,11 +226,11 @@ impl Auth {
             return Ok(identity);
         }
         if exempt {
-            return Ok(Identity::guest());
+            return Ok(self.guest());
         }
         let found = self.resume(ctx).await?;
         let by_session = found.is_some();
-        let identity = found.unwrap_or_else(Identity::guest);
+        let identity = found.unwrap_or_else(|| self.guest());
         *current.lock() = Some((identity.clone(), by_session));
         Ok(identity)
     }
@@ -357,7 +382,7 @@ impl Auth {
         if self.sessions.is_resumable(ctx) {
             self.sessions.open(ctx).await?.invalidate();
         }
-        *ctx.get_or_insert_with(Current::default).lock() = Some((Identity::guest(), false));
+        *ctx.get_or_insert_with(Current::default).lock() = Some((self.guest(), false));
         if previous.is_guest() {
             return Ok(());
         }

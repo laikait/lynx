@@ -16,7 +16,7 @@ use crate::{Accounts, id_of, normalised, now, utc};
 
 const TABLE: &str = "account_tokens";
 const DEFAULT_DAYS: u32 = 90;
-const LONGEST_NAME: usize = 100;
+pub(crate) const LONGEST_NAME: usize = 100;
 
 /// A token as `tokens` reports it. The token itself cannot be shown again.
 #[derive(Deserialize)]

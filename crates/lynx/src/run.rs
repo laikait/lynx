@@ -443,7 +443,7 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
                     Some(login) => auth.find(login).await?.ok_or_else(|| {
                         Error::internal(format!("--user {login}: no active account with this login or id"))
                     })?,
-                    None => lynx_auth::Identity::guest(),
+                    None => auth.guest(),
                 };
                 // Everything else this process says goes to standard error.
                 let session = lynx_mcp::Session::new(identity, "stdio");

@@ -312,6 +312,7 @@ impl Engine {
         builder.shared(devices.clone());
         let users = only("user provider", &contexts, |c| c.users)?;
         let api_tokens = only("token provider", &contexts, |c| c.tokens)?;
+        let guest_roles = config.strings("auth.guest_roles");
         builder.singleton(move |b| {
             let users = match users {
                 Some(get) => get(b)?,
@@ -325,6 +326,7 @@ impl Engine {
                 throttle.map(|throttle| (throttle, login_limiter.clone())),
                 b.get::<KnownDevices>()?,
             );
+            let auth = auth.with_guest_roles(guest_roles.clone());
             Ok(match api_tokens {
                 Some(get) => auth.with_tokens(get(b)?),
                 None => auth,
@@ -348,6 +350,14 @@ impl Engine {
         });
         builder.singleton(move |b| Ok(Features::new(flags.clone(), b.get::<Auth>()?, b.get::<Filters>()?)));
         let access = access(&mut contexts)?;
+        // Checked here, so that a role nobody declares stops the boot rather than
+        // granting guests nothing. A role the database keeps cannot go to guests.
+        let guests = config.strings("auth.guest_roles");
+        if let Some(unknown) = guests.iter().find(|role| !access.has_role(role)) {
+            return Err(Error::boot(format!(
+                "auth.guest_roles names \"{unknown}\", which no enabled module declares as a role"
+            )));
+        }
         builder.singleton(move |b| Authorizer::new(access, b.get::<Filters>()?));
         // Both are made here, not when first asked for, so that a mistake in
         // config/client.toml or config/webhooks.toml stops the boot.

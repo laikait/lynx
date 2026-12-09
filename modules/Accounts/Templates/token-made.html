@@ -1,0 +1,9 @@
+{% extends "layout" %}
+{% block title %}Your new token{% endblock %}
+{% block content %}
+<h1>Your new token</h1>
+<p>This is the token "{{ name }}". It works for {{ days }} days. Copy it now: it cannot be shown again, and nobody here can read it back to you.</p>
+<p><code>{{ token }}</code></p>
+<p>Send it as <code>Authorization: Bearer …</code>. Keep it like a password.</p>
+<p><a href="{{ url("account.tokens") }}">Done</a></p>
+{% endblock %}

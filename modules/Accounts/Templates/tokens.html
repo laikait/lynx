@@ -1,0 +1,43 @@
+{% extends "layout" %}
+{% block title %}API tokens{% endblock %}
+{% block content %}
+<h1>API tokens</h1>
+{% if status %}<p role="status">{{ status }}</p>{% endif %}
+<p>A token lets a program act as you, without your password. It can never do more than you can.</p>
+<h2>Your tokens</h2>
+{% if tokens %}
+<ul>
+{% for token in tokens %}<li>
+<strong>{{ token.name }}</strong>, made {{ token.created }} UTC,
+{% if token.expired %}expired {{ token.expires }} UTC{% elif token.expires %}works until {{ token.expires }} UTC{% else %}does not expire{% endif %}.
+{% if token.scopes %}May only: {% for scope in token.scopes %}<code>{{ scope }}</code>{% if not loop.last %}, {% endif %}{% endfor %}.{% else %}May do everything you may.{% endif %}
+<form method="post" action="{{ url("account.tokens.revoke", id=token.id) }}">
+{{ csrf_field() }}
+<button>End it</button>
+</form>
+</li>
+{% endfor %}</ul>
+{% else %}
+<p>You have none.</p>
+{% endif %}
+<h2>Make one</h2>
+{% if full %}
+<p>You hold {{ most }} tokens, which is the most. End one to make another.</p>
+{% else %}
+<form method="post" action="{{ url("account.tokens.make") }}">
+{{ csrf_field() }}
+<label>Name, to tell it apart <input name="name" maxlength="{{ longest_name }}" required></label>
+<label>It works for <select name="days">{% for days in lifetimes %}<option value="{{ days }}"{% if days == 90 %} selected{% endif %}>{{ days }} days</option>{% endfor %}</select></label>
+<fieldset>
+<legend>What it may do</legend>
+<label><input type="radio" name="access" value="some" checked> Only what I tick</label>
+{% for capability in capabilities %}<label><input type="checkbox" name="scope:{{ capability.name }}" value="on"> <code>{{ capability.name }}</code>{% if capability.description %} {{ capability.description }}{% endif %}</label>
+{% endfor %}
+<label><input type="radio" name="access" value="all"> Everything I may do</label>
+</fieldset>
+<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+<button>Make the token</button>
+</form>
+{% endif %}
+<p><a href="{{ url("account") }}">Back to your account</a></p>
+{% endblock %}

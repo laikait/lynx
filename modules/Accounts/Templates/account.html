@@ -30,6 +30,9 @@
 </form>
 {% if can_two_factor %}<p><a href="{{ url("account.two-factor") }}">Two-factor login</a></p>
 {% endif %}
+<p><a href="{{ url("account.tokens") }}">API tokens</a></p>
+{% if can_roles %}<p><a href="{{ url("account.roles") }}">Roles</a></p>
+{% endif %}
 <form method="post" action="{{ url("logout") }}">
 {{ csrf_field() }}
 <button>Log out</button>

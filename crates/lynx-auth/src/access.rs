@@ -129,6 +129,10 @@ impl Access {
         Ok(())
     }
 
+    pub fn has_role(&self, name: &str) -> bool {
+        self.roles.contains_key(name)
+    }
+
     // A role's own grants and everything it inherits.
     fn flatten<'a>(&'a self, name: &'a str, path: &mut Vec<&'a str>, into: &mut BTreeSet<String>) -> Result<()> {
         if path.contains(&name) {
@@ -225,6 +229,20 @@ impl Authorizer {
                 .scopes
                 .as_ref()
                 .is_none_or(|scopes| scopes.iter().any(|scope| covers(scope, capability)))
+    }
+
+    /// The declared capabilities a declared role grants, what it inherits included.
+    /// `None` when no module declares the role.
+    pub fn role_capabilities(&self, role: &str) -> Option<Vec<&str>> {
+        let grants = self.flattened.get(role)?;
+        Some(
+            self.access
+                .permissions
+                .keys()
+                .map(String::as_str)
+                .filter(|capability| grants.iter().any(|grant| covers(grant, capability)))
+                .collect(),
+        )
     }
 
     /// The declared capabilities this identity's roles cover.

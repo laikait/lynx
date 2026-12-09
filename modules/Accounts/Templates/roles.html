@@ -1,0 +1,51 @@
+{% extends "layout" %}
+{% block title %}Roles{% endblock %}
+{% block content %}
+<h1>Roles</h1>
+{% if status %}<p role="status">{{ status }}</p>{% endif %}
+<p>A role is a set of capabilities. You can only give, change or take away a role that holds nothing you do not hold yourself, and not your own.</p>
+{% for role in roles %}
+<section>
+<h2><code>{{ role.name }}</code>{% if role.declared %} (declared by a module){% endif %}</h2>
+<p>{% if role.capabilities %}Holds: {% for capability in role.capabilities %}<code>{{ capability }}</code>{% if not loop.last %}, {% endif %}{% endfor %}.{% else %}Holds no capability that a module declares now.{% endif %}</p>
+<p>{% if role.holders %}Held by: {% for email in role.holders %}{{ email }}{% if not loop.last %}, {% endif %}{% endfor %}.{% else %}Nobody has it.{% endif %}</p>
+{% if role.mine %}
+<form method="post" action="{{ url("account.roles.grant", role=role.name) }}">
+{{ csrf_field() }}
+<label>Give it to <input name="email" type="email" maxlength="254" required></label>
+<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+<button>Give</button>
+</form>
+<form method="post" action="{{ url("account.roles.revoke", role=role.name) }}">
+{{ csrf_field() }}
+<label>Take it from <input name="email" type="email" maxlength="254" required></label>
+<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+<button>Take away</button>
+</form>
+{% if not role.declared %}
+<form method="post" action="{{ url("account.roles.delete", role=role.name) }}">
+{{ csrf_field() }}
+<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+<button>Delete the role</button>
+</form>
+{% endif %}
+{% else %}
+<p>It holds more than you do, so it is not yours to change.</p>
+{% endif %}
+</section>
+{% endfor %}
+<h2>Make a role, or change one</h2>
+<p>Using the name of a role that is kept here replaces what it holds.</p>
+<form method="post" action="{{ url("account.roles.save") }}">
+{{ csrf_field() }}
+<label>Name <input name="role" maxlength="40" required pattern="[a-z0-9][a-z0-9._-]*"></label>
+<fieldset>
+<legend>What it holds</legend>
+{% for capability in capabilities %}<label><input type="checkbox" name="capability:{{ capability.name }}" value="on"> <code>{{ capability.name }}</code>{% if capability.description %} {{ capability.description }}{% endif %}</label>
+{% endfor %}
+</fieldset>
+<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>
+<button>Save the role</button>
+</form>
+<p><a href="{{ url("account") }}">Back to your account</a></p>
+{% endblock %}

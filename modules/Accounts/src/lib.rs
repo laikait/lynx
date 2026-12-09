@@ -6,7 +6,9 @@
 //! made without building again.
 
 mod reset;
+mod role_pages;
 mod roles;
+mod token_pages;
 mod tokens;
 mod two_factor;
 mod verification;
@@ -469,6 +471,10 @@ pub fn module(m: &mut ModuleContext) {
             .describe("Delete expired sessions");
     });
     // Everything any module declares. Given only on purpose, with accounts:grant.
+    m.capability(
+        role_pages::MANAGE,
+        "Make, change and delete roles, and give them to accounts and take them away.",
+    );
     m.role("admin", &["*"], &[]);
 
     m.routes(|r| {
@@ -501,6 +507,36 @@ pub fn module(m: &mut ModuleContext) {
             .name("account.two-factor.recovery")
             .auth()
             .rate_limit("5/1m");
+        r.get("/account/tokens", token_pages::page)
+            .name("account.tokens")
+            .auth();
+        r.post("/account/tokens", token_pages::make)
+            .name("account.tokens.make")
+            .auth()
+            .rate_limit("5/1m");
+        r.post("/account/tokens/{id}/revoke", token_pages::end)
+            .name("account.tokens.revoke")
+            .auth()
+            .rate_limit("20/1m");
+        r.get("/account/roles", role_pages::page)
+            .name("account.roles")
+            .can(role_pages::MANAGE);
+        r.post("/account/roles", role_pages::save)
+            .name("account.roles.save")
+            .can(role_pages::MANAGE)
+            .rate_limit("20/1m");
+        r.post("/account/roles/{role}/delete", role_pages::delete)
+            .name("account.roles.delete")
+            .can(role_pages::MANAGE)
+            .rate_limit("20/1m");
+        r.post("/account/roles/{role}/grant", role_pages::grant)
+            .name("account.roles.grant")
+            .can(role_pages::MANAGE)
+            .rate_limit("20/1m");
+        r.post("/account/roles/{role}/revoke", role_pages::revoke)
+            .name("account.roles.revoke")
+            .can(role_pages::MANAGE)
+            .rate_limit("20/1m");
         r.post("/account/email", change_email)
             .name("account.email")
             .auth()
@@ -648,6 +684,11 @@ async fn home(
     two_factor: Arc<TwoFactor>,
 ) -> Result<Response> {
     let user = auth.identity(&request.ctx).await?;
+    let can_roles = user.scopes.is_none()
+        && accounts
+            .authorizer
+            .allows(&request.ctx, &user, role_pages::MANAGE)
+            .await?;
     let status = sessions.open(&request.ctx).await?.get::<String>("status");
     let id = user.id.parse().map_err(Error::internal)?;
     let (email, verified) = accounts.address(id).await?.ok_or_else(Error::not_found)?;
@@ -657,6 +698,7 @@ async fn home(
         "verified": verified,
         "can_verify": verification.available(),
         "can_two_factor": two_factor.available(),
+        "can_roles": can_roles,
         "status": status,
         "minimum": MINIMUM_PASSWORD,
     });
