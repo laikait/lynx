@@ -30,6 +30,8 @@
 </form>
 {% if can_two_factor %}<p><a href="{{ url("account.two-factor") }}">Two-factor login</a></p>
 {% endif %}
+{% if can_sites %}<p><a href="{{ url("account.sites") }}">Sites you sign in with</a></p>
+{% endif %}
 <p><a href="{{ url("account.tokens") }}">API tokens</a></p>
 {% if can_roles %}<p><a href="{{ url("account.roles") }}">Roles</a></p>
 {% endif %}

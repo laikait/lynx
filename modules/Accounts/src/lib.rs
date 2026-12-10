@@ -8,6 +8,7 @@
 mod reset;
 mod role_pages;
 mod roles;
+mod site_pages;
 mod social;
 mod token_pages;
 mod tokens;
@@ -123,6 +124,8 @@ pub struct Accounts {
     connections: Arc<Connections>,
     passwords: Arc<Passwords>,
     authorizer: Arc<Authorizer>,
+    // Whether any site is configured to sign in with.
+    has_sites: bool,
 }
 
 // Email addresses are matched without regard to case or surrounding space.
@@ -352,6 +355,13 @@ impl Accounts {
         Ok(unchanged.update(&mut self.db()?, changes).await? > 0)
     }
 
+    // Whether the account has a password: one made by signing in with another
+    // site has none until it is set.
+    async fn has_password(&self, id: i64) -> Result<bool> {
+        let query = Query::table(TABLE).filter("id", "=", id);
+        Ok(matches!(query.value(&mut self.db()?, "password_hash").await?, Some(Value::Text(hash)) if !hash.is_empty()))
+    }
+
     // What the account of that id logs in with.
     async fn email_of(&self, id: &str) -> Result<String> {
         let id: i64 = id.parse().map_err(Error::internal)?;
@@ -421,6 +431,11 @@ pub fn module(m: &mut ModuleContext) {
                 connections: b.get::<Connections>()?,
                 passwords: b.get::<Passwords>()?,
                 authorizer: b.get::<Authorizer>()?,
+                has_sites: b
+                    .get::<Config>()?
+                    .get("auth.social.providers")
+                    .and_then(serde_json::Value::as_object)
+                    .is_some_and(|providers| !providers.is_empty()),
             })
         });
         s.singleton(|b| {
@@ -510,6 +525,10 @@ pub fn module(m: &mut ModuleContext) {
         r.get("/auth/{provider}/callback", social::callback)
             .name("social.callback")
             .rate_limit("30/1m");
+        // Apple posts its answer from its own site, without this site's CSRF token.
+        r.post("/auth/{provider}/callback", social::bounce)
+            .without_csrf()
+            .rate_limit("30/1m");
         r.post("/logout", log_out).name("logout");
         r.get("/account", home).name("account").auth();
         r.post("/account/password", change_own_password)
@@ -535,6 +554,15 @@ pub fn module(m: &mut ModuleContext) {
             .name("account.two-factor.recovery")
             .auth()
             .rate_limit("5/1m");
+        r.get("/account/sites", site_pages::page).name("account.sites").auth();
+        r.post("/account/sites/{provider}/link", site_pages::link)
+            .name("account.sites.link")
+            .auth()
+            .rate_limit("10/1m");
+        r.post("/account/sites/{provider}/unlink", site_pages::unlink)
+            .name("account.sites.unlink")
+            .auth()
+            .rate_limit("10/1m");
         r.get("/account/tokens", token_pages::page)
             .name("account.tokens")
             .auth();
@@ -734,6 +762,7 @@ async fn home(
         "can_verify": verification.available(),
         "can_two_factor": two_factor.available(),
         "can_roles": can_roles,
+        "can_sites": accounts.has_sites,
         "status": status,
         "minimum": MINIMUM_PASSWORD,
     });

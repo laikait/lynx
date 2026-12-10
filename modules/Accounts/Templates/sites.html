@@ -1,0 +1,34 @@
+{% extends "layout" %}
+{% block title %}Sites you sign in with{% endblock %}
+{% block content %}
+<h1>Sites you sign in with</h1>
+{% if status %}<p role="status">{{ status }}</p>{% endif %}
+<p>A linked site lets you sign in here by signing in there.{% if not has_password %} Your account has no password, so these are the only ways in.{% endif %}</p>
+{% if sites %}
+<ul>
+{% for site in sites %}<li>
+<strong>{{ site.label }}</strong>:
+{% if site.linked %}linked since {{ site.linked }} UTC{% if site.gone %}, though it can no longer be signed in with{% endif %}.
+{% if last %}
+It is your only way in, so it cannot be unlinked until you set a password.
+{% else %}
+<form method="post" action="{{ url("account.sites.unlink", provider=site.name) }}">
+{{ csrf_field() }}
+{% if has_password %}<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>{% endif %}
+<button>Unlink</button>
+</form>
+{% endif %}
+{% else %}not linked.
+<form method="post" action="{{ url("account.sites.link", provider=site.name) }}">
+{{ csrf_field() }}
+{% if has_password %}<label>Current password <input name="current_password" type="password" autocomplete="current-password" required></label>{% endif %}
+<button>Link {{ site.label }}</button>
+</form>
+{% endif %}
+</li>
+{% endfor %}</ul>
+{% else %}
+<p>No site is set up to sign in with.</p>
+{% endif %}
+<p><a href="{{ url("account") }}">Back to your account</a></p>
+{% endblock %}

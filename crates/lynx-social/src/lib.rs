@@ -1,5 +1,5 @@
-//! Signing in with another site: Google, Microsoft, GitHub, Facebook, or any
-//! OpenID Connect issuer.
+//! Signing in with another site: Google, Microsoft, Apple, GitHub, Facebook, or
+//! any OpenID Connect issuer.
 //!
 //! The flow is the authorization-code flow with PKCE. The state, the PKCE verifier
 //! and the OpenID nonce are made for each sign-in, kept in a short-lived cookie
@@ -11,6 +11,7 @@
 //! This crate only says who the other site says somebody is: [`SocialUser`]. Which
 //! account that is, is for the application's user store to decide.
 
+mod apple;
 mod facebook;
 mod github;
 mod jwt;
@@ -30,6 +31,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+pub use apple::AppleSettings;
 pub use facebook::Facebook;
 pub use github::GitHub;
 pub use oidc::{Oidc, OidcSettings};
@@ -103,6 +105,9 @@ struct Flow {
     r: Option<String>,
     /// Expires, in seconds since 1970.
     x: u64,
+    /// The account this links the other site to, instead of signing in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    a: Option<String>,
 }
 
 /// What a finished callback gives.
@@ -111,6 +116,10 @@ pub struct Arrived {
     pub user: SocialUser,
     /// A path on this site, if the sign-in began with one.
     pub return_to: Option<String>,
+    /// The id of the account this began as a link for, with
+    /// [`Social::redirect_to_link`]. Who is logged in now has to be checked
+    /// against it.
+    pub linking: Option<String>,
 }
 
 /// The providers an application has configured, and the flow.
@@ -139,6 +148,16 @@ fn local_path(path: Option<&str>) -> Option<String> {
         && !path.starts_with("/\\")
         && !path.chars().any(char::is_control);
     good.then(|| path.to_owned())
+}
+
+// A name as it may be shown: no control characters, at most 100 characters.
+fn shown_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 fn parameter(request: &Request, name: &str) -> Option<String> {
@@ -200,7 +219,7 @@ impl Social {
 
     /// What `auth.social` in the configuration says: `register`, and a table for
     /// each provider under `providers`, named for the provider (`google`,
-    /// `microsoft`, `github`, `facebook`) or with a `driver` (`oidc`, and the
+    /// `microsoft`, `apple`, `github`, `facebook`) or with a `driver` (`oidc`, and the
     /// others). A mistake stops the boot.
     pub fn from_config(
         config: &Config,
@@ -240,6 +259,27 @@ impl Social {
                     (settings.scopes, settings.parameters) = (scopes, parameters);
                     Arc::new(Oidc::new(client, cache.clone(), settings)?)
                 }
+                "apple" => {
+                    let private_key = match (setting(table, "private_key"), setting(table, "private_key_file")) {
+                        ("", "") => {
+                            return Err(oauth::misconfigured(name, "private_key or private_key_file is needed."));
+                        }
+                        ("", file) => std::fs::read_to_string(file).map_err(|e| {
+                            oauth::misconfigured(name, &format!("private_key_file cannot be read: {e}."))
+                        })?,
+                        (key, _) => key.to_owned(),
+                    };
+                    let settings = AppleSettings {
+                        name: name.clone(),
+                        client_id: id.to_owned(),
+                        team_id: setting(table, "team_id").to_owned(),
+                        key_id: setting(table, "key_id").to_owned(),
+                        private_key,
+                        scopes,
+                        parameters,
+                    };
+                    Arc::new(Oidc::apple(client, cache.clone(), settings)?)
+                }
                 "github" => Arc::new(GitHub::new(client, id, secret, scopes, parameters)?),
                 "facebook" => {
                     let trust = table.get("trust_email").and_then(Value::as_bool).unwrap_or(false);
@@ -248,7 +288,7 @@ impl Social {
                 other => {
                     return Err(oauth::misconfigured(
                         name,
-                        &format!("there is no driver \"{other}\": google, microsoft, github, facebook or oidc."),
+                        &format!("there is no driver \"{other}\": google, microsoft, apple, github, facebook or oidc."),
                     ));
                 }
             };
@@ -281,6 +321,29 @@ impl Social {
     /// Sends the visitor to the provider, and keeps the flow in a cookie.
     /// `callback` is the whole address the provider sends them back to.
     pub async fn redirect(&self, name: &str, callback: &str, return_to: Option<&str>) -> Result<Response> {
+        self.begin(name, callback, return_to, None).await
+    }
+
+    /// As [`Social::redirect`], to link the account with id `account` to who the
+    /// visitor is at the other site, instead of signing in: [`Arrived::linking`]
+    /// says so on the way back.
+    pub async fn redirect_to_link(
+        &self,
+        name: &str,
+        callback: &str,
+        account: &str,
+        return_to: Option<&str>,
+    ) -> Result<Response> {
+        self.begin(name, callback, return_to, Some(account.to_owned())).await
+    }
+
+    async fn begin(
+        &self,
+        name: &str,
+        callback: &str,
+        return_to: Option<&str>,
+        linking: Option<String>,
+    ) -> Result<Response> {
         let provider = self.provider(name)?;
         let flow = Flow {
             p: name.to_owned(),
@@ -289,6 +352,7 @@ impl Social {
             n: random(32)?,
             r: local_path(return_to),
             x: now() + TTL,
+            a: linking,
         };
         let challenge = jwt::encode(&Sha256::digest(flow.v.as_bytes()));
         let url = provider
@@ -299,8 +363,8 @@ impl Social {
         cookie.max_age = Some(TTL);
         cookie.secure = self.secure;
         // Lax: the provider sends the visitor back with a GET, a top-level
-        // navigation, which brings it. A provider that posts its callback from
-        // its own site would need None; none that is built does.
+        // navigation, which brings it. One that posts its answer from its own
+        // site (Apple) is sent on as a GET by `bounce`, so None is never needed.
         Response::redirect(&url)?.with_cookie(&cookie)
     }
 
@@ -325,11 +389,56 @@ impl Social {
         if flow.p != name || !bool::from(flow.s.as_bytes().ct_eq(state.as_bytes())) {
             return Err(stale());
         }
-        let user = provider.user(&code, callback, &flow.v, &flow.n).await?;
+        let mut user = provider.user(&code, callback, &flow.v, &flow.n).await?;
+        // Apple says a name only in its first answer, and not in the token:
+        // `bounce` carries it here. Only ever a name to show.
+        if user.name.trim().is_empty()
+            && let Some(name) = parameter(request, "name")
+        {
+            user.name = shown_name(&name);
+        }
         Ok(Arrived {
             user,
             return_to: flow.r,
+            linking: flow.a,
         })
+    }
+
+    /// The answer to a provider that posts its callback from its own site, as
+    /// Apple does: the browser is sent on to `callback`, the same address, with
+    /// a `GET` that carries what was posted. A `POST` from another site brings
+    /// no `Lax` cookie, so neither this flow's nor the session's would be there;
+    /// a top-level `GET` brings both. The route takes the `POST` without a CSRF
+    /// token, since it comes from the provider: the flow's state is what is
+    /// checked, on the `GET`.
+    pub fn bounce(&self, name: &str, request: &Request, callback: &str) -> Result<Response> {
+        self.provider(name)?;
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        for key in ["code", "state", "error"] {
+            if let Some(value) = request.input(key).filter(|v| !v.is_empty() && v.len() <= 4096) {
+                query.append_pair(key, &value);
+            }
+        }
+        // {"name": {"firstName", "lastName"}, "email"}: the name only. The address
+        // is in the id_token, where it is signed.
+        let posted = request
+            .input("user")
+            .and_then(|user| serde_json::from_str::<Value>(&user).ok());
+        if let Some(name) = posted.as_ref().and_then(|user| user.get("name")) {
+            let parts = [name.get("firstName"), name.get("lastName")];
+            let full = parts
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let full = shown_name(&full);
+            if !full.is_empty() {
+                query.append_pair("name", &full);
+            }
+        }
+        let joiner = if callback.contains('?') { '&' } else { '?' };
+        Response::redirect(&format!("{callback}{joiner}{}", query.finish()))
     }
 
     /// Clears the flow cookie: add it to the callback's answer.

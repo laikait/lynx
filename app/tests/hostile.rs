@@ -359,7 +359,8 @@ async fn hostile_requests_are_never_a_server_error() {
     let mut random = Random::seeded(0);
     let mut seen = BTreeSet::new();
 
-    for round in 0..rounds(4000) {
+    // Enough rounds to reach a handler that reads the body (a 415) as routes are added.
+    for round in 0..rounds(6000) {
         let method: Method = random.pick(METHODS).parse().unwrap();
         let target = target(&mut random, &paths);
         // A target that cannot be read is refused before it is a request.

@@ -258,6 +258,7 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
+#[derive(Debug)]
 struct Sent {
     pairs: BTreeMap<String, String>,
 }
@@ -616,4 +617,316 @@ async fn a_provider_that_is_set_up_wrongly_stops_the_boot() {
         let message = refused.err().expect("the boot should stop").to_string();
         assert!(message.contains("idp") && message.contains(why), "{why}: {message}");
     }
+}
+
+const BOB: &str = "bob@example.test";
+
+impl Browser {
+    async fn logged_in(booted: &Booted, email: &str) -> Self {
+        let mut browser = Self::default();
+        browser.get(booted, "/login").await;
+        let form = format!("login={}&password=correct+horse+battery", email.replace('@', "%40"));
+        let response = browser.send(booted, Method::POST, "/login", &form).await;
+        assert_eq!(response.status, StatusCode::SEE_OTHER);
+        assert!(browser.signed_in(booted).await);
+        browser
+    }
+
+    async fn sites(&mut self, booted: &Booted) -> String {
+        let response = self.get(booted, "/account/sites").await;
+        assert_eq!(response.status, StatusCode::OK, "{}", body(&response));
+        body(&response)
+    }
+
+    // The status the sites page shows after a redirect to it.
+    async fn status(&mut self, booted: &Booted, response: &Response) -> String {
+        assert_eq!(response.status, StatusCode::SEE_OTHER, "{}", body(response));
+        assert_eq!(response.headers[header::LOCATION], "/account/sites");
+        let page = self.sites(booted).await;
+        let start = page.find("role=\"status\">").expect("a status") + 14;
+        page[start..page[start..].find('<').unwrap() + start].to_owned()
+    }
+
+    // Starts linking the site, and gives the nonce and state it is sent.
+    async fn link(&mut self, booted: &Booted, password: &str) -> Result<Sent, Response> {
+        let form = format!("current_password={password}");
+        let response = self.send(booted, Method::POST, "/account/sites/idp/link", &form).await;
+        let location = response.headers[header::LOCATION].to_str().unwrap().to_owned();
+        match location.strip_prefix(&format!("{IDP}/authorize?")) {
+            Some(query) => Ok(Sent {
+                pairs: lynx_pairs(query),
+            }),
+            None => Err(response),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_logged_in_account_links_a_site_and_unlinks_it() {
+    let site = Site::new();
+    let booted = boot(&site).await;
+    account(&booted, ADA, false).await;
+    let mut browser = Browser::logged_in(&booted, ADA).await;
+    let page = browser.sites(&booted).await;
+    assert!(
+        page.contains("<strong>Idp</strong>") && page.contains("not linked"),
+        "{page}"
+    );
+
+    let wrong = browser.link(&booted, "guess").await.expect_err("not sent on");
+    assert_eq!(
+        browser.status(&booted, &wrong).await,
+        "The current password is not right."
+    );
+
+    let sent = browser
+        .link(&booted, "correct+horse+battery")
+        .await
+        .ok()
+        .expect("sent to the site");
+    // Linked by the other site's id, whatever address it has there.
+    site.will_give(&site.token(&claims(sent.get("nonce"), "g-9", "ada@elsewhere.test", false)));
+    let back = browser.arrive(&booted, sent.get("state")).await;
+    assert_eq!(
+        browser.status(&booted, &back).await,
+        "Idp is linked: you can sign in with it."
+    );
+    assert!(!browser.0.contains_key("lynx_social"));
+    assert_eq!(accounts(&booted).social_providers(ADA).await.unwrap(), ["idp"]);
+
+    let mut elsewhere = Browser::default();
+    sign_in(&booted, &site, &mut elsewhere, "g-9", "ada@elsewhere.test", false).await;
+    assert!(elsewhere.signed_in(&booted).await);
+
+    let again = browser
+        .link(&booted, "correct+horse+battery")
+        .await
+        .expect_err("not sent on");
+    assert!(browser.status(&booted, &again).await.contains("already linked"));
+
+    let form = "current_password=guess";
+    let refused = browser
+        .send(&booted, Method::POST, "/account/sites/idp/unlink", form)
+        .await;
+    assert_eq!(
+        browser.status(&booted, &refused).await,
+        "The current password is not right."
+    );
+    let form = "current_password=correct+horse+battery";
+    let gone = browser
+        .send(&booted, Method::POST, "/account/sites/idp/unlink", form)
+        .await;
+    assert_eq!(browser.status(&booted, &gone).await, "Idp is no longer linked.");
+    assert!(accounts(&booted).social_providers(ADA).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_site_account_that_is_somebody_elses_is_not_linked_and_only_its_starter_finishes_a_link() {
+    let site = Site::new();
+    let booted = boot(&site).await;
+    account(&booted, ADA, false).await;
+    account(&booted, BOB, true).await;
+    // Bob signs in with the site, and so is linked to g-1.
+    let mut bob = Browser::default();
+    sign_in(&booted, &site, &mut bob, "g-1", BOB, true).await;
+    assert!(bob.signed_in(&booted).await);
+
+    let mut ada = Browser::logged_in(&booted, ADA).await;
+    let sent = ada
+        .link(&booted, "correct+horse+battery")
+        .await
+        .ok()
+        .expect("sent to the site");
+    site.will_give(&site.token(&claims(sent.get("nonce"), "g-1", BOB, true)));
+    let back = ada.arrive(&booted, sent.get("state")).await;
+    assert_eq!(
+        ada.status(&booted, &back).await,
+        "That Idp account belongs to another account here."
+    );
+    assert!(accounts(&booted).social_providers(ADA).await.unwrap().is_empty());
+
+    // Begun as Ada, finished by nobody: refused, and not a sign-in either.
+    let sent = ada
+        .link(&booted, "correct+horse+battery")
+        .await
+        .ok()
+        .expect("sent to the site");
+    ada.send(&booted, Method::POST, "/logout", "").await;
+    site.will_give(&site.token(&claims(sent.get("nonce"), "g-2", ADA, true)));
+    let back = ada.arrive(&booted, sent.get("state")).await;
+    assert_eq!(back.status, StatusCode::FORBIDDEN, "{}", body(&back));
+    assert!(!ada.signed_in(&booted).await);
+    assert!(accounts(&booted).social_providers(ADA).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_last_way_into_an_account_without_a_password_is_kept() {
+    let site = Site::new();
+    let booted = boot_with(&site, &[("auth.social.register", json!(true))], None).await;
+    let mut browser = Browser::default();
+    sign_in(&booted, &site, &mut browser, "g-5", "new@example.test", true).await;
+    let page = browser.sites(&booted).await;
+    assert!(page.contains("your only way in"), "{page}");
+    assert!(!page.contains("current_password"), "no password to ask for");
+    let response = browser
+        .send(&booted, Method::POST, "/account/sites/idp/unlink", "")
+        .await;
+    assert!(
+        browser
+            .status(&booted, &response)
+            .await
+            .starts_with("This is the only way you sign in.")
+    );
+    assert_eq!(
+        accounts(&booted).social_providers("new@example.test").await.unwrap(),
+        ["idp"]
+    );
+}
+
+const APPLE: &str = "https://appleid.apple.com";
+
+fn apple_key() -> (String, Value) {
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let point = pair.public_key().as_ref().to_vec();
+    let jwk = json!({ "kty": "EC", "crv": "P-256", "x": enc(&point[1..33]), "y": enc(&point[33..65]) });
+    let body = base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref());
+    (
+        format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\n"),
+        jwk,
+    )
+}
+
+#[tokio::test]
+async fn apple_posts_its_answer_which_is_sent_on_as_a_get_and_gets_a_signed_client_secret() {
+    let site = Site::new();
+    let point = site.pair.public_key().as_ref().to_vec();
+    let jwk = json!({
+        "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256",
+        "x": enc(&point[1..33]), "y": enc(&point[33..65]),
+    });
+    let fake = site
+        .fake
+        .clone()
+        .reply(
+            &format!("GET {APPLE}/.well-known/openid-configuration"),
+            Reply::new(200).json(&json!({
+                "issuer": APPLE,
+                "authorization_endpoint": format!("{APPLE}/auth/authorize"),
+                "token_endpoint": format!("{APPLE}/auth/token"),
+                "jwks_uri": format!("{APPLE}/auth/keys"),
+            })),
+        )
+        .reply(
+            &format!("GET {APPLE}/auth/keys"),
+            Reply::new(200).json(&json!({ "keys": [jwk] })),
+        );
+    let (pem, team_key) = apple_key();
+    let settings = [
+        ("auth.social.register", json!(true)),
+        (
+            "auth.social.providers.apple",
+            json!({ "client_id": "com.example.web", "team_id": "TEAM123456", "key_id": "KEY123", "private_key": pem }),
+        ),
+    ];
+    let booted = boot_with(&site, &settings, None).await;
+    let mut browser = Browser::default();
+
+    let response = browser.get(&booted, "/auth/apple").await;
+    let location = response.headers[header::LOCATION].to_str().unwrap().to_owned();
+    let query = location
+        .strip_prefix(&format!("{APPLE}/auth/authorize?"))
+        .expect(&location);
+    let sent = lynx_pairs(query);
+    assert_eq!(
+        (sent["scope"].as_str(), sent["response_mode"].as_str()),
+        ("name email", "form_post")
+    );
+
+    // Apple's answer: a POST from its site, with no cookie of this one and no CSRF token.
+    let claims = json!({
+        "iss": APPLE, "aud": "com.example.web", "sub": "001234.abcd", "exp": now() + 300, "iat": now(),
+        "nonce": sent["nonce"], "email": "ada@privaterelay.appleid.com", "email_verified": "true",
+    });
+    let _ = fake.clone().replace(
+        &format!("POST {APPLE}/auth/token"),
+        Reply::new(200).json(&json!({ "id_token": site.token(&claims), "access_token": "unused" })),
+    );
+    let mut posted = Request::new(Method::POST, "/auth/apple/callback").unwrap();
+    posted.headers.insert(
+        header::CONTENT_TYPE,
+        "application/x-www-form-urlencoded".parse().unwrap(),
+    );
+    let user = r#"{"name":{"firstName":"Ada","lastName":"Apple"},"email":"ada@privaterelay.appleid.com"}"#;
+    let encode = |text: &str| -> String {
+        text.bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let form = format!("code=the-code&state={}&user={}", encode(&sent["state"]), encode(user));
+    posted.body = form.into();
+    let bounced = booted.http.handle(posted).await;
+    assert_eq!(bounced.status, StatusCode::SEE_OTHER, "{}", body(&bounced));
+    let onward = bounced.headers[header::LOCATION].to_str().unwrap().to_owned();
+    let path = onward.strip_prefix("https://app.test").expect(&onward);
+    assert!(path.starts_with("/auth/apple/callback?code=the-code&state="), "{path}");
+    assert!(
+        path.ends_with("&name=Ada+Apple") && !path.contains("privaterelay"),
+        "{path}"
+    );
+
+    // The browser follows it with a GET, which carries this site's cookies.
+    let back = browser.get(&booted, path).await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER, "{}", body(&back));
+    assert!(browser.signed_in(&booted).await);
+    let listed = accounts(&booted).list().await.unwrap();
+    assert_eq!(
+        (listed[0].email.as_str(), listed[0].name.as_str()),
+        ("ada@privaterelay.appleid.com", "Ada Apple")
+    );
+
+    // The code was exchanged with a client secret the team's key signed.
+    let exchange = fake
+        .requests()
+        .into_iter()
+        .find(|r| r.url == format!("{APPLE}/auth/token"))
+        .unwrap();
+    let form = lynx_pairs(&exchange.text());
+    let secret = &form["client_secret"];
+    let (signed, signature) = secret.rsplit_once('.').unwrap();
+    let public = [
+        &[4u8][..],
+        &B64.decode(team_key["x"].as_str().unwrap()).unwrap(),
+        &B64.decode(team_key["y"].as_str().unwrap()).unwrap(),
+    ]
+    .concat();
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, public)
+        .verify(signed.as_bytes(), &B64.decode(signature).unwrap())
+        .unwrap();
+    let claims: Value = serde_json::from_slice(&B64.decode(signed.split('.').nth(1).unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        (claims["iss"].as_str(), claims["sub"].as_str()),
+        (Some("TEAM123456"), Some("com.example.web"))
+    );
+    assert_eq!(claims["aud"], APPLE);
+}
+
+#[test]
+fn an_apple_key_that_cannot_be_read_stops_the_boot() {
+    let mut config = Config::default();
+    config.set("database.connections.default.url", "sqlite::memory:");
+    config.set("security.key", "base64:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=");
+    config.set(
+        "auth.social.providers.apple",
+        json!({ "client_id": "com.example.web", "team_id": "T", "key_id": "K", "private_key": "nonsense" }),
+    );
+    let templates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../templates");
+    let Err(error) = app::install(Engine::new(config, templates)).boot() else {
+        panic!("it booted");
+    };
+    assert!(error.to_string().contains("private_key"), "{error}");
 }

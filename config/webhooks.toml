@@ -35,3 +35,5 @@ timeout = 10            # seconds for one attempt
 max_body = 262144       # bytes
 # allow_http = false    # plain http:// addresses in production
 # allow_private = false # this machine and private networks; development only
+# log = true            # each attempt in webhook_attempts, for WebhookLog
+# log_days = 30         # days attempts are kept; 0 keeps them

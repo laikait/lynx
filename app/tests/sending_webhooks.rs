@@ -5,7 +5,7 @@ use std::sync::{LazyLock, Mutex};
 
 use lynx::{
     Booted, Client, Config, Connections, Engine, Fake, Migrator, ModuleContext, Outcome, Query, Queue, Reply,
-    RequestContext, WEBHOOK_REFUSED, WebhookEndpoint, WebhookRefused, WebhookSender, standard_signature,
+    RequestContext, WEBHOOK_REFUSED, WebhookEndpoint, WebhookLog, WebhookRefused, WebhookSender, standard_signature,
 };
 use serde_json::json;
 
@@ -17,6 +17,10 @@ static RECEIVERS: LazyLock<Fake> = LazyLock::new(|| {
         .reply("POST https://hooks.example.com/flaky", Reply::new(503))
         .reply("POST https://hooks.example.com/flaky", Reply::new(200))
         .reply("POST https://hooks.example.com/gone", Reply::new(410))
+        .reply("POST https://hooks.example.com/logged", Reply::new(500))
+        .reply("POST https://hooks.example.com/logged", Reply::new(204))
+        .reply("POST https://hooks.example.com/turned-away", Reply::new(404))
+        .reply("POST https://hooks.example.com/quiet", Reply::new(204))
 });
 static REFUSED: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
 
@@ -51,10 +55,7 @@ async fn boot(settings: &[(&str, serde_json::Value)]) -> Booted {
 }
 
 fn endpoint(path: &str) -> WebhookEndpoint {
-    WebhookEndpoint {
-        url: format!("https://hooks.example.com/{path}"),
-        secret: SECRET.to_owned(),
-    }
+    WebhookEndpoint::new(format!("https://hooks.example.com/{path}"), SECRET).keyed(path)
 }
 
 async fn send(booted: &Booted, path: &str) -> String {
@@ -171,4 +172,98 @@ fn private_addresses_are_never_allowed_in_production() {
         panic!("it booted");
     };
     assert!(error.to_string().contains("allow_private"), "{error}");
+}
+
+async fn due_now(booted: &Booted) {
+    let connections = booted.services.get::<Connections>().unwrap();
+    Query::table("jobs")
+        .filter_null("failed_at")
+        .update(&mut connections.get(None).unwrap(), vec![("available_at", 0.into())])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn each_attempt_is_logged_under_the_endpoint_with_its_host_and_never_its_path() {
+    let booted = boot(&[]).await;
+    let id = send(&booted, "logged").await;
+    assert_eq!(run(&booted).await, Some(Outcome::Retrying));
+    due_now(&booted).await;
+    assert_eq!(run(&booted).await, Some(Outcome::Done));
+
+    let log = booted.services.get::<WebhookLog>().unwrap();
+    let attempts = log.for_message(&id).await.unwrap();
+    let seen: Vec<(i64, Option<i64>, &str)> = attempts
+        .iter()
+        .map(|a| (a.attempt, a.status, a.outcome.as_str()))
+        .collect();
+    assert_eq!(seen, [(1, Some(500), "failed"), (2, Some(204), "delivered")]);
+    for attempt in &attempts {
+        assert_eq!(attempt.host, "hooks.example.com");
+        assert_eq!(attempt.event, "invoice.paid");
+        assert_eq!(attempt.endpoint_key.as_deref(), Some("logged"));
+        assert!(attempt.attempted_at > 0 && attempt.error.is_none());
+    }
+    let newest = log.for_endpoint("logged", 10).await.unwrap();
+    assert_eq!(newest.iter().map(|a| a.attempt).collect::<Vec<_>>(), [2, 1]);
+    assert!(log.for_endpoint("someone-else", 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refusal_and_no_answer_are_logged_as_such() {
+    let booted = boot(&[]).await;
+    let refused = send(&booted, "turned-away").await;
+    assert_eq!(run(&booted).await, Some(Outcome::Done));
+    let unanswered = send(&booted, "nowhere").await;
+    assert_eq!(run(&booted).await, Some(Outcome::Retrying));
+
+    let log = booted.services.get::<WebhookLog>().unwrap();
+    let refused = &log.for_message(&refused).await.unwrap()[0];
+    assert_eq!((refused.status, refused.outcome.as_str()), (Some(404), "refused"));
+    let unanswered = &log.for_message(&unanswered).await.unwrap()[0];
+    assert_eq!((unanswered.status, unanswered.outcome.as_str()), (None, "failed"));
+    let error = unanswered.error.as_deref().unwrap();
+    assert!(
+        error.contains("hooks.example.com") && !error.contains("/nowhere"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn the_log_can_be_switched_off_and_old_attempts_are_pruned() {
+    let booted = boot(&[("webhooks.outgoing.log", json!(false))]).await;
+    let id = send(&booted, "quiet").await;
+    assert_eq!(run(&booted).await, Some(Outcome::Done));
+    let log = booted.services.get::<WebhookLog>().unwrap();
+    assert!(log.for_message(&id).await.unwrap().is_empty());
+
+    let booted = boot(&[("webhooks.outgoing.log_days", json!(1))]).await;
+    let id = send(&booted, "quiet").await;
+    assert_eq!(run(&booted).await, Some(Outcome::Done));
+    let log = booted.services.get::<WebhookLog>().unwrap();
+    assert_eq!(log.for_message(&id).await.unwrap().len(), 1);
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    assert_eq!(log.prune(now).await.unwrap(), 0);
+    assert_eq!(log.prune(now + 2 * 86_400).await.unwrap(), 1);
+    assert!(log.for_message(&id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_endpoint_key_is_checked_where_it_is_given() {
+    let booted = boot(&[]).await;
+    let sender = booted.services.get::<WebhookSender>().unwrap();
+    for key in [String::new(), "k".repeat(192)] {
+        let endpoint = endpoint("ok").keyed(key);
+        let error = sender
+            .send(&RequestContext::new(), &endpoint, "x", &1)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("key"), "{error}");
+    }
 }

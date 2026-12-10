@@ -14,8 +14,10 @@
 //! }
 //! ```
 
+mod log;
 mod outgoing;
 
+pub use log::{ATTEMPTS_MIGRATION, ATTEMPTS_MIGRATION_NAME, ATTEMPTS_TABLE, Attempt, WebhookLog, outcome};
 pub use outgoing::{Endpoint, Outgoing, Refused, SendSettings, WEBHOOK_REFUSED, WebhookSender};
 
 use std::collections::BTreeMap;

@@ -2,7 +2,7 @@
 //! tried again while the receiver is down.
 //!
 //! ```ignore
-//! let endpoint = Endpoint { url: hook.url, secret: hook.secret };
+//! let endpoint = Endpoint::new(hook.url, hook.secret).keyed(hook.id.to_string());
 //! sender.send(&request.ctx, &endpoint, "invoice.paid", &json!({ "invoice": 7 })).await?;
 //! ```
 //!
@@ -14,7 +14,7 @@
 //! anew, so a retry an hour later is not refused as stale.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http::Uri;
 use lynx_client::Client;
@@ -22,6 +22,7 @@ use lynx_core::{Config, Error, HookKey, Hooks, RequestContext, RequestId, Result
 use lynx_queue::{Job, Queue};
 use serde::{Deserialize, Serialize};
 
+use crate::log::{Attempt, WebhookLog, outcome};
 use crate::standard_signature;
 
 /// After a receiver answered with a status that says trying again will not help
@@ -31,10 +32,31 @@ pub const WEBHOOK_REFUSED: HookKey<Refused> = HookKey::new("webhook.refused");
 
 /// Where a webhook goes and the secret it is signed with: `whsec_` and base64,
 /// as Standard Webhooks gives them out, or any text.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Endpoint {
     pub url: String,
     pub secret: String,
+    /// Whose endpoint this is, such as the id of a subscription: each attempt
+    /// is logged under it, for [`WebhookLog::for_endpoint`]. Up to 191
+    /// characters.
+    pub key: Option<String>,
+}
+
+impl Endpoint {
+    pub fn new(url: impl Into<String>, secret: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            secret: secret.into(),
+            key: None,
+        }
+    }
+
+    /// Logs its attempts under `key`.
+    #[must_use]
+    pub fn keyed(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
 }
 
 /// What [`WEBHOOK_REFUSED`] is told.
@@ -54,6 +76,11 @@ pub struct Outgoing {
     url: String,
     secret: String,
     body: String,
+    // Not in jobs queued before the log was built.
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    event: String,
 }
 
 impl Job for Outgoing {
@@ -72,6 +99,10 @@ pub struct SendSettings {
     /// Addresses on this machine or a private network, for development. Never
     /// in production: a webhook address is chosen by whoever registers it.
     pub allow_private: bool,
+    /// Whether each attempt is written to the `webhook_attempts` table.
+    pub log: bool,
+    /// How many days attempts are kept; 0 keeps them.
+    pub log_days: u32,
 }
 
 impl SendSettings {
@@ -88,6 +119,8 @@ impl SendSettings {
             max_body: usize::try_from(config.u64("webhooks.outgoing.max_body", 256 * 1024)).unwrap_or(usize::MAX),
             allow_http: !production || config.bool("webhooks.outgoing.allow_http", false),
             allow_private,
+            log: config.bool("webhooks.outgoing.log", true),
+            log_days: u32::try_from(config.u64("webhooks.outgoing.log_days", 30)).unwrap_or(u32::MAX),
         })
     }
 }
@@ -98,6 +131,7 @@ pub struct WebhookSender {
     queue: Arc<Queue>,
     client: Client,
     hooks: Arc<Hooks>,
+    log: Option<Arc<WebhookLog>>,
 }
 
 fn now() -> u64 {
@@ -124,7 +158,15 @@ impl WebhookSender {
             queue,
             client,
             hooks,
+            log: None,
         }
+    }
+
+    /// Writes each attempt to `log`.
+    #[must_use]
+    pub fn with_log(mut self, log: Arc<WebhookLog>) -> Self {
+        self.log = Some(log);
+        self
     }
 
     /// Queues `data` for `endpoint` as an event of `kind` (`invoice.paid`), and
@@ -156,6 +198,8 @@ impl WebhookSender {
             url: endpoint.url.clone(),
             secret: endpoint.secret.clone(),
             body,
+            key: endpoint.key.clone(),
+            event: kind.to_owned(),
         };
         self.queue.push(ctx, &message).await?;
         Ok(id)
@@ -165,6 +209,13 @@ impl WebhookSender {
     fn check(&self, endpoint: &Endpoint) -> Result<()> {
         if endpoint.secret.is_empty() {
             return Err(Error::internal("a webhook endpoint needs a secret to sign with"));
+        }
+        if endpoint
+            .key
+            .as_ref()
+            .is_some_and(|key| key.is_empty() || key.chars().count() > 191)
+        {
+            return Err(Error::internal("a webhook endpoint's key is 1 to 191 characters"));
         }
         let uri: Uri = endpoint
             .url
@@ -193,7 +244,8 @@ impl WebhookSender {
         let timestamp = now();
         let signature = standard_signature(&message.secret, &message.id, timestamp, message.body.as_bytes());
         let host = host(&message.url);
-        let answer = self
+        let started = Instant::now();
+        let sent = self
             .client
             .post(&message.url)
             .header("webhook-id", &message.id)
@@ -201,15 +253,41 @@ impl WebhookSender {
             .header("webhook-signature", &signature)
             .body(message.body.clone(), Some("application/json"))
             .send()
-            .await?;
+            .await;
+        let mut attempt = Attempt {
+            message_id: message.id.clone(),
+            endpoint_key: message.key.clone(),
+            event: message.event.clone(),
+            host: host.clone(),
+            attempt: 0,
+            attempted_at: i64::try_from(timestamp).unwrap_or(i64::MAX),
+            status: None,
+            outcome: outcome::FAILED.to_owned(),
+            error: None,
+            milliseconds: i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        };
+        let answer = match sent {
+            Ok(answer) => answer,
+            Err(error) => {
+                attempt.error = Some(error.to_string());
+                self.record(attempt).await;
+                return Err(error);
+            }
+        };
         let status = answer.status().as_u16();
+        attempt.status = Some(i64::from(status));
         if answer.successful() {
             tracing::info!(webhook = %message.id, %host, status, "webhook delivered");
+            attempt.outcome = outcome::DELIVERED.to_owned();
+            self.record(attempt).await;
             return Ok(());
         }
         if matches!(status, 408 | 429) || answer.server_error() {
+            self.record(attempt).await;
             return Err(Error::internal(format!("the receiver at {host} answered {status}")));
         }
+        attempt.outcome = outcome::REFUSED.to_owned();
+        self.record(attempt).await;
         tracing::warn!(webhook = %message.id, %host, status, "webhook refused, not sent again");
         let refused = Refused {
             id: message.id,
@@ -220,5 +298,13 @@ impl WebhookSender {
             tracing::error!(%error, "a webhook.refused listener failed");
         }
         Ok(())
+    }
+    // A log that cannot be written does not change what happened to the webhook.
+    async fn record(&self, attempt: Attempt) {
+        if let Some(log) = &self.log
+            && let Err(error) = log.record(attempt).await
+        {
+            tracing::warn!(%error, "a webhook attempt could not be logged");
+        }
     }
 }

@@ -30,6 +30,23 @@ use crate::{
 
 pub(crate) const LINKS: &str = "account_social_links";
 
+/// A site's name as people read it: `google` is Google.
+pub(crate) fn label(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+// What came of linking a site to an account.
+enum Linked {
+    Done,
+    AlreadyYours,
+    SomebodyElse,
+    AnotherOfTheSite,
+}
+
 /// Runs once the rule has chosen who somebody is, or that nobody is to be made for
 /// them, so that an application can refuse: a company address only, say.
 pub const SOCIAL_ACCOUNT: HookKey<SocialDecision> = HookKey::new("social.account");
@@ -139,6 +156,61 @@ impl Accounts {
             .await
     }
 
+    // Links who somebody is at a site to the account they are logged in as.
+    async fn social_link_to(&self, account_id: i64, user: &SocialUser) -> Result<Linked> {
+        let mut db = self.db()?;
+        let owner = Query::table(LINKS)
+            .filter("provider", "=", user.provider.as_str())
+            .filter("subject", "=", user.id.as_str())
+            .value(&mut db, "account_id")
+            .await?;
+        match owner {
+            Some(Value::Int(id)) if id == account_id => return Ok(Linked::AlreadyYours),
+            Some(_) => return Ok(Linked::SomebodyElse),
+            None => {}
+        }
+        if self
+            .links_of(account_id)
+            .await?
+            .iter()
+            .any(|(p, _)| *p == user.provider)
+        {
+            return Ok(Linked::AnotherOfTheSite);
+        }
+        let row = vec![
+            ("account_id", account_id.into()),
+            ("provider", user.provider.as_str().into()),
+            ("subject", user.id.as_str().into()),
+            ("created_at", now()?.into()),
+        ];
+        match Query::table(LINKS).insert(&mut db, row).await {
+            Err(Error::Duplicate(_)) => Ok(Linked::SomebodyElse),
+            inserted => inserted.map(|_| Linked::Done),
+        }
+    }
+
+    /// The sites an account is linked to, by name, and since when.
+    pub(crate) async fn links_of(&self, account_id: i64) -> Result<Vec<(String, i64)>> {
+        let rows = Query::table(LINKS)
+            .select(&["provider", "created_at"])
+            .filter("account_id", "=", account_id)
+            .order_by("provider")
+            .get(&mut self.db()?)
+            .await?;
+        rows.iter()
+            .map(|row| Ok((row.text("provider")?.to_owned(), row.int("created_at")?)))
+            .collect()
+    }
+
+    pub(crate) async fn social_unlink(&self, account_id: i64, provider: &str) -> Result<bool> {
+        let gone = Query::table(LINKS)
+            .filter("account_id", "=", account_id)
+            .filter("provider", "=", provider)
+            .delete(&mut self.db()?)
+            .await?;
+        Ok(gone > 0)
+    }
+
     /// Which sites an account can be signed in from, as the names stored.
     pub async fn social_providers(&self, email: &str) -> Result<Vec<String>> {
         let account = self.existing(email).await?;
@@ -179,9 +251,8 @@ impl SocialSignIn {
         for name in self.social.names() {
             let mut values = vec![("provider", name)];
             values.extend(next.map(|next| ("return", next)));
-            let label = name[..1].to_uppercase() + &name[1..];
-            links
-                .push(serde_json::json!({ "name": name, "label": label, "url": urls.to("social.redirect", &values)? }));
+            let url = urls.to("social.redirect", &values)?;
+            links.push(serde_json::json!({ "name": name, "label": label(name), "url": url }));
         }
         Ok(links)
     }
@@ -193,6 +264,14 @@ impl SocialSignIn {
 
     fn callback(&self, provider: &str) -> Result<String> {
         self.urls.full("social.callback", &[("provider", provider)])
+    }
+
+    // Sends the visitor to the site to link it to the account `account_id`,
+    // and back to `return_to` afterwards.
+    pub(crate) async fn start_link(&self, provider: &str, account_id: &str, return_to: &str) -> Result<Response> {
+        self.social
+            .redirect_to_link(provider, &self.callback(provider)?, account_id, Some(return_to))
+            .await
     }
 
     // Who somebody is, by the rule above and then the filter. `None` for nobody.
@@ -252,6 +331,31 @@ pub(crate) async fn callback(
         .social
         .callback(&provider, &request, &signin.callback(&provider)?)
         .await?;
+    let forget = signin.social.forget();
+    if let Some(account_id) = arrived.linking {
+        // Only the account that began it: whoever is logged in now has to be it.
+        let current = auth.identity(&request.ctx).await?;
+        if current.is_guest() || current.id != account_id || current.scopes.is_some() {
+            return Err(Error::http(
+                403,
+                "Log in as the account that began linking this site, then link it again.",
+            ));
+        }
+        let id: i64 = account_id.parse().map_err(Error::internal)?;
+        let site = label(&provider);
+        let status = match signin.accounts.social_link_to(id, &arrived.user).await? {
+            Linked::Done => format!("{site} is linked: you can sign in with it."),
+            Linked::AlreadyYours => format!("That {site} account was already linked to yours."),
+            Linked::SomebodyElse => format!("That {site} account belongs to another account here."),
+            Linked::AnotherOfTheSite => format!("Another {site} account is linked. Unlink it first."),
+        };
+        sessions.open(&request.ctx).await?.flash("status", &status)?;
+        let to = match arrived.return_to.filter(|n| is_local(n)) {
+            Some(to) => to,
+            None => signin.urls.to("account.sites", &[])?,
+        };
+        return Response::redirect(&to)?.with_cookie(&forget);
+    }
     let account = signin
         .account(&request.ctx, &arrived.user)
         .await?
@@ -263,7 +367,6 @@ pub(crate) async fn callback(
         ));
     };
     let next = arrived.return_to.filter(|n| is_local(n));
-    let forget = signin.social.forget();
     // The other site is a first factor, as a password is.
     if two_factor.enabled(id_of(&account)?).await? {
         two_factor::wait_for_code(&sessions.open(&request.ctx).await?, &account, next)?;
@@ -275,4 +378,14 @@ pub(crate) async fn callback(
         None => signin.urls.to("account", &[])?,
     };
     Response::redirect(&to)?.with_cookie(&forget)
+}
+
+/// A site that posts its answer from its own site (Apple): sent on to the
+/// callback as a `GET`, which brings this site's cookies. See `Social::bounce`.
+pub(crate) async fn bounce(request: Request, signin: Arc<SocialSignIn>) -> Result<Response> {
+    let provider = request.param("provider").unwrap_or_default().to_owned();
+    if !signin.social.has(&provider) {
+        return Err(Error::not_found());
+    }
+    signin.social.bounce(&provider, &request, &signin.callback(&provider)?)
 }

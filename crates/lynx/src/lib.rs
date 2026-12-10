@@ -64,7 +64,8 @@ pub use lynx_security::{
 };
 pub use lynx_session::{Session, Sessions};
 pub use lynx_social::{
-    Arrived as SocialArrived, Facebook, GitHub, Oidc, OidcSettings, Provider as SocialProvider, Social, SocialUser,
+    AppleSettings, Arrived as SocialArrived, Facebook, GitHub, Oidc, OidcSettings, Provider as SocialProvider, Social,
+    SocialUser,
 };
 pub use lynx_storage::{Disk, Driver, LocalDriver, MAX_LISTED, MemoryDriver, Storage};
 /// Commands, processes, the crontab, systemd units and services, the machine.
@@ -73,8 +74,8 @@ pub use lynx_template::{Helper as TemplateHelper, HelperCall, HelperKind, Templa
 /// Updating the application's copy of the framework to a newer release.
 pub use lynx_update as update;
 pub use lynx_webhook::{
-    Delivery, Endpoint as WebhookEndpoint, Refused as WebhookRefused, WEBHOOK_REFUSED, WebhookSender, Webhooks,
-    standard_signature,
+    Attempt as WebhookAttempt, Delivery, Endpoint as WebhookEndpoint, Refused as WebhookRefused, WEBHOOK_REFUSED,
+    WebhookLog, WebhookSender, Webhooks, standard_signature,
 };
 pub use lynx_workflow::{
     Audit, Change as AuditChange, Entry as AuditEntry, Import, ImportGiven, ImportSettings, ImportStatus, Imports,

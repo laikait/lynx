@@ -234,6 +234,11 @@ impl Engine {
                 name: lynx_notifications::MIGRATION_NAME,
                 item: lynx_notifications::MIGRATION,
             },
+            Owned {
+                module: ENGINE,
+                name: lynx_webhook::ATTEMPTS_MIGRATION_NAME,
+                item: lynx_webhook::ATTEMPTS_MIGRATION,
+            },
         ];
         let mut seeders = Vec::new();
         let mut assets = Vec::new();
@@ -366,13 +371,20 @@ impl Engine {
         builder.singleton(move |b| Ok(client.with_hooks(b.get::<Hooks>()?)));
         builder.instance(lynx_webhook::Webhooks::from_config(&config, cache.clone())?);
         let sending = lynx_webhook::SendSettings::from_config(&config)?;
+        let log_days = sending.log_days;
+        builder.singleton(move |b| Ok(lynx_webhook::WebhookLog::new(b.get::<Connections>()?, log_days)));
         builder.singleton(move |b| {
-            Ok(lynx_webhook::WebhookSender::new(
+            let sender = lynx_webhook::WebhookSender::new(
                 sending.clone(),
                 b.get::<Queue>()?,
                 b.get::<Client>()?.as_ref(),
                 b.get::<Hooks>()?,
-            ))
+            );
+            Ok(if sending.log {
+                sender.with_log(b.get::<lynx_webhook::WebhookLog>()?)
+            } else {
+                sender
+            })
         });
         system(&mut builder, &config, root)?;
         builder.instance(lynx_storage::Storage::from_config(

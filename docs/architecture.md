@@ -606,21 +606,23 @@ client_id = "..."
 client_secret = "..."
 ```
 
-`google`, `microsoft` (with `tenant`, default `common`), `github` and `facebook` need only their name; `oidc` takes `issuer`. Every provider also takes `scopes` and `parameters` (added to the authorization address, such as `prompt = "select_account"`), and `facebook` takes `trust_email`. A mistake, such as an unknown driver, an empty `client_id` or an issuer that is not an address, stops the boot. The callback address to register with each site is `app.url` and `/auth/<name>/callback`; `app.url` is needed, since the address a request says it was sent to is not trusted. `GET /auth/<name>` starts it (`?return=/path` says where to land: a path on this site, anything else is dropped), the login page lists the sites, and an unconfigured one is a 404.
+`google`, `microsoft` (with `tenant`, default `common`), `apple`, `github` and `facebook` need only their name; `oidc` takes `issuer`. Every provider also takes `scopes` and `parameters` (added to the authorization address, such as `prompt = "select_account"`), and `facebook` takes `trust_email`. A mistake, such as an unknown driver, an empty `client_id` or an issuer that is not an address, stops the boot. The callback address to register with each site is `app.url` and `/auth/<name>/callback`; `app.url` is needed, since the address a request says it was sent to is not trusted. `GET /auth/<name>` starts it (`?return=/path` says where to land: a path on this site, anything else is dropped), the login page lists the sites, and an unconfigured one is a 404.
 
 - **The flow** is the authorization-code flow with PKCE, a `state` and an OpenID `nonce`, all made for each sign-in and kept in a ten-minute cookie encrypted with `security.key` (see Encryption). A callback that does not carry this browser's state is a 400: that is what stops somebody being signed in to an attacker's account. The cookie is `SameSite=Lax`, which a redirect back with a GET brings.
 - **The `id_token` is verified.** Its signature against the issuer's published keys (RS256, RS384, RS512, ES256, ES384; `none`, HMAC and ES512 are refused), then the issuer, the audience, the expiry and the nonce. Endpoints and keys come from the discovery document, cached for a day and an hour; a key that is not published is fetched once more, for an issuer that has just rotated them. The calls to the site are made with the HTTP client, without redirects and only to public addresses. GitHub and Facebook are not OpenID: their answers come straight from their APIs over TLS.
 - **Who somebody is** is decided by `Accounts`, cautiously, in this order: the account already linked to the site's id for them (`account_social_links`, unique on provider and id); else the account with the same address, linked from now on, **only when the site says the address is theirs and it has been proved here too** (`verified_at`), and the account has no other link to that site; else a new account when `auth.social.register` is on and the site vouches for the address, which has no password; else nobody, a 403 that does not say which. Google says an address is verified; Microsoft never does; GitHub only for the primary address it lists as verified; Facebook only with `trust_email`.
+- **Apple** is OpenID Connect at `https://appleid.apple.com`, so its `id_token` is checked as above. It has no fixed secret: give the Services ID as `client_id`, and `team_id`, `key_id` and the `.p8` key from Apple's developer site, as `private_key` (the PEM text) or `private_key_file` (a path, read at boot). Each exchange of a code sends a client secret made for it: a token signed with that key (ES256), from the team, for the Services ID, lasting five minutes. A key that is not a P-256 key stops the boot. The scopes are `name email`, and so Apple sends its answer with a `POST` from its own site (`response_mode=form_post`), which brings neither this site's `Lax` flow cookie nor its session. `POST /auth/<name>/callback` takes that without a CSRF token and sends the browser on to the same address with a `GET`, which brings both; the state is checked there, as for any site. The name Apple posts the first time somebody signs in (never in the token) goes along and names a new account; the address it posts does not, since the token's is signed.
+- **Linking while logged in.** `/account/sites` lists the configured sites, linked or not. Linking one asks for the password again when the account has one, sends the visitor to the site, and on the way back links who they are there to the account that began it, if whoever is logged in then is that account; anybody else gets a 403, and nothing signs in. A site account linked to another account here is not taken from it, and an account links one account per site: unlink first. Unlinking asks for the password too, and the last site of an account without a password stays, since it is the only way in: set one through the page for a forgotten password. A scoped token gets a 403; each change is limited to 10 a minute.
 - **Two-factor still applies**: an account that has it is left waiting for its code, as after a password. A suspended account is refused.
 - **The `social.account` filter** (`SOCIAL_ACCOUNT`, with `SocialDecision`) runs once the rule has chosen, with `is_new()` saying whether an account would be made, and can `refuse()`: a company address only, say.
 
 Differences from LPHP:
 
-- Apple is not built: it signs its client secret with ES256 from a private key and posts its callback from its own site. The cookie, the callback route and the verification are ready for it, but the signing and a POST callback are not.
+- Apple's posted callback is sent on as a `GET` instead of being handled as a `POST`, so the flow and session cookies stay `SameSite=Lax`. Sign in with Apple is checked against a fake of Apple's site, not against Apple's.
 - The `social.account` filter can only refuse; in LPHP it can give another account, or one where there was none.
 - `SocialAccounts` is not an interface to implement: the user store is `Accounts`. An application with its own would use `lynx::Social` and decide for itself.
 - Linking by address also needs the address proved here; LPHP's engine does not, its `Accounts` does.
-- There is no page to link or unlink a site for an account that is logged in, and the `auth.social_user` hook is not built.
+- The `auth.social_user` hook is not built, and the `social.account` filter is not asked about linking a site from `/account/sites`.
 
 ### Capabilities and roles
 
@@ -950,7 +952,7 @@ Differences from LPHP:
 **Sending webhooks.** `WebhookSender` (take `Arc<WebhookSender>`) sends them through the queue, in the Standard Webhooks format, which `standard` above checks:
 
 ```rust
-let endpoint = WebhookEndpoint { url: hook.url, secret: hook.secret };   // stored per subscriber
+let endpoint = WebhookEndpoint::new(hook.url, hook.secret).keyed(hook.id.to_string());   // stored per subscriber
 let id = sender.send(&request.ctx, &endpoint, "invoice.paid", &json!({ "invoice": 7 })).await?;
 ```
 
@@ -960,7 +962,8 @@ let id = sender.send(&request.ctx, &endpoint, "invoice.paid", &json!({ "invoice"
 - **Tried again** after no answer, a 5xx, a 408 or a 429, with the queue's waits and `queue.tries`. A webhook receiver can be down for longer than the default three tries cover (about 15 seconds), so raise `tries` where that matters. Any other answer of 400 or more is final: it is logged, `webhook.refused` fires with the id, address and status (a listener might switch the endpoint off after a 410), and the job ends.
 - **The secret** travels in the job's data, which is sealed in the `jobs` table when the application has a key. Under the `sync` queue the webhook is sent inside `send`, once, and a failure is the caller's.
 - **Logs** name the message id, the host and the status, never the path or query of the address.
-- **Not built:** a log of attempts to show a subscriber, fan-out to every endpoint subscribed to an event, and a separate number of tries for webhooks.
+- **A log of attempts.** Each attempt is a row in `webhook_attempts`: the message id, the endpoint's `key` (whose endpoint it is: a subscription's id, say), the event type, the host, which attempt it was, when, the status, how it ended (`delivered`, `failed` for no answer, a 5xx, 408 or 429, which the queue tries again while it has tries, or `refused`), why there was no answer, and the milliseconds. Never the path, query, body or secret. Take `Arc<WebhookLog>`: `log.for_endpoint(key, 50)` is what to show a subscriber, newest first; `log.for_message(id)` is one message's attempts, oldest first. Rows older than `webhooks.outgoing.log_days` (30; 0 keeps them) are deleted at most once an hour as new ones are written, and `webhooks.outgoing.log = false` writes none. A row that cannot be written is a warning in the log, and the webhook goes on as it would have.
+- **Not built:** pages that show a subscriber their attempts (the data is there; the pages belong to the module that keeps the subscriptions), fan-out to every endpoint subscribed to an event, sending a message again by hand, and a separate number of tries for webhooks.
 
 ### Debug output
 
@@ -1205,13 +1208,13 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | Social login with Apple, a page to link and unlink sites. **Not reviewed; not ready for production.** |
+| Security | The `auth.social_user` hook. **Not reviewed; not ready for production.** |
 | Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Mail | `sendmail`, transports for provider APIs, inline images |
-| HTTP client | Pooling and HTTP/2 (left out on purpose), a body read piece by piece in code, HTTPS and SOCKS proxies; a log of webhook attempts |
+| HTTP client | Pooling and HTTP/2 (left out on purpose), a body read piece by piece in code, HTTPS and SOCKS proxies; pages that show a webhook's attempts |
 | Queue | `file` and `memory` stores; a memory limit on systems other than Linux |
 | Scheduler | `file` and `redis` lock stores |
 | Storage | Streaming a file in or out (so S3 multipart uploads past 5 GiB), signed temporary URLs for a local disk (routes have `SignedUrls`), content types on S3, `storage:*` commands, serving a disk |

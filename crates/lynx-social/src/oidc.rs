@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
+use crate::apple::{self, AppleKey, AppleSettings};
 use crate::jwt::{self, Refused};
 use crate::oauth::{OAuth, failed, misconfigured, text};
 use crate::{Provider, SocialUser};
@@ -26,6 +27,8 @@ pub struct Oidc {
     oauth: OAuth,
     issuer: String,
     cache: Option<Arc<Cache>>,
+    // Apple's: a client secret made for each exchange.
+    apple: Option<AppleKey>,
 }
 
 fn now() -> i64 {
@@ -88,7 +91,37 @@ impl Oidc {
             oauth: OAuth::new(client, &name, &client_id, &client_secret, scopes, parameters)?,
             issuer,
             cache,
+            apple: None,
         })
+    }
+
+    /// Sign in with Apple: see [`AppleSettings`]. A key that cannot be read
+    /// stops the boot.
+    pub fn apple(client: &Client, cache: Option<Arc<Cache>>, settings: AppleSettings) -> Result<Self> {
+        let key = AppleKey::new(&settings)?;
+        let mut parameters = settings.parameters;
+        // Asked for a name or an address, Apple will only post its answer.
+        if !parameters.iter().any(|(k, _)| k == "response_mode") {
+            parameters.push(("response_mode".to_owned(), "form_post".to_owned()));
+        }
+        let mut oidc = Self::new(
+            client,
+            cache,
+            OidcSettings {
+                name: settings.name,
+                issuer: apple::ISSUER.to_owned(),
+                client_id: settings.client_id,
+                client_secret: String::new(),
+                scopes: Some(
+                    settings
+                        .scopes
+                        .unwrap_or_else(|| ["name", "email"].map(str::to_owned).to_vec()),
+                ),
+                parameters,
+            },
+        )?;
+        oidc.apple = Some(key);
+        Ok(oidc)
     }
 
     pub fn google(client: &Client, id: &str, secret: &str, cache: Option<Arc<Cache>>) -> Result<Self> {
@@ -244,9 +277,13 @@ impl Provider for Oidc {
     ) -> BoxFuture<'a, Result<SocialUser>> {
         Box::pin(async move {
             let endpoint = self.endpoint("token_endpoint").await?;
+            let secret = match &self.apple {
+                Some(key) => Some(key.secret(u64::try_from(now()).unwrap_or(0))?),
+                None => None,
+            };
             let token = self
                 .oauth
-                .exchange(&endpoint, None, code, redirect_uri, verifier)
+                .exchange(&endpoint, secret.as_deref(), code, redirect_uri, verifier)
                 .await?;
             let Some(id_token) = text(&token, "id_token") else {
                 return Err(Error::internal(
