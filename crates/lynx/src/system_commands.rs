@@ -13,19 +13,26 @@ use lynx_console::{Commands, Input};
 use lynx_core::{Error, Result};
 use lynx_module::SystemRoot;
 use lynx_system::{
-    CronChange, CronManager, SCHEDULE_RUN, SYSTEMD_DIRECTORY, ServiceManager, SystemError, SystemInfo, SystemdManager,
-    SystemdUnits, schedule_run_job, service_unit,
+    CronChange, CronManager, Executor, SCHEDULE_RUN, SYSTEMD_DIRECTORY, ServiceManager, SystemError, SystemInfo,
+    SystemdManager, SystemdUnits, disk_space, schedule_run_job, service_unit,
 };
 
 const ENGINE: &str = "Engine";
 
 pub(crate) fn commands(commands: &mut Commands) -> Result<()> {
     commands
-        .add("system:info", ENGINE, |_: Input, root: Arc<SystemRoot>| async move {
-            info(&root.root);
-            Ok(())
-        })?
-        .describe("Show the machine this runs on: system, memory, load.");
+        .add(
+            "system:info",
+            ENGINE,
+            |_: Input, root: Arc<SystemRoot>, executor: Arc<Executor>| async move {
+                // Through the executor, so its allowlist and audit apply; a
+                // refusal is shown as unknown.
+                let disk = disk_space(&executor, &root.root).await.ok().flatten();
+                info(&root.root, disk);
+                Ok(())
+            },
+        )?
+        .describe("Show the machine this runs on: system, memory, disk, load.");
 
     cron(commands)?;
     systemd(commands)?;
@@ -75,7 +82,7 @@ pub(crate) fn commands(commands: &mut Commands) -> Result<()> {
     Ok(())
 }
 
-fn info(root: &Path) {
+fn info(root: &Path, disk: Option<lynx_system::Disk>) {
     let info = SystemInfo::new();
     let unknown = || "unknown".to_owned();
     let memory = info.memory().map_or_else(unknown, |m| {
@@ -93,6 +100,12 @@ fn info(root: &Path) {
         ("CPUs", info.cpus().map_or_else(unknown, |n| n.to_string())),
         ("Memory", memory),
         ("Load (1, 5, 15 min)", load),
+        (
+            "Disk",
+            disk.map_or_else(unknown, |d| {
+                format!("{} available of {}", bytes(d.available), bytes(d.total))
+            }),
+        ),
         ("Uptime", info.uptime().map_or_else(unknown, duration)),
         ("Application", root.display().to_string()),
     ];
@@ -411,6 +424,8 @@ mod tests {
             services.get::<ServiceManager>().map(drop),
             services.get::<CronManager>().map(drop),
             services.get::<SystemdManager>().map(drop),
+            services.get::<lynx_system::SystemFilesystem>().map(drop),
+            services.get::<lynx_system::PermissionManager>().map(drop),
         ] {
             present.unwrap();
         }

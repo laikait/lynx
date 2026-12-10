@@ -1,11 +1,58 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::command::Command;
+use crate::error::SystemResult;
+use crate::executor::Executor;
+
 /// Memory, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Memory {
     pub total: u64,
     pub available: u64,
+}
+
+/// The filesystem holding a path, in bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Disk {
+    pub path: PathBuf,
+    pub total: u64,
+    pub available: u64,
+}
+
+/// The filesystem holding `path`, which must exist, read by running
+/// `df -P -k`: the standard library has no way to ask, and LYNX has no unsafe
+/// code to ask the system itself. So it goes through `executor`, its
+/// allowlist and its audit, like any command.
+///
+/// `None` on Windows, and when `df` answers with nothing that can be read.
+pub async fn disk_space(executor: &Executor, path: &Path) -> SystemResult<Option<Disk>> {
+    if cfg!(windows) {
+        return Ok(None);
+    }
+    let command = Command::new("df")
+        .args(["-P", "-k", "--"])
+        .arg(path.to_string_lossy())
+        .timeout(Duration::from_secs(5));
+    let result = executor.run(&command).await?;
+    if result.failed() {
+        return Ok(None);
+    }
+    Ok(parse_df(&result.stdout_text()).map(|(total, available)| Disk {
+        path: path.to_owned(),
+        total,
+        available,
+    }))
+}
+
+/// Total and available bytes from `df -P -k`: the line after the header,
+/// read from its capacity column ("42%"), since a device name can hold spaces.
+pub(crate) fn parse_df(output: &str) -> Option<(u64, u64)> {
+    let line = output.lines().nth(1)?;
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let capacity = fields.iter().position(|f| f.ends_with('%') && f.len() > 1)?;
+    let kib = |at: usize| -> Option<u64> { fields.get(at)?.parse::<u64>().ok()?.checked_mul(1024) };
+    Some((kib(capacity.checked_sub(3)?)?, kib(capacity - 1)?))
 }
 
 /// The machine this runs on, read from the standard library and `/proc`.
@@ -101,5 +148,17 @@ impl SystemInfo {
 
     fn read(&self, path: &str) -> Option<String> {
         std::fs::read_to_string(self.root.join(Path::new(path))).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn df_is_read_from_its_capacity_column() {
+        let output = "Filesystem     1024-blocks    Used Available Capacity Mounted on\n\
+                      /dev/my disk       1000       400       600      40% /srv\n";
+        assert_eq!(super::parse_df(output), Some((1000 * 1024, 600 * 1024)));
+        assert_eq!(super::parse_df("Filesystem\n"), None);
+        assert_eq!(super::parse_df(""), None);
     }
 }

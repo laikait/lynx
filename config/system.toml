@@ -34,6 +34,19 @@ binary = "bash"
 # start, stop, restart, reload, enable, disable. Nothing unless listed.
 # nginx = ["reload", "restart"]
 
+[filesystem]
+# The server directories SystemFilesystem may read, and may write (which
+# includes reading). Absolute paths; never a filesystem root. Nothing unless
+# listed.
+# read = ["/var/log/nginx"]
+# write = ["/srv/backups"]
+
+[permissions]
+# Who PermissionManager may give files to, inside the write directories
+# above. Nothing unless listed; list root only on purpose.
+# owners = ["www-data"]
+# groups = ["www-data"]
+
 [cron]
 # false refuses every system:cron command.
 enabled = true

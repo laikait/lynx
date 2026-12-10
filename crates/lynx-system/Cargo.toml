@@ -10,11 +10,12 @@ publish.workspace = true
 lynx-core.workspace = true
 lynx-auth.workspace = true
 lynx-schedule.workspace = true
+getrandom.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "rt"] }
 tracing.workspace = true
 
 [dev-dependencies]

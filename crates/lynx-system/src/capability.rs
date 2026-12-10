@@ -31,11 +31,16 @@ pub enum SystemCapability {
     ServiceReload,
     ServiceEnable,
     ServiceDisable,
+    FilesystemRead,
+    FilesystemWrite,
+    FilesystemDelete,
+    PermissionChmod,
+    PermissionChown,
     InfoRead,
 }
 
 impl SystemCapability {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 19] = [
         Self::CommandExecute,
         Self::ShellExecute,
         Self::ProcessStart,
@@ -49,6 +54,11 @@ impl SystemCapability {
         Self::ServiceReload,
         Self::ServiceEnable,
         Self::ServiceDisable,
+        Self::FilesystemRead,
+        Self::FilesystemWrite,
+        Self::FilesystemDelete,
+        Self::PermissionChmod,
+        Self::PermissionChown,
         Self::InfoRead,
     ];
 
@@ -67,6 +77,11 @@ impl SystemCapability {
             Self::ServiceReload => "system.service.reload",
             Self::ServiceEnable => "system.service.enable",
             Self::ServiceDisable => "system.service.disable",
+            Self::FilesystemRead => "system.filesystem.read",
+            Self::FilesystemWrite => "system.filesystem.write",
+            Self::FilesystemDelete => "system.filesystem.delete",
+            Self::PermissionChmod => "system.permission.chmod",
+            Self::PermissionChown => "system.permission.chown",
             Self::InfoRead => "system.info.read",
         }
     }
@@ -89,7 +104,12 @@ impl SystemCapability {
             Self::ServiceReload => "Reload the configuration of server services the policy allows.",
             Self::ServiceEnable => "Make server services the policy allows start at boot.",
             Self::ServiceDisable => "Stop server services the policy allows from starting at boot.",
-            Self::InfoRead => "See the server's operating system, kernel, memory and load.",
+            Self::FilesystemRead => "Read files in the server directories the policy allows.",
+            Self::FilesystemWrite => "Create and change files in the server directories the policy allows.",
+            Self::FilesystemDelete => "Delete files in the server directories the policy allows.",
+            Self::PermissionChmod => "Change file permissions in the server directories the policy allows.",
+            Self::PermissionChown => "Change the owner or group of files in the server directories the policy allows.",
+            Self::InfoRead => "See the server's operating system, kernel, memory, disks and load.",
         }
     }
 }

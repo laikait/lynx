@@ -426,19 +426,31 @@ let mut encode = executor.start(&Command::new("ffmpeg").args([..])).await?;   //
   - `ServiceManager::status` reads a service's state with no permission needed. `system:service:status` exits 1 when the service is not active.
   - Starting, stopping, restarting, reloading, enabling or disabling a service needs `system.services` to list that action on that service. `system:service:restart` is the console's way to restart one.
   - Only `.service` units are accepted. Privilege is the operating system's: root, or a polkit rule.
-- **The machine.** `SystemInfo` reads the operating system, kernel, processors, memory, load and uptime from the standard library and `/proc`, and runs nothing. `system:info` prints them. A value the machine does not publish is shown as unknown.
+- **Files.** `SystemFilesystem` reads and changes the server's own directories (backups, logs, a web server's configuration), not the application's storage. It works only inside `system.filesystem.read` and `.write`, and nothing is allowed unless listed.
+  - **Paths.** A path must be absolute, and a `..` segment is refused even when it would land inside a root. The longest part that exists is resolved with its links followed, and the result must be inside a root. A link out of a root, or a dangling one, is refused. A filesystem root (`/`, `C:/`) cannot be allowed.
+  - **Operations.** `exists`, `inspect` (kind, size, modification time, and the mode and owner on Unix), `list`, `create_directory`, `write`, `copy`, `rename` and `delete`.
+  - **Nothing is replaced unless asked.** An existing file is replaced only with `overwrite`, and a directory never. `write` goes to a new file beside the target and is renamed into place.
+  - **Deleting.** A recursive delete removes links as links. An allowed root cannot be deleted or moved.
+- **Permissions.** `PermissionManager` runs `chmod`, `chown` and `chgrp` on paths the policy allows writing.
+  - A mode is 0 to 0777, with no setuid, setgid or sticky bits, and never world-writable.
+  - Owners and groups must be listed in `system.permissions.owners` and `.groups`, and are looked up in `/etc/passwd` and `/etc/group`.
+  - Privilege is the operating system's: nothing escalates. On Windows every change is refused.
+- **Audit of files.** Every change and refusal of either manager is audited as `system.filesystem.*` or `system.permission.*`: changed, refused or failed. A write records its size, never its contents. Reading is not audited. `system.enabled = false` refuses both, reading included.
+- **The machine.** `SystemInfo` reads the operating system, kernel, processors, memory, load and uptime from the standard library and `/proc`, and runs nothing. `system:info` prints them, along with the disk holding the application, which `disk_space` reads by running `df -P -k` through the executor. A value the machine does not publish is shown as unknown.
 - **Who may ask.**
   - `SystemCapability` names the `system.*` capabilities a module declares and grants: `system.service.restart`, `system.cron.manage` and so on.
   - `lynx_system::authorize` checks one against a target and audits the decision with the principal. An `authorization.decision` listener sees a `SystemOperation` and can refuse by target.
   - Holding a capability does not get past the configured policies. Grant them one at a time.
   - The console asks for no identity, but the policies and the audit still apply.
 - **Audit.** Every change and every refusal fires the `system.audit` hook and is written to the `audit` log channel: info when done, error when it failed, warning when refused. Records name the program, how many arguments and which variables. They never contain an argument's value, an environment value, output or input.
-- **Settings.** `config/system.toml` holds `enabled`, `execution.*`, `shell.*`, `commands.*`, `services`, `cron.*` and `audit.enabled`. A wrong value stops the boot, naming its key.
+- **Settings.** `config/system.toml` holds `enabled`, `execution.*`, `shell.*`, `commands.*`, `services`, `filesystem.*`, `permissions.*`, `cron.*` and `audit.enabled`. A wrong value stops the boot, naming its key.
 
 Differences from LPHP:
 
 - The program in a cron line or unit is the application's own binary (`--binary`, or the one running).
-- There are no filesystem or permission managers (`SystemFilesystem`, `PermissionManager`), and no disk space in `system:info`.
+- Disk space comes from running `df` through the executor, so the command allowlist and the audit apply to it, and Windows shows it as unknown. LPHP asks PHP directly.
+- Users and groups are found in `/etc/passwd` and `/etc/group` only, not through LDAP or another directory the system may consult.
+- `SystemFilesystem` and `PermissionManager` refuse their operations when `system.enabled` is false, instead of not being available at all. Moving a file is `rename`, since `move` is a Rust keyword.
 - SIGTERM is sent by running `/bin/kill` (or `/usr/bin/kill`), since LYNX has no unsafe code to call the system itself; without one the process is killed at once. Dropping a running `Process` kills it at once, as there is no waiting in a drop.
 - The concurrency limit counts commands in one process, not across processes.
 - There is no `system.command.timeout` or `.max_output` filter. The web-request cap is a setting, `system.execution.http_timeout`; it covers the task that handles the request, not one it spawns.
@@ -1222,7 +1234,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Observability | Profiling (statements, hooks and time per request); shipping logs to another service, `syslog` |
 | Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |
-| System | Filesystem and permission managers, disk space, limit filters |
+| System | Limit filters; disk space on Windows |
 | Updates | Signed releases and bundles (only a checksum from the same place); deploying without stopping the services; undoing migrations with a deploy |
 
 ### Links and duplicates

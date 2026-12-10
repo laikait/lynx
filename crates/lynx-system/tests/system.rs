@@ -14,9 +14,9 @@ use std::time::Duration;
 use lynx_core::{Config, Hooks};
 use lynx_system::{
     Audit, AuditRecord, Command, CommandPolicy, CronChange, CronJob, CronManager, CronTable, Executor,
-    ExecutorSettings, Outcome, Rule, SCHEDULE_RUN, SYSTEM_AUDIT, ServiceAction, ServiceManager, ServicePolicy,
-    ServiceStatus, SystemError, SystemInfo, SystemSettings, SystemdManager, SystemdUnits, owner_for, quote,
-    schedule_run_job, service_unit,
+    ExecutorSettings, FileKind, FilesystemPolicy, Outcome, PermissionManager, Rule, SCHEDULE_RUN, SYSTEM_AUDIT,
+    ServiceAction, ServiceManager, ServicePolicy, ServiceStatus, SystemError, SystemFilesystem, SystemInfo,
+    SystemSettings, SystemdManager, SystemdUnits, owner_for, quote, schedule_run_job, service_unit,
 };
 
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
@@ -58,6 +58,10 @@ fn main() {
         systemd_refuses_without_systemd_or_root,
         the_machine_is_read_from_proc,
         settings_are_checked_naming_the_key,
+        the_filesystem_policy_keeps_paths_inside_its_roots,
+        files_change_only_inside_the_policy_and_are_audited,
+        links_are_followed_and_checked,
+        permission_changes_are_bounded_twice,
     ];
     let mut failed = 0;
     let mut ran = 0;
@@ -847,6 +851,20 @@ async fn settings_are_checked_naming_the_key() {
     .unwrap();
     assert_eq!((off.executor.http_timeout, off.executor.grace), (None, Duration::ZERO));
     assert_eq!(set.owner.as_deref(), Some("shop"));
+    assert_eq!(defaults.filesystem.roots().count(), 0, "no directory unless listed");
+    assert!(defaults.owners.is_empty() && defaults.groups.is_empty());
+    let files = with(&[
+        (
+            "system.filesystem.read",
+            serde_json::json!([absolute("/var/log/nginx")]),
+        ),
+        ("system.filesystem.write", serde_json::json!([absolute("/srv/backups")])),
+        ("system.permissions.groups", serde_json::json!(["www-data"])),
+    ])
+    .unwrap();
+    let roots: Vec<bool> = files.filesystem.roots().map(|(_, writable)| writable).collect();
+    assert_eq!(roots, [false, true]);
+    assert_eq!(files.groups, ["www-data"]);
 
     for (key, value) in [
         ("system.enabled", serde_json::json!("yes")),
@@ -860,9 +878,302 @@ async fn settings_are_checked_naming_the_key() {
         ("system.commands.scripts", serde_json::json!("not a list")),
         ("system.services", serde_json::json!({"nginx": ["explode"]})),
         ("system.services", serde_json::json!({"poweroff.target": ["start"]})),
+        ("system.filesystem.write", serde_json::json!([absolute("/")])),
+        ("system.filesystem.read", serde_json::json!(["relative/logs"])),
+        ("system.filesystem.write", serde_json::json!([absolute("/srv/../etc")])),
+        ("system.permissions.owners", serde_json::json!(["Root!"])),
+        ("system.permissions.groups", serde_json::json!("www-data")),
     ] {
         let error = with(&[(key, value)]).unwrap_err();
         let named = key.split('.').take(2).collect::<Vec<_>>().join(".");
         assert!(error.contains(&named), "{key}: {error}");
     }
+}
+
+/// A folder with a root to write, a root to read and a place outside both.
+fn roots(name: &str) -> (PathBuf, FilesystemPolicy) {
+    let base = folder(name);
+    for dir in ["write", "read", "outside"] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    let policy = FilesystemPolicy::none()
+        .allow_write(&text(&base.join("write")))
+        .unwrap()
+        .allow_read(&text(&base.join("read")))
+        .unwrap();
+    (base, policy)
+}
+
+fn text(path: &Path) -> String {
+    path.to_str().unwrap().to_owned()
+}
+
+fn audited(seen: &Arc<Mutex<Vec<AuditRecord>>>) -> Audit {
+    let mut hooks = Hooks::default();
+    let into = seen.clone();
+    hooks
+        .on(SYSTEM_AUDIT, 0, "Test", move |_, record: &AuditRecord| {
+            into.lock().unwrap().push(record.clone());
+            Ok(())
+        })
+        .unwrap();
+    Audit::new(Some(Arc::new(hooks)), false)
+}
+
+async fn the_filesystem_policy_keeps_paths_inside_its_roots() {
+    let (base, policy) = roots("policy");
+    let inside = text(&base.join("write").join("a").join("b.txt"));
+    let resolved = policy.resolve(&inside, true, true).unwrap();
+    assert!(
+        resolved.ends_with("write/a/b.txt") || resolved.ends_with("write\\a\\b.txt"),
+        "{resolved:?}"
+    );
+    assert!(policy.resolve(&text(&base.join("read").join("x")), false, true).is_ok());
+
+    let refusals = [
+        (text(&base.join("read").join("x")), true),
+        (text(&base.join("outside").join("x")), false),
+        (text(&base), false),
+    ];
+    for (path, writing) in refusals {
+        let error = policy.resolve(&path, writing, true).unwrap_err();
+        assert!(matches!(error, SystemError::Refused(_)), "{path}: {error}");
+    }
+    let sneaky = format!("{}/../outside/x", text(&base.join("write")));
+    assert!(matches!(
+        policy.resolve(&sneaky, false, true),
+        Err(SystemError::Invalid(_))
+    ));
+    assert!(matches!(
+        policy.resolve("write/x", false, true),
+        Err(SystemError::Invalid(_))
+    ));
+    // A root that is only read can also be written when another allows it.
+    let both = policy.clone().allow_write(&text(&base.join("read"))).unwrap();
+    assert!(both.resolve(&text(&base.join("read").join("x")), true, true).is_ok());
+    if cfg!(windows) {
+        let shouted = text(&base.join("WRITE").join("x"));
+        assert!(
+            policy.resolve(&shouted, true, true).is_ok(),
+            "case is ignored on Windows"
+        );
+    }
+    assert!(policy.is_root(&policy.resolve(&text(&base.join("write")), true, true).unwrap()));
+}
+
+async fn files_change_only_inside_the_policy_and_are_audited() {
+    let (base, policy) = roots("files");
+    let seen: Arc<Mutex<Vec<AuditRecord>>> = Arc::default();
+    let files = SystemFilesystem::new(policy.clone()).audit(audited(&seen));
+    let write = base.join("write");
+    let at = |path: &str| format!("{}/{path}", text(&write));
+
+    files.create_directory(&at("2026/09"), 0o750, true).await.unwrap();
+    files.create_directory(&at("2026/09"), 0o750, false).await.unwrap();
+    let secret = "the contents are never audited";
+    files.write(&at("2026/09/manifest.json"), secret, false).await.unwrap();
+    let again = files.write(&at("2026/09/manifest.json"), "other", false).await;
+    assert!(matches!(again, Err(SystemError::Failed(_))), "{again:?}");
+    files.write(&at("2026/09/manifest.json"), "{}", true).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(write.join("2026/09/manifest.json")).unwrap(),
+        "{}"
+    );
+    let missing = files.write(&at("nowhere/x.txt"), "x", false).await;
+    assert!(matches!(missing, Err(SystemError::NotFound(_))), "{missing:?}");
+
+    let info = files.inspect(&at("2026/09/manifest.json")).await.unwrap();
+    assert_eq!((info.kind, info.size), (FileKind::File, 2));
+    assert!(info.modified.is_some());
+    assert_eq!(info.mode().is_some(), cfg!(unix));
+    assert!(files.inspect(&at("2026")).await.unwrap().is_directory());
+    assert!(files.exists(&at("2026/09")).await.unwrap());
+    assert!(!files.exists(&at("2027")).await.unwrap());
+
+    files
+        .copy(&at("2026/09/manifest.json"), &at("2026/copy.json"), false)
+        .await
+        .unwrap();
+    files
+        .rename(&at("2026/copy.json"), &at("2026/moved.json"), false)
+        .await
+        .unwrap();
+    assert_eq!(files.list(&at("2026")).await.unwrap(), ["09", "moved.json"]);
+    let onto_directory = files.copy(&at("2026/moved.json"), &at("2026/09"), true).await;
+    assert!(
+        matches!(onto_directory, Err(SystemError::Failed(_))),
+        "a directory is never replaced"
+    );
+    assert!(files.list(&at("2026/moved.json")).await.is_err());
+
+    let read = format!("{}/notes.txt", text(&base.join("read")));
+    let error = files.write(&read, "x", false).await.unwrap_err();
+    assert!(matches!(error, SystemError::Refused(_)), "{error}");
+    let outside = format!("{}/x.txt", text(&base.join("outside")));
+    assert!(matches!(
+        files.write(&outside, "x", false).await,
+        Err(SystemError::Refused(_))
+    ));
+    assert!(!base.join("outside").join("x.txt").exists());
+
+    let full = files.delete(&at("2026"), false).await;
+    assert!(matches!(full, Err(SystemError::Failed(_))), "{full:?}");
+    files.delete(&at("2026"), true).await.unwrap();
+    assert!(!write.join("2026").exists());
+    let root = files.delete(&text(&write), true).await;
+    assert!(matches!(root, Err(SystemError::Refused(_))), "{root:?}");
+    assert!(write.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&write).unwrap().collect();
+    assert!(leftovers.is_empty(), "no temporary file is left behind");
+
+    let off = SystemFilesystem::new(policy).enabled(false);
+    assert_eq!(off.exists(&at("x")).await, Err(SystemError::Disabled));
+    assert_eq!(off.write(&at("x"), "x", false).await, Err(SystemError::Disabled));
+
+    let seen = seen.lock().unwrap().clone();
+    let events: Vec<&str> = seen.iter().map(|r| r.event.as_str()).collect();
+    assert_eq!(
+        events,
+        [
+            "system.filesystem.changed",
+            "system.filesystem.changed",
+            "system.filesystem.changed",
+            "system.filesystem.failed",
+            "system.filesystem.changed",
+            "system.filesystem.failed",
+            "system.filesystem.changed",
+            "system.filesystem.changed",
+            "system.filesystem.failed",
+            "system.filesystem.refused",
+            "system.filesystem.refused",
+            "system.filesystem.failed",
+            "system.filesystem.changed",
+            "system.filesystem.refused",
+        ]
+    );
+    assert_eq!(seen[2].context["bytes"], secret.len());
+    assert_eq!(seen[2].context["operation"], "write");
+    assert_eq!(seen[6].context["operation"], "copy");
+    assert_eq!(seen[7].context["operation"], "move");
+    assert!(seen[7].context["source"].as_str().unwrap().ends_with("copy.json"));
+    assert_eq!(seen[12].context["recursive"], true);
+    let everything = serde_json::to_string(&seen).unwrap();
+    assert!(!everything.contains(secret), "{everything}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(not(unix))]
+async fn links_are_followed_and_checked() {
+    // Making a symbolic link on Windows needs a privilege a test cannot count on.
+}
+
+#[cfg(unix)]
+async fn links_are_followed_and_checked() {
+    use std::os::unix::fs::symlink;
+
+    let (base, policy) = roots("links");
+    let files = SystemFilesystem::new(policy.clone());
+    let (write, outside) = (base.join("write"), base.join("outside"));
+    std::fs::write(outside.join("secret.txt"), "keep").unwrap();
+    symlink(&outside, write.join("escape")).unwrap();
+    symlink(base.join("missing"), write.join("dangling")).unwrap();
+
+    let through = format!("{}/escape/secret.txt", text(&write));
+    assert!(matches!(
+        files.write(&through, "x", true).await,
+        Err(SystemError::Refused(_))
+    ));
+    assert!(matches!(files.inspect(&through).await, Err(SystemError::Refused(_))));
+    let dangling = format!("{}/dangling/x", text(&write));
+    assert!(matches!(
+        files.write(&dangling, "x", false).await,
+        Err(SystemError::Refused(_))
+    ));
+
+    // Deleting removes the link, never what it points at.
+    std::fs::create_dir(write.join("tree")).unwrap();
+    symlink(&outside, write.join("tree").join("escape")).unwrap();
+    files.delete(&format!("{}/tree", text(&write)), true).await.unwrap();
+    files.delete(&format!("{}/escape", text(&write)), false).await.unwrap();
+    assert_eq!(std::fs::read_to_string(outside.join("secret.txt")).unwrap(), "keep");
+    assert!(!write.join("escape").exists() && !write.join("tree").exists());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+async fn permission_changes_are_bounded_twice() {
+    let (base, policy) = roots("permissions");
+    let invalid = PermissionManager::new(policy.clone(), ["Root!"], Vec::<String>::new());
+    assert!(matches!(invalid, Err(SystemError::Invalid(_))));
+
+    let seen: Arc<Mutex<Vec<AuditRecord>>> = Arc::default();
+    let accounts = base.join("etc");
+    std::fs::create_dir(&accounts).unwrap();
+    let permissions = PermissionManager::new(policy.clone(), ["me", "ghost"], ["staff"])
+        .unwrap()
+        .accounts_in(&accounts)
+        .audit(audited(&seen));
+    let file = base.join("write").join("file.txt");
+    std::fs::write(&file, "x").unwrap();
+    let path = text(&file);
+
+    let refusals = [
+        permissions.chmod(&path, 0o4755).await,
+        permissions.chmod(&path, 0o777).await,
+        permissions.chown(&path, "root").await,
+        permissions.chgrp(&path, "wheel").await,
+        permissions
+            .chmod(&format!("{}/x", text(&base.join("read"))), 0o640)
+            .await,
+        permissions
+            .chmod(&format!("{}/x", text(&base.join("outside"))), 0o640)
+            .await,
+    ];
+    for refusal in refusals {
+        assert!(
+            matches!(refusal, Err(SystemError::Invalid(_) | SystemError::Refused(_))),
+            "{refusal:?}"
+        );
+    }
+
+    #[cfg(not(unix))]
+    {
+        let error = permissions.chmod(&path, 0o640).await.unwrap_err();
+        assert!(matches!(error, SystemError::Unsupported(_)), "{error}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(&file).unwrap();
+        std::fs::write(
+            accounts.join("passwd"),
+            format!("me:x:{}:{}::/:/bin/sh\n", metadata.uid(), metadata.gid()),
+        )
+        .unwrap();
+        std::fs::write(accounts.join("group"), format!("staff:x:{}:\n", metadata.gid())).unwrap();
+        permissions.chmod(&path, 0o640).await.unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o777, 0o640);
+        // Giving a file to its own owner and group needs no privilege.
+        permissions.chown(&path, "me").await.unwrap();
+        permissions.chgrp(&path, "staff").await.unwrap();
+        let ghost = permissions.chown(&path, "ghost").await;
+        assert!(
+            matches!(ghost, Err(SystemError::NotFound(_))),
+            "listed, but not on this machine"
+        );
+    }
+
+    let off = PermissionManager::new(policy, ["me"], Vec::<String>::new())
+        .unwrap()
+        .enabled(false);
+    assert_eq!(off.chmod(&path, 0o640).await, Err(SystemError::Disabled));
+
+    let seen = seen.lock().unwrap().clone();
+    let refused = seen
+        .iter()
+        .take(6)
+        .all(|r| r.event == "system.permission.refused" && r.outcome == Outcome::Refused);
+    assert!(refused, "{seen:?}");
+    assert_eq!(seen[0].context["mode"], "4755");
+    assert_eq!(seen[2].context["user"], "root");
+    let _ = std::fs::remove_dir_all(base);
 }

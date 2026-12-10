@@ -74,7 +74,7 @@ Notifications are part of the engine: a private inbox at `/notifications` with a
 
 Icons are part of the engine too: Tabler's interface icons and the flags of countries and territories, drawn inline with `{{ icon('search', size=20) }}` or `Icons::render`, and icons that modules register. Set `icons.demo` to browse them. See [Icons](docs/architecture.md#icons).
 
-System administration is part of the engine as well: commands run with their arguments kept apart and never through a shell, background processes, the `schedule:run` crontab line (`system:cron:install`), systemd units for the queue workers and scheduler (`system:systemd:install`), and service status and restarts that `config/system.toml` allows. Everything is deny by default and audited. See [System](docs/architecture.md#system).
+System administration is part of the engine as well: commands run with their arguments kept apart and never through a shell, background processes, the `schedule:run` crontab line (`system:cron:install`), systemd units for the queue workers and scheduler (`system:systemd:install`), service status and restarts that `config/system.toml` allows, and files and their permissions in the server directories it lists. Everything is deny by default and audited. See [System](docs/architecture.md#system).
 
 The framework updates itself in place: `framework:update` fetches a release, replaces the framework files nobody edited here, adds new seed files, merges `Cargo.toml` keeping your changes, and backs up everything it touches for `framework:rollback`. Commit `framework.json`. See [Updating the framework](docs/architecture.md#updating-the-framework).
 

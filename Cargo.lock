@@ -1619,6 +1619,7 @@ dependencies = [
 name = "lynx-system"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "lynx-auth",
  "lynx-core",
  "lynx-schedule",

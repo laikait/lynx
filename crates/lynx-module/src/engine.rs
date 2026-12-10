@@ -897,7 +897,10 @@ fn only<T: Copy>(what: &str, contexts: &[ModuleContext], get: fn(&ModuleContext)
 // Commands, services, the crontab and systemd units (`config/system.toml`),
 // checked now so that a mistake stops the boot.
 fn system(builder: &mut ServiceBuilder, config: &Config, root: Option<PathBuf>) -> Result<()> {
-    use lynx_system::{Audit, CronManager, CronTable, Executor, ServiceManager, SystemSettings, SystemdManager};
+    use lynx_system::{
+        Audit, CronManager, CronTable, Executor, PermissionManager, ServiceManager, SystemFilesystem, SystemSettings,
+        SystemdManager,
+    };
 
     let settings = SystemSettings::from_config(config)?;
     let root = match root {
@@ -917,6 +920,16 @@ fn system(builder: &mut ServiceBuilder, config: &Config, root: Option<PathBuf>) 
     );
     // A wrong owner is found now, not by the first cron command.
     CronManager::new(CronTable::memory(""), &owner).map_err(|e| Error::boot(format!("system.cron.owner: {e}")))?;
+    let enabled = settings.executor.enabled;
+    let policy = settings.filesystem.clone();
+    // A wrong owner or group stopped the boot in SystemSettings already.
+    let permissions = PermissionManager::new(
+        settings.filesystem.clone(),
+        settings.owners.clone(),
+        settings.groups.clone(),
+    )
+    .map_err(|e| Error::boot(format!("system.permissions: {e}")))?
+    .enabled(enabled);
     builder.instance(SystemRoot {
         root,
         owner: owner.clone(),
@@ -935,6 +948,11 @@ fn system(builder: &mut ServiceBuilder, config: &Config, root: Option<PathBuf>) 
             .audit(audit))
     });
     builder.singleton(|b| Ok(SystemdManager::new(b.get::<ServiceManager>()?)));
+    builder.singleton(move |b| {
+        let audit = b.get::<Executor>()?.audit().clone();
+        Ok(SystemFilesystem::new(policy.clone()).enabled(enabled).audit(audit))
+    });
+    builder.singleton(move |b| Ok(permissions.clone().audit(b.get::<Executor>()?.audit().clone())));
     Ok(())
 }
 

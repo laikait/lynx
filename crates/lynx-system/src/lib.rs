@@ -1,6 +1,7 @@
 //! How an application changes the machine it runs on: running programs,
 //! starting background processes, the crontab, systemd units and services,
-//! and reading what the machine is.
+//! files and their permissions in the server's own directories, and reading
+//! what the machine is.
 //!
 //! ```ignore
 //! let result = executor.run(&Command::new("rsync").args(["-a", "--", &from, &to])).await?;
@@ -24,7 +25,9 @@ mod command;
 mod cron;
 mod error;
 mod executor;
+mod filesystem;
 mod info;
+mod permission;
 mod service;
 mod systemd;
 
@@ -41,7 +44,9 @@ pub use executor::{
     DEFAULT_GRACE, DEFAULT_HTTP_TIMEOUT, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_OUTPUT, DEFAULT_TIMEOUT, Executor,
     ExecutorSettings, INHERITED_ENVIRONMENT, INHERITED_ON_WINDOWS, Process, locate,
 };
-pub use info::{Memory, SystemInfo};
+pub use filesystem::{FileInfo, FileKind, FilesystemPolicy, SystemFilesystem};
+pub use info::{Disk, Memory, SystemInfo, disk_space};
+pub use permission::PermissionManager;
 pub use service::{ServiceAction, ServiceManager, ServicePolicy, ServiceStatus, service_unit};
 pub use systemd::{
     DIRECTORY as SYSTEMD_DIRECTORY, Installed, MAX_JOBS, MAX_TIME, RUNTIME_DIRECTORY as SYSTEMD_RUNTIME_DIRECTORY,
@@ -68,6 +73,13 @@ pub struct SystemSettings {
     /// `system.audit.enabled`: false keeps records out of the `audit` log
     /// channel. The `system.audit` hook still fires.
     pub audit: bool,
+    /// `system.filesystem.read` and `.write`: the directories
+    /// [`SystemFilesystem`] and [`PermissionManager`] may touch. None unless
+    /// listed.
+    pub filesystem: FilesystemPolicy,
+    /// `system.permissions.owners` and `.groups`: who files may be given to.
+    pub owners: Vec<String>,
+    pub groups: Vec<String>,
 }
 
 impl SystemSettings {
@@ -122,6 +134,9 @@ impl SystemSettings {
             cron: boolean(config, "system.cron.enabled", true)?,
             owner,
             audit: boolean(config, "system.audit.enabled", true)?,
+            filesystem: filesystem(config)?,
+            owners: names(config, "system.permissions.owners")?,
+            groups: names(config, "system.permissions.groups")?,
         })
     }
 }
@@ -211,4 +226,42 @@ fn services(config: &Config) -> Result<ServicePolicy> {
             .map_err(|_| wrong(&key, "named for a service unit, such as nginx"))?;
     }
     Ok(policy)
+}
+
+fn filesystem(config: &Config) -> Result<FilesystemPolicy> {
+    let mut policy = FilesystemPolicy::none();
+    let expected = "a list of absolute directories, none of them a filesystem root";
+    for root in paths(config, "system.filesystem.read")?.unwrap_or_default() {
+        policy = policy
+            .allow_read(&root)
+            .map_err(|_| wrong("system.filesystem.read", expected))?;
+    }
+    for root in paths(config, "system.filesystem.write")?.unwrap_or_default() {
+        policy = policy
+            .allow_write(&root)
+            .map_err(|_| wrong("system.filesystem.write", expected))?;
+    }
+    Ok(policy)
+}
+
+fn names(config: &Config, key: &str) -> Result<Vec<String>> {
+    let Some(value) = config.get(key) else {
+        return Ok(Vec::new());
+    };
+    let expected = || wrong(key, "a list of user or group names, such as www-data");
+    let names: Vec<String> = value
+        .as_array()
+        .ok_or_else(expected)?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect::<Option<_>>()
+        .ok_or_else(expected)?;
+    // The same check PermissionManager makes, so a wrong name stops the boot.
+    PermissionManager::new(
+        FilesystemPolicy::none(),
+        names.iter().map(String::as_str),
+        Vec::<String>::new(),
+    )
+    .map_err(|_| expected())?;
+    Ok(names)
 }
