@@ -5,7 +5,9 @@ use lynx_core::{BoxFuture, Error, Result};
 use sqlx::sqlite::{SqliteArguments, SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{AssertSqlSafe, Column as _, Row as _, TypeInfo as _, ValueRef as _};
 
-use crate::{Dialect, Driver, DriverTransaction, Executor, Guard, Row, Transaction, Value, returned, returning};
+use crate::{
+    Dialect, Driver, DriverTransaction, Executor, Guard, Isolation, Row, Transaction, Value, returned, returning,
+};
 
 pub(crate) struct Sqlite {
     pool: sqlx::SqlitePool,
@@ -159,8 +161,14 @@ impl Driver for Sqlite {
         Box::pin(async { Ok(None) })
     }
 
-    fn begin(&self) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>> {
+    fn begin(&self, isolation: Option<Isolation>) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>> {
         Box::pin(async move {
+            // One writer at a time: every transaction is serializable. A weaker
+            // level is not quietly made stronger, as the code asking for it
+            // may count on not waiting.
+            if let Some(level) = isolation.filter(|l| *l != Isolation::Serializable) {
+                return Err(level.unsupported("SQLite"));
+            }
             let transaction = self.pool.begin().await.map_err(Error::internal)?;
             Ok(Box::new(SqliteTransaction(transaction)) as Box<dyn DriverTransaction>)
         })

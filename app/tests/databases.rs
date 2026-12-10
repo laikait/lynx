@@ -9,9 +9,9 @@ use std::time::{Duration, SystemTime};
 
 use lynx::{
     Aggregate, Booted, Cache, CommandRunner, Config, Connections, Count, Database, Engine, Error, Executor,
-    ForeignAction, Job, Limit, Mailer, Method, Migration, Migrator, ModuleContext, Outcome, Owned, Query, Queue,
-    RateLimiter, Request, RequestContext, ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider, UserProvider,
-    Value, header, seed, totp,
+    ForeignAction, Isolation, Job, Limit, Mailer, Method, Migration, Migrator, ModuleContext, Outcome, Owned, Query,
+    Queue, RateLimiter, Request, RequestContext, ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider,
+    TransactionOptions, UserProvider, Value, header, seed, totp,
 };
 use module_accounts::{Accounts, EmailVerification, TwoFactor};
 use serde::{Deserialize, Serialize};
@@ -461,10 +461,16 @@ async fn nothing_is_saved_after_a_deadlock_has_ended_a_transaction() {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             (touch("a").update(&mut second, score()).await, second)
         },);
-        let (survivor, mut victim) = match (waiting, closing) {
-            ((Ok(_), survivor), (Err(_), victim)) | ((Err(_), victim), (Ok(_), survivor)) => (survivor, victim),
+        let (survivor, mut victim, error) = match (waiting, closing) {
+            ((Ok(_), survivor), (Err(error), victim)) | ((Err(error), victim), (Ok(_), survivor)) => {
+                (survivor, victim, error)
+            }
             _ => panic!("one of the two is given up"),
         };
+        assert!(
+            matches!(error, Error::Conflict(_)),
+            "a deadlock can be run again: {error}"
+        );
         survivor.commit().await.unwrap();
 
         let late = Query::table("items").insert(&mut victim, named("late")).await;
@@ -1537,4 +1543,138 @@ async fn the_cache_in_the_database_is_one_cache_for_everyone() {
         cache.clear().await.unwrap();
         assert!(!cache.has("n").await.unwrap(), "{url}");
     }
+}
+
+async fn names(db: &mut Database) -> Vec<String> {
+    let rows = Query::table("items").order_by("name").get(db).await.unwrap();
+    rows.iter().map(|r| r.text("name").unwrap().to_owned()).collect()
+}
+
+#[tokio::test]
+async fn a_transaction_commits_rolls_back_and_nests() {
+    for url in databases("transactions").await {
+        let mut db = with_items(&url).await;
+        let kept: i64 = db
+            .transaction(TransactionOptions::default(), |tx| {
+                Box::pin(async move {
+                    let id = Query::table("items").insert_id(tx, named("kept")).await?;
+                    // Undone with its savepoint; the rest stays.
+                    let inner = tx
+                        .nested(|tx| {
+                            Box::pin(async move {
+                                Query::table("items").insert(tx, named("undone")).await?;
+                                Err::<(), _>(Error::internal("changed my mind"))
+                            })
+                        })
+                        .await;
+                    assert!(inner.is_err());
+                    tx.nested(|tx| {
+                        Box::pin(async move {
+                            Query::table("items").insert(tx, named("nested")).await?;
+                            tx.nested(|tx| {
+                                Box::pin(async move { Query::table("items").insert(tx, named("deeper")).await })
+                            })
+                            .await
+                        })
+                    })
+                    .await?;
+                    Ok(id)
+                })
+            })
+            .await
+            .unwrap();
+        assert!(kept > 0);
+        assert_eq!(names(&mut db).await, ["deeper", "kept", "nested"], "{url}");
+
+        let failed = db
+            .transaction(TransactionOptions::default(), |tx| {
+                Box::pin(async move {
+                    Query::table("items").insert(tx, named("lost")).await?;
+                    Query::table("items").insert(tx, named("kept")).await
+                })
+            })
+            .await;
+        assert!(matches!(failed, Err(Error::Duplicate(_))), "{url}: {failed:?}");
+        assert_eq!(names(&mut db).await, ["deeper", "kept", "nested"], "{url}");
+    }
+}
+
+#[tokio::test]
+async fn an_isolation_level_is_given_or_refused() {
+    for url in databases("isolation").await {
+        let db = with_items(&url).await;
+        let sqlite = url.starts_with("sqlite:");
+        for level in [
+            Isolation::ReadUncommitted,
+            Isolation::ReadCommitted,
+            Isolation::RepeatableRead,
+            Isolation::Serializable,
+        ] {
+            let begun = db.begin_with(level).await;
+            match (sqlite, level) {
+                (true, Isolation::Serializable) | (false, _) => {
+                    let mut tx = begun.unwrap_or_else(|e| panic!("{url} {level:?}: {e}"));
+                    if url.starts_with("postgres") {
+                        let rows = tx.fetch("SHOW transaction_isolation", Vec::new()).await.unwrap();
+                        let shown = rows[0].text("transaction_isolation").unwrap().to_owned();
+                        assert_eq!(shown.to_uppercase(), level.name());
+                    }
+                    Query::table("items").insert(&mut tx, named("x")).await.unwrap();
+                    tx.rollback().await.unwrap();
+                }
+                (true, _) => {
+                    let error = begun.err().expect("a level SQLite does not have is refused");
+                    assert!(error.to_string().contains(level.name()), "{error}");
+                }
+            }
+        }
+        let options = TransactionOptions::default().isolation(Isolation::Serializable);
+        db.transaction(options, |tx| {
+            Box::pin(async move { Query::table("items").insert(tx, named("y")).await })
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_a_conflict_is_run_again_and_only_as_often_as_asked() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let mut db = with_items("sqlite::memory:").await;
+    // Fails with a conflict the first `failing` times, after writing a row.
+    let run = |db: Database, retries: u32, failing: u32, error: fn() -> Error| async move {
+        let tries = Arc::new(AtomicU32::new(0));
+        let counted = tries.clone();
+        let outcome = db
+            .transaction(TransactionOptions::default().retries(retries), move |tx| {
+                let counted = counted.clone();
+                Box::pin(async move {
+                    let attempt = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                    Query::table("items")
+                        .insert(tx, named(&format!("try {attempt}")))
+                        .await?;
+                    match attempt <= failing {
+                        true => Err(error()),
+                        false => Ok(attempt),
+                    }
+                })
+            })
+            .await;
+        (outcome, tries.load(Ordering::SeqCst))
+    };
+    let conflict = || Error::Conflict("deadlock".into());
+
+    let (outcome, tries) = run(db.clone(), 3, 2, conflict).await;
+    assert_eq!((outcome.unwrap(), tries), (3, 3));
+    assert_eq!(names(&mut db).await, ["try 3"], "the failed attempts were rolled back");
+
+    let (outcome, tries) = run(db.clone(), 1, 5, conflict).await;
+    assert!(matches!(outcome, Err(Error::Conflict(_))));
+    assert_eq!(tries, 2, "once, and once more");
+
+    let (outcome, tries) = run(db.clone(), 3, 5, || Error::internal("a bug")).await;
+    assert!(outcome.is_err());
+    assert_eq!(tries, 1, "anything else is never run again");
+    assert_eq!(names(&mut db).await, ["try 3"]);
 }

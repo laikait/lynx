@@ -10,7 +10,9 @@ use sqlx::postgres::{
 use sqlx::{AssertSqlSafe, Column as _, Row as _, TypeInfo as _, ValueRef as _};
 
 use crate::value::decimal;
-use crate::{Dialect, Driver, DriverTransaction, Executor, Guard, Row, Transaction, Value, returned, returning};
+use crate::{
+    Dialect, Driver, DriverTransaction, Executor, Guard, Isolation, Row, Transaction, Value, returned, returning,
+};
 
 pub(crate) struct Postgres {
     pool: sqlx::PgPool,
@@ -166,9 +168,11 @@ fn failure(sql: &str, bound: usize, error: sqlx::Error) -> Error {
         false => error.to_string(),
     };
     let message = format!("query failed: {reason} [sql: {sql}] [bound values: {bound}]");
-    match duplicate {
-        true => Error::Duplicate(message),
-        false => Error::internal(message),
+    // 40001 is a serialization failure, 40P01 a deadlock.
+    match (duplicate, code.as_ref()) {
+        (true, _) => Error::Duplicate(message),
+        (_, "40001" | "40P01") => Error::Conflict(message),
+        _ => Error::internal(message),
     }
 }
 
@@ -316,9 +320,14 @@ impl Driver for Postgres {
         })
     }
 
-    fn begin(&self) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>> {
+    fn begin(&self, isolation: Option<Isolation>) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>> {
         Box::pin(async move {
-            let transaction = self.pool.begin().await.map_err(Error::internal)?;
+            let begun = match isolation {
+                None => self.pool.begin().await,
+                // The level is part of BEGIN, and ends with the transaction.
+                Some(level) => self.pool.begin_with(level.begin_postgres()).await,
+            };
+            let transaction = begun.map_err(Error::internal)?;
             Ok(Box::new(PostgresTransaction(transaction)) as Box<dyn DriverTransaction>)
         })
     }
@@ -376,7 +385,8 @@ impl DriverTransaction for PostgresTransaction {
                     "the transaction was rolled back: a statement in it had failed",
                 ));
             }
-            self.0.commit().await.map_err(Error::internal)
+            // A serializable transaction can fail at COMMIT, and be run again.
+            self.0.commit().await.map_err(|e| failure("COMMIT", 0, e))
         })
     }
 

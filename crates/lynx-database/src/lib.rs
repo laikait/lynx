@@ -56,7 +56,8 @@ pub(crate) trait Driver: Send + Sync {
     fn fetch<'a>(&'a self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<Vec<Row>>>;
     fn execute<'a>(&'a self, sql: &'a str, bindings: Vec<Value>) -> BoxFuture<'a, Result<u64>>;
     fn insert<'a>(&'a self, sql: &'a str, bindings: Vec<Value>, key: &'a str) -> BoxFuture<'a, Result<i64>>;
-    fn begin(&self) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>>;
+    /// Checks the level first: one the database cannot give is refused.
+    fn begin(&self, isolation: Option<Isolation>) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>>;
     fn migration_lock(&self) -> BoxFuture<'_, Result<Option<Guard>>>;
 }
 
@@ -182,13 +183,151 @@ impl Database {
     }
 
     pub async fn begin(&self) -> Result<Transaction> {
+        self.start(None).await
+    }
+
+    /// A transaction at `isolation`. A level the database cannot give is
+    /// refused before anything is sent, never replaced with another: SQLite
+    /// has only [`Isolation::Serializable`].
+    pub async fn begin_with(&self, isolation: Isolation) -> Result<Transaction> {
+        self.start(Some(isolation)).await
+    }
+
+    async fn start(&self, isolation: Option<Isolation>) -> Result<Transaction> {
         Ok(Transaction {
-            inner: self.driver.begin().await?,
+            inner: self.driver.begin(isolation).await?,
             cipher: self.cipher.clone(),
             log: None,
             watch: self.watch.clone(),
+            depth: 0,
         })
     }
+
+    /// Runs `work` in a transaction and commits it, or rolls it back when
+    /// `work` fails.
+    ///
+    /// ```ignore
+    /// let options = TransactionOptions::default().isolation(Isolation::Serializable).retries(3);
+    /// let id = db.transaction(options, |tx| Box::pin(async move {
+    ///     let id = Query::table("invoices").insert(tx, row).await?;
+    ///     Query::table("ledger").insert(tx, entry(id)).await?;
+    ///     Ok(id)
+    /// })).await?;
+    /// ```
+    ///
+    /// **Retries** run the whole transaction again, from the start, when it
+    /// fails with a deadlock or a serialization failure ([`Error::Conflict`]),
+    /// and never for anything else: a constraint fails the same way twice.
+    /// Each wait is 10 ms, doubling up to 200 ms, and a little more at random,
+    /// so two transactions that deadlocked do not meet again.
+    ///
+    /// **With retries, `work` can run more than once.** What it does to this
+    /// database is rolled back between attempts; nothing else is. An email
+    /// sent, a payment taken or a job queued inside it happens once per
+    /// attempt: do those after this returns.
+    pub async fn transaction<T, F>(&self, options: TransactionOptions, mut work: F) -> Result<T>
+    where
+        F: for<'t> FnMut(&'t mut Transaction) -> BoxFuture<'t, Result<T>>,
+    {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let outcome = async {
+                let mut tx = self.start(options.isolation).await?;
+                match work(&mut tx).await {
+                    Ok(value) => tx.commit().await.map(|()| value),
+                    Err(error) => {
+                        // The error that explains it is the work's. A rollback that
+                        // fails has lost the connection, which ends it all the same.
+                        let _ = tx.rollback().await;
+                        Err(error)
+                    }
+                }
+            }
+            .await;
+            match outcome {
+                Err(Error::Conflict(reason)) if attempt <= options.retries => {
+                    tracing::warn!(target: "database", attempt, "transaction to be run again: {reason}");
+                    tokio::time::sleep(pause(attempt)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+/// How much of other transactions' work a transaction can see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isolation {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+impl Isolation {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ReadUncommitted => "READ UNCOMMITTED",
+            Self::ReadCommitted => "READ COMMITTED",
+            Self::RepeatableRead => "REPEATABLE READ",
+            Self::Serializable => "SERIALIZABLE",
+        }
+    }
+
+    pub(crate) fn begin_postgres(self) -> &'static str {
+        match self {
+            Self::ReadUncommitted => "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
+            Self::ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
+            Self::RepeatableRead => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            Self::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        }
+    }
+
+    pub(crate) fn begin_mysql(self) -> &'static str {
+        match self {
+            Self::ReadUncommitted => "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; START TRANSACTION",
+            Self::ReadCommitted => "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; START TRANSACTION",
+            Self::RepeatableRead => "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION",
+            Self::Serializable => "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; START TRANSACTION",
+        }
+    }
+
+    pub(crate) fn unsupported(self, database: &str) -> Error {
+        Error::internal(format!(
+            "{database} cannot run a transaction at {}, and another level is not used in its place. \
+             Choose a level this database has.",
+            self.name()
+        ))
+    }
+}
+
+/// How [`Database::transaction`] runs: at which level, and how many more
+/// times after a deadlock or a serialization failure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransactionOptions {
+    pub isolation: Option<Isolation>,
+    pub retries: u32,
+}
+
+impl TransactionOptions {
+    pub fn isolation(mut self, isolation: Isolation) -> Self {
+        self.isolation = Some(isolation);
+        self
+    }
+
+    pub fn retries(mut self, retries: u32) -> Self {
+        self.retries = retries;
+        self
+    }
+}
+
+// 10 ms, 20, 40 ... up to 200, plus up to 5 more.
+fn pause(attempt: u32) -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let base = 10u64.saturating_mul(1 << attempt.saturating_sub(1).min(5)).min(200);
+    let jitter = std::collections::hash_map::RandomState::new().build_hasher().finish() % 5_000;
+    Duration::from_millis(base) + Duration::from_micros(jitter)
 }
 
 impl Executor for Database {
@@ -223,6 +362,8 @@ pub struct Transaction {
     cipher: Option<Arc<dyn Cipher>>,
     log: Option<Vec<Sent>>,
     watch: Option<Watch>,
+    // Savepoints `nested` has open.
+    depth: u32,
 }
 
 /// A statement a recording transaction sent, with its values.
@@ -276,6 +417,37 @@ impl Transaction {
     /// Forgets the savepoint and keeps what was done since.
     pub async fn release(&mut self, name: &str) -> Result<()> {
         self.point("RELEASE SAVEPOINT", name).await
+    }
+
+    /// Runs `work` behind a savepoint: kept when it succeeds, undone when it
+    /// fails, with the rest of the transaction left as it was and open. The
+    /// error is returned all the same.
+    ///
+    /// Catch it deliberately or not at all: a caller that drops the error
+    /// commits the transaction without what `work` did.
+    pub async fn nested<T, F>(&mut self, work: F) -> Result<T>
+    where
+        F: for<'t> FnOnce(&'t mut Transaction) -> BoxFuture<'t, Result<T>>,
+    {
+        self.depth += 1;
+        let point = format!("lynx_nested_{}", self.depth);
+        let outcome = async {
+            self.savepoint(&point).await?;
+            match work(self).await {
+                Ok(value) => {
+                    self.release(&point).await?;
+                    Ok(value)
+                }
+                Err(error) => {
+                    self.rollback_to(&point).await?;
+                    self.release(&point).await?;
+                    Err(error)
+                }
+            }
+        }
+        .await;
+        self.depth -= 1;
+        outcome
     }
 
     /// Inserts a row that may already be there, and says whether it was new. A

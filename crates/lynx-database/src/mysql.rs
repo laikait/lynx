@@ -8,7 +8,7 @@ use sqlx::mysql::{MySqlArguments, MySqlConnectOptions, MySqlDatabaseError, MySql
 use sqlx::{AssertSqlSafe, Column as _, Executor as _, Row as _, TypeInfo as _, ValueRef as _};
 
 use crate::value::decimal;
-use crate::{Dialect, Driver, DriverTransaction, Executor, Guard, Row, Transaction, Value};
+use crate::{Dialect, Driver, DriverTransaction, Executor, Guard, Isolation, Row, Transaction, Value};
 
 // So that statements mean here what they mean on the other databases: "double
 // quotes" name things, a backslash is an ordinary character, a value that does
@@ -80,9 +80,13 @@ fn failure(sql: &str, bound: usize, error: sqlx::Error) -> Error {
         _ => error.to_string(),
     };
     let message = format!("query failed: {reason} [sql: {sql}] [bound values: {bound}]");
-    match duplicate {
-        true => Error::Duplicate(message),
-        false => Error::internal(message),
+    // 40001 is a serialization failure, which MySQL also reports its
+    // deadlocks as; 1213 is InnoDB's deadlock, whatever state it comes with.
+    let conflict = number(&error) == Some(1213) || database.and_then(|e| e.code()).as_deref() == Some("40001");
+    match (duplicate, conflict) {
+        (true, _) => Error::Duplicate(message),
+        (_, true) => Error::Conflict(message),
+        _ => Error::internal(message),
     }
 }
 
@@ -185,9 +189,16 @@ impl Driver for Mysql {
         })
     }
 
-    fn begin(&self) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>> {
+    fn begin(&self, isolation: Option<Isolation>) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>> {
         Box::pin(async move {
-            let transaction = self.pool.begin().await.map_err(Error::internal)?;
+            let begun = match isolation {
+                None => self.pool.begin().await,
+                // Before the transaction, on the same connection, in one text
+                // query. Without SESSION it applies to the next transaction
+                // only, so there is nothing to put back.
+                Some(level) => self.pool.begin_with(level.begin_mysql()).await,
+            };
+            let transaction = begun.map_err(Error::internal)?;
             Ok(Box::new(MysqlTransaction {
                 inner: transaction,
                 lost: false,
@@ -289,7 +300,7 @@ impl DriverTransaction for MysqlTransaction {
                 self.inner.rollback().await.map_err(Error::internal)?;
                 return Err(lost);
             }
-            self.inner.commit().await.map_err(Error::internal)
+            self.inner.commit().await.map_err(|e| failure("COMMIT", 0, e))
         })
     }
 

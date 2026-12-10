@@ -21,6 +21,11 @@ pub enum Error {
     /// write that would have overwritten that was refused. A 409: the client is
     /// told to reload and try again. The message is logged.
     Stale(String),
+    /// A deadlock or a serialization failure: the database gave up on the
+    /// transaction, and running it again from the start can succeed. Retried by
+    /// `Database::transaction` when it was given retries. The message is
+    /// logged, never sent to a client.
+    Conflict(String),
     /// Anything else. The message is logged, never sent to a client.
     Internal(String),
 }
@@ -55,7 +60,9 @@ impl fmt::Display for Error {
             Self::Http { status, message } => write!(f, "{status} {message}"),
             Self::Throttled { retry_after, .. } => write!(f, "429 retry after {retry_after}s"),
             Self::Invalid(problems) => problems.fmt(f),
-            Self::Duplicate(message) | Self::Stale(message) | Self::Internal(message) => f.write_str(message),
+            Self::Duplicate(message) | Self::Stale(message) | Self::Conflict(message) | Self::Internal(message) => {
+                f.write_str(message)
+            }
         }
     }
 }

@@ -22,9 +22,9 @@ pub use lynx_core::{
     ServiceBuilder, Services,
 };
 pub use lynx_database::{
-    Aggregate, Conditions, Connections, CursorPage, Database, Dialect, Executor, ForeignAction, ForeignKey, JoinClause,
-    Model, Page, Query, Row, Table, Tables, Tracked, Transaction, Value, delete, find, group_by, index_by, load,
-    reseal, store,
+    Aggregate, Conditions, Connections, CursorPage, Database, Dialect, Executor, ForeignAction, ForeignKey, Isolation,
+    JoinClause, Model, Page, Query, Row, Table, Tables, Tracked, Transaction, TransactionOptions, Value, delete, find,
+    group_by, index_by, load, reseal, store,
 };
 pub use lynx_feature::{FEATURE_ACTIVE, Feature, Features, Flag, Flags};
 pub use lynx_http::{

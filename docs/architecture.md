@@ -93,7 +93,12 @@ Commands are declared in `module.php`, never discovered from a folder. Declared 
 - Named, lazily opened connections.
 - Raw SQL with bound values; immutable query builder; `update` and `delete` refuse to run without a condition.
 - Nested transactions use savepoints. Optional isolation level and retry on deadlock or serialization failure only.
-  - **LYNX:** `Transaction::savepoint(name)`, `rollback_to(name)` and `release(name)`, called by hand: a transaction is not nested automatically, and a closure that undoes itself on error is not built. In PostgreSQL a failed statement ends the work until `rollback_to` a point from before it, which makes a savepoint the way to carry on after an expected failure. A name is letters, digits and `_`.
+  - **LYNX: transactions around a closure.** `db.transaction(options, |tx| Box::pin(async move { .. }))` commits what the closure did, or rolls it back when it returns an error, and returns the closure's value or error.
+  - **Isolation.** `TransactionOptions::default().isolation(Isolation::Serializable)`, or `db.begin_with(level)`, gives the transaction that level. PostgreSQL takes it in `BEGIN`; MySQL and MariaDB take `SET TRANSACTION ISOLATION LEVEL` just before it, for that transaction only. SQLite has only `Serializable`, and any other level is refused rather than replaced.
+  - **Retries.** `.retries(n)` runs the whole closure again, from a new transaction, when it fails with `Error::Conflict`: a deadlock or a serialization failure (SQLSTATE `40001`, PostgreSQL's `40P01`, MySQL's error `1213`), at a statement or at `COMMIT`. Nothing else is run again. Each wait is 10 ms, doubling up to 200 ms, plus up to 5 ms at random, and each retry is a warning on the `database` channel. **The closure can run more than once**: what it does outside this database (a mail, a payment, a job pushed to another connection) happens on every attempt.
+  - **Nesting.** `tx.nested(|tx| ..)` runs a closure behind a savepoint of its own: kept when it succeeds, undone when it fails, with the rest of the transaction left open and the error returned. A caller that drops that error commits without the nested work. Nested calls can go any depth.
+  - **By hand.** `Transaction::savepoint(name)`, `rollback_to(name)` and `release(name)` are there too. In PostgreSQL a failed statement ends the work until `rollback_to` a point from before it, which makes a savepoint the way to carry on after an expected failure. A name is letters, digits and `_`.
+  - **Differences.** Isolation and retries go to `Database::transaction`, and `nested` has neither, so the rule that only the outermost transaction takes them cannot be broken. There are no `transaction.retrying`, `.committed` or `.rolled_back` hooks. The closure returns a boxed future (`Box::pin(async move { .. })`), which Rust needs to lend it the transaction.
 - Upsert: `Query::upsert(row, conflict, update)` and `insert_missing(row, conflict)`, one statement each (`ON CONFLICT` on SQLite and PostgreSQL, `ON DUPLICATE KEY UPDATE` on MySQL and MariaDB), so two at once cannot both insert. `conflict` must be a unique or primary key. MySQL and MariaDB react to any unique key of the table, and count a changed row as 2: test the result against 0 only.
 - Row locks: `lock_for_update()` and `lock_shared()` on a query that reads rows (`get`, `first`, `column`, `value`) add `FOR UPDATE`, and `FOR SHARE` (`LOCK IN SHARE MODE` on MySQL and MariaDB). They are an error outside a transaction, where the lock would end at once, and on `count`, `exists` and totals. SQLite has one writer and locks nothing, so a lock is left out there. Not built: `SKIP LOCKED` and `NOWAIT`, and locks through `find` and the models.
 - Errors report the SQL and the number of bound values, never the values.
@@ -705,7 +710,7 @@ On both kinds of server, unlike SQLite:
 - `t.string(..)` is a `VARCHAR(255)`; a longer value is a 400. `t.text(..)` has no practical limit but cannot be indexed.
 - Tables are made `InnoDB`, `utf8mb4`, with the `utf8mb4_bin` collation: case matters to what is equal and unique, but spaces at the end do not.
 - **A failed migration is not undone.** Changes of structure are committed as they run, so those made before the failure stay, and the migration is not recorded.
-- After a deadlock or a lock wait timeout the transaction refuses everything more, and `commit` returns an error.
+- After a deadlock or a lock wait timeout the transaction refuses everything more, and `commit` returns an error. A deadlock is `Error::Conflict`, which `db.transaction` with retries runs again.
 - Each connection adds `ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES` and `STRICT_ALL_TABLES` to the server's `sql_mode`, and uses `READ COMMITTED`. A server with its binary log in `STATEMENT` format refuses writes at that level: use `MIXED` or `ROW`.
 - MySQL's default way of checking a password needs an encrypted connection.
 - In your own `CREATE` or `ALTER` statements, MySQL 8 can refuse or change a quoted string inside an expression default if it has a quote, backslash or line break, because of `NO_BACKSLASH_ESCAPES`. `t.text(..).default_value(..)` writes it in hex to avoid this.
@@ -1221,7 +1226,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Area | Missing |
 |---|---|
 | Security | The `auth.social_user` hook. **Not reviewed; not ready for production.** |
-| Database | SQL Server; isolation levels, retries, a closure that runs in a savepoint; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
+| Database | SQL Server; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
