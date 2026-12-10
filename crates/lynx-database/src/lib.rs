@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use lynx_core::{BoxFuture, Cipher, Config, Error, Result};
 
 pub use conditions::{Conditions, Raw};
-pub use grammar::Dialect;
+pub use grammar::{Capability, Dialect};
 pub use join::{Aggregate, JoinClause};
 pub use model::{Model, Tracked, delete, find, group_by, index_by, load, reseal, store};
 pub use page::{CursorPage, Page};
@@ -48,6 +48,19 @@ pub trait Executor: Send {
     fn cipher(&self) -> Option<&dyn Cipher> {
         None
     }
+}
+
+/// Whether the database `on` runs on can do `capability`. On MySQL and
+/// MariaDB, where the answer can depend on the server's version, it is asked
+/// for its `VERSION()`; anything else is answered by its [`Dialect`].
+pub async fn supports(on: &mut dyn Executor, capability: Capability) -> Result<bool> {
+    let dialect = on.dialect();
+    if dialect != Dialect::Mysql || !capability.depends_on_version() {
+        return Ok(dialect.supports(capability));
+    }
+    let rows = on.fetch("SELECT VERSION() AS \"version\"", Vec::new()).await?;
+    let version = rows.first().map(|row| row.text("version")).transpose()?.unwrap_or("");
+    Ok(dialect.supports_on(capability, version))
 }
 
 /// One adapter per driver implements this.

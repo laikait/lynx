@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use lynx_core::{BoxFuture, Error, Result};
-use lynx_database::{Database, Dialect, Executor, Planned, Query, Sent, Tables, Transaction, Value};
+use lynx_database::{Capability, Database, Executor, Planned, Query, Sent, Tables, Transaction, Value, supports};
 
 const TABLE: &str = "migrations";
 
@@ -188,20 +188,16 @@ impl<'a> Migrator<'a> {
 }
 
 async fn apply(transaction: &mut Transaction, tables: &Tables, id: &str) -> Result<()> {
-    let kept = match transaction.dialect().transactional_ddl() {
+    let kept = match transaction.dialect().supports(Capability::TransactionalDdl) {
         true => "and was rolled back",
         false => "and is not recorded, but the changes of structure made before it failed are kept",
     };
     let planned = tables.plan(transaction.dialect())?;
     // Asked first: on these servers what ran before a refusal would stay.
-    if transaction.dialect() == Dialect::Mysql && tables.renames_columns() {
-        let rows = transaction.fetch("SELECT VERSION() AS \"version\"", Vec::new()).await?;
-        let version = rows.first().map(|row| row.text("version")).transpose()?.unwrap_or("");
-        if !Dialect::renames_columns(version) {
-            return Err(Error::internal(format!(
-                "migration {id} renames a column, which needs MySQL 8.0 or MariaDB 10.5.2: this is {version}"
-            )));
-        }
+    if tables.renames_columns() && !supports(transaction, Capability::RenameColumn).await? {
+        return Err(Error::internal(format!(
+            "migration {id} renames a column, which needs MySQL 8.0 or MariaDB 10.5.2"
+        )));
     }
     let failed = |e: Error| Error::internal(format!("migration {id} failed {kept}: {e}"));
     for step in planned {

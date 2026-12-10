@@ -526,12 +526,8 @@ fn migration(name: &'static str, item: Migration) -> Owned<Migration> {
     }
 }
 
-async fn can_rename(db: &mut Database, url: &str) -> bool {
-    if !is_mysql(url) {
-        return true;
-    }
-    let rows = db.fetch("SELECT VERSION() AS \"version\"", Vec::new()).await.unwrap();
-    lynx::Dialect::renames_columns(rows[0].text("version").unwrap())
+async fn can_rename(db: &mut Database, _url: &str) -> bool {
+    lynx::supports(db, lynx::Capability::RenameColumn).await.unwrap()
 }
 
 #[tokio::test]
@@ -1721,12 +1717,17 @@ async fn locked_rows_make_others_wait() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!waiter.is_finished(), "{url}: it did not wait");
 
-        // Others can skip the locked row, or fail at once, instead of waiting.
+        // Others can skip the locked row, or fail at once, instead of waiting,
+        // where the server can.
         let mut other = db.begin().await.unwrap();
-        let skipped = stock().lock_for_update().skip_locked().first(&mut other).await.unwrap();
-        assert!(skipped.is_none(), "{url}");
-        let refused = stock().lock_for_update().no_wait().first(&mut other).await;
-        assert!(matches!(refused, Err(Error::Conflict(_))), "{url}: {refused:?}");
+        if lynx::supports(&mut other, lynx::Capability::SkipLocked).await.unwrap() {
+            let skipped = stock().lock_for_update().skip_locked().first(&mut other).await.unwrap();
+            assert!(skipped.is_none(), "{url}");
+        }
+        if lynx::supports(&mut other, lynx::Capability::NoWait).await.unwrap() {
+            let refused = stock().lock_for_update().no_wait().first(&mut other).await;
+            assert!(matches!(refused, Err(Error::Conflict(_))), "{url}: {refused:?}");
+        }
         other.rollback().await.unwrap();
         holder.commit().await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), waiter)
@@ -1932,9 +1933,14 @@ async fn an_isolation_level_is_given_or_refused() {
             Isolation::RepeatableRead,
             Isolation::Serializable,
         ] {
+            // What the table says is what beginning one does.
+            let given = lynx::supports(&mut db.clone(), lynx::Capability::Isolation(level))
+                .await
+                .unwrap();
+            assert_eq!(given, !sqlite || level == Isolation::Serializable, "{url} {level:?}");
             let begun = db.begin_with(level).await;
-            match (sqlite, level) {
-                (true, Isolation::Serializable) | (false, _) => {
+            match given {
+                true => {
                     let mut tx = begun.unwrap_or_else(|e| panic!("{url} {level:?}: {e}"));
                     if url.starts_with("postgres") {
                         let rows = tx.fetch("SHOW transaction_isolation", Vec::new()).await.unwrap();
@@ -1944,7 +1950,7 @@ async fn an_isolation_level_is_given_or_refused() {
                     Query::table("items").insert(&mut tx, named("x")).await.unwrap();
                     tx.rollback().await.unwrap();
                 }
-                (true, _) => {
+                false => {
                     let error = begun.err().expect("a level SQLite does not have is refused");
                     assert!(error.to_string().contains(level.name()), "{error}");
                 }

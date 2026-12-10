@@ -158,7 +158,7 @@ lynx::store(&mut db, &mut Tracked::new(another)).await?; // INSERT, filling in t
 
 A model that names a `VERSION` column is saved only if nobody else saved it since it was loaded; the late writer gets `Error::Stale`, a 409. `lynx::delete` removes a loaded model, and `Tracked::loaded` tracks one you read with a query of your own. Nothing loads lazily: fetch related rows with `filter_in` and match them up with `index_by` or `group_by`.
 
-To do several writes together, `db.transaction(options, |tx| Box::pin(async move { .. }))` commits them or rolls them all back. `TransactionOptions::default().isolation(Isolation::Serializable).retries(3)` sets the level and runs the closure again after a deadlock or a serialization failure (`Error::Conflict`), so keep mails and payments out of it. `tx.nested(|tx| ..)` undoes only its own part when it fails. See [Database](docs/architecture.md#35-database).
+To do several writes together, `db.transaction(options, |tx| Box::pin(async move { .. }))` commits them or rolls them all back. `TransactionOptions::default().isolation(Isolation::Serializable).retries(3)` sets the level and runs the closure again after a deadlock or a serialization failure (`Error::Conflict`), so keep mails and payments out of it. `tx.nested(|tx| ..)` undoes only its own part when it fails. `lynx::supports(&mut db, Capability::SkipLocked).await?` says whether the database can do something before you rely on it. See [Database](docs/architecture.md#35-database).
 
 To keep a text field encrypted in the database, name its column in the model:
 

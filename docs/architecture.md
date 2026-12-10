@@ -105,6 +105,9 @@ Commands are declared in `module.php`, never discovered from a folder. Declared 
   - **A lock not got** is an `Error::Conflict` like a deadlock: PostgreSQL's `55P03`, MySQL's `3572`, and `1205`, the lock wait that ran out, which is also how MariaDB answers `NOWAIT`.
 - Errors report the SQL and the number of bound values, never the values.
 - A schema builder with a per-dialect capability table.
+  - **LYNX: what a database can do.** `Capability` names it: `Savepoints`, `Returning`, `Upsert`, `RightJoin`, `TransactionalDdl`, `RowLocks`, `NoWait`, `SkipLocked`, `RenameColumn`, and `Isolation(level)`. `dialect.supports(capability)` answers for every server of the dialect, and `lynx::supports(&mut db, capability).await?` for the one connected. They differ only on MySQL and MariaDB, where `NoWait`, `SkipLocked` and `RenameColumn` need a version, so the dialect says no and the server is asked for its `VERSION()`.
+  - **The answers** are what LYNX writes. SQLite lacks row locks, `NoWait` and `SkipLocked` (one writer at a time, so a lock is left out), and every level but `Serializable`; the bundled SQLite has `RIGHT JOIN` and `RETURNING`. MySQL and MariaDB lack `Returning` (the id comes from `LAST_INSERT_ID()`) and `TransactionalDdl`. `NoWait` needs MySQL 8.0.1 or MariaDB 10.3, `SkipLocked` MySQL 8.0.1 or MariaDB 10.6, and `RenameColumn` MySQL 8.0 or MariaDB 10.5.2. PostgreSQL has them all.
+  - **Differences.** LPHP's `Capability` has five cases and says SQLite has no `RIGHT JOIN`, as distributions may ship an older build; LYNX bundles its SQLite. Asking does not change what a query does: a missing feature is still refused, or left out, when it is used.
 - Above SQL: `Repository`, `Data\Query` (also works in memory), read models and explicit relations.
 
 ### 3.6 Migrations and seeders
@@ -1247,7 +1250,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Area | Missing |
 |---|---|
 | Security | The `auth.social_user` hook. **Not reviewed; not ready for production.** |
-| Database | SQL Server; raw values in `insert` and `update`; on SQLite, rebuilding a table that is pointed at with an `on_delete`, and adding or dropping a foreign key by rebuilding; capability table |
+| Database | SQL Server; raw values in `insert` and `update`; on SQLite, rebuilding a table that is pointed at with an `on_delete`, and adding or dropping a foreign key by rebuilding |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
