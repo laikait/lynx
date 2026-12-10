@@ -671,6 +671,7 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
         .argument("to", true);
 
     queue_commands(&mut commands)?;
+    webhook_commands(&mut commands)?;
     crate::system_commands::commands(&mut commands)?;
     crate::update_commands::commands(&mut commands)?;
     crate::deploy_commands::commands(&mut commands)?;
@@ -885,6 +886,64 @@ fn queue_commands(commands: &mut Commands) -> Result<()> {
         .option("forget", None, None)
         .flag("retry-all", None);
 
+    Ok(())
+}
+
+fn webhook_commands(commands: &mut Commands) -> Result<()> {
+    commands
+        .add(
+            "webhook:attempts",
+            ENGINE,
+            |input: Input, log: Arc<lynx_webhook::WebhookLog>| async move { webhook_attempts(&input, &log).await },
+        )?
+        .describe("List the latest attempts to send webhooks, for an endpoint's key or one message.")
+        .option("endpoint", None, None)
+        .option("message", None, None)
+        .option("outcome", None, None)
+        .option("limit", None, Some("50"));
+
+    Ok(())
+}
+
+async fn webhook_attempts(input: &Input, log: &lynx_webhook::WebhookLog) -> Result<()> {
+    use lynx_webhook::outcome::{DELIVERED, FAILED, REFUSED};
+
+    let limit = input.value("limit").unwrap_or("50");
+    let limit = limit.parse::<u64>().ok().filter(|n| (1..=1000).contains(n));
+    let limit = limit.ok_or_else(|| Error::internal("--limit is a number from 1 to 1000"))?;
+    let outcome = input.value("outcome").filter(|o| !o.is_empty());
+    if outcome.is_some_and(|o| ![DELIVERED, FAILED, REFUSED].contains(&o)) {
+        return Err(Error::internal("--outcome is delivered, failed or refused"));
+    }
+    let attempts = match (input.value("endpoint"), input.value("message")) {
+        (Some(_), Some(_)) => return Err(Error::internal("give --endpoint or --message, not both")),
+        (Some(key), None) => log.for_endpoint(key, limit).await?,
+        (None, Some(id)) => log.for_message(id).await?,
+        (None, None) => log.recent(outcome, limit).await?,
+    };
+    let shown = attempts.iter().filter(|a| outcome.is_none_or(|o| a.outcome == o));
+    let mut any = false;
+    for attempt in shown {
+        any = true;
+        let when = jiff::Timestamp::from_second(attempt.attempted_at)
+            .map_or_else(|_| attempt.attempted_at.to_string(), |t| t.to_string());
+        let status = attempt.status.map_or_else(|| "-".to_owned(), |s| s.to_string());
+        println!(
+            "{when}  {:<9} {status:>3}  #{:<2} {:>6}ms  {:<24} {:<28} {}",
+            attempt.outcome,
+            attempt.attempt,
+            attempt.milliseconds,
+            printable(&attempt.event),
+            printable(&attempt.host),
+            printable(&attempt.message_id),
+        );
+        if let Some(error) = &attempt.error {
+            println!("{:22}{}", "", printable(error));
+        }
+    }
+    if !any {
+        println!("no attempts");
+    }
     Ok(())
 }
 
@@ -1213,6 +1272,42 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), stop)
                 .await
                 .unwrap_or_else(|_| panic!("SIG{name} was not seen"));
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_attempts_are_listed_and_the_options_checked() {
+        let mut config = Config::default();
+        config.set("database.connections.default.url", "sqlite::memory:");
+        let booted = Engine::new(config, "no-such-directory").boot().unwrap();
+        let connections = booted.services.get::<Connections>().unwrap();
+        lynx_migration::Migrator::new(connections.get(None).unwrap(), &booted.migrations)
+            .migrate()
+            .await
+            .unwrap();
+        let mut commands = Commands::default();
+        webhook_commands(&mut commands).unwrap();
+        commands.check(&booted.services).unwrap();
+        let run = |line: &[&str]| {
+            let args: Vec<String> = line.iter().map(|s| (*s).to_owned()).collect();
+            let (commands, services) = (&commands, booted.services.clone());
+            async move { commands.dispatch(&args, services).await }
+        };
+        for line in [
+            &["webhook:attempts"][..],
+            &["webhook:attempts", "--outcome=refused"],
+            &["webhook:attempts", "--endpoint=ok", "--limit=5"],
+            &["webhook:attempts", "--message=msg_x"],
+        ] {
+            assert_eq!(run(line).await, 0, "{line:?}");
+        }
+        for line in [
+            &["webhook:attempts", "--endpoint=ok", "--message=msg_x"][..],
+            &["webhook:attempts", "--outcome=lost"],
+            &["webhook:attempts", "--limit=0"],
+            &["webhook:attempts", "--limit=lots"],
+        ] {
+            assert_eq!(run(line).await, 1, "{line:?}");
         }
     }
 }

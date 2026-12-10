@@ -267,3 +267,21 @@ async fn an_endpoint_key_is_checked_where_it_is_given() {
         assert!(error.to_string().contains("key"), "{error}");
     }
 }
+
+#[tokio::test]
+async fn the_latest_attempts_can_be_listed_and_narrowed() {
+    let booted = boot(&[]).await;
+    let refused = send(&booted, "turned-away").await;
+    assert_eq!(run(&booted).await, Some(Outcome::Done));
+    send(&booted, "ok").await;
+    assert_eq!(run(&booted).await, Some(Outcome::Done));
+
+    let log = booted.services.get::<WebhookLog>().unwrap();
+    let all = log.recent(None, 10).await.unwrap();
+    let keys: Vec<Option<&str>> = all.iter().map(|a| a.endpoint_key.as_deref()).collect();
+    assert_eq!(keys, [Some("ok"), Some("turned-away")], "newest first");
+    let only = log.recent(Some("refused"), 10).await.unwrap();
+    assert_eq!(only.len(), 1);
+    assert_eq!(only[0].message_id, refused);
+    assert_eq!(log.recent(None, 1).await.unwrap().len(), 1);
+}

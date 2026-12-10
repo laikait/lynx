@@ -174,6 +174,22 @@ impl WebhookLog {
             .await
     }
 
+    /// The latest attempts to any endpoint, newest first, at most `limit` (up
+    /// to 1000); only those that ended as `outcome` when one is given. What an
+    /// operator looks at first.
+    pub async fn recent(&self, outcome: Option<&str>, limit: u64) -> Result<Vec<Attempt>> {
+        let mut query = Query::table(ATTEMPTS_TABLE).select(COLUMNS);
+        if let Some(outcome) = outcome {
+            query = query.filter("outcome", "=", outcome);
+        }
+        query
+            .order_by_desc("attempted_at")
+            .order_by_desc("id")
+            .limit(limit.clamp(1, 1000))
+            .get_as(&mut self.db()?)
+            .await
+    }
+
     /// Every attempt at one message, oldest first.
     pub async fn for_message(&self, message_id: &str) -> Result<Vec<Attempt>> {
         Query::table(ATTEMPTS_TABLE)
