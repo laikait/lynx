@@ -1,6 +1,6 @@
 //! Files kept somewhere the application chooses, by name. Code asks a [`Disk`]
 //! for `avatars/ab12.png`; `config/storage.toml` says whether that is a folder
-//! (`local`), this process's memory (`memory`), or, later, another service.
+//! (`local`), this process's memory (`memory`), or an S3 bucket (`s3`).
 //!
 //! A path is always relative to the disk, written with `/`, and made of plain
 //! names: no `.` or `..`, nothing starting with a dot, none of the characters
@@ -9,17 +9,21 @@
 
 mod local;
 mod memory;
+mod s3;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
+use lynx_client::Client;
 use lynx_core::{BoxFuture, Config, Error, Result};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
 pub use local::LocalDriver;
 pub use memory::MemoryDriver;
+pub use s3::{MAX_URL_LIFETIME, S3Driver, S3Settings};
 
 const MAX_PATH: usize = 1024;
 const MAX_SEGMENT: usize = 255;
@@ -68,6 +72,13 @@ pub trait Driver: Send + Sync {
 
     /// Whether other instances of the application see what is kept here.
     fn shared(&self) -> bool;
+
+    /// An address that fetches the file without credentials for `lifetime`, if
+    /// the place the files are in can make one. `None` by default.
+    fn temporary_url(&self, path: &str, lifetime: Duration) -> Result<Option<String>> {
+        let _ = (path, lifetime);
+        Ok(None)
+    }
 }
 
 /// A handle on one disk. Cheap to clone; clones are the same disk.
@@ -239,6 +250,18 @@ impl Disk {
             .as_ref()
             .map(|base| format!("{base}/{}", utf8_percent_encode(path, URL_SET))))
     }
+
+    /// An address a browser can fetch a private file from until `lifetime` has
+    /// passed, made by the place the files are in: an S3 bucket can, a folder
+    /// or memory cannot, and say `None`. Anyone who has the address can fetch
+    /// the file until then, so keep the lifetime short. At most 7 days.
+    pub fn temporary_url(&self, path: &str, lifetime: Duration) -> Result<Option<String>> {
+        let path = clean(path, false)?;
+        if lifetime.as_secs() == 0 || lifetime > MAX_URL_LIFETIME {
+            return Err(Error::internal("a temporary address lasts from one second to 7 days"));
+        }
+        self.driver.temporary_url(path, lifetime)
+    }
 }
 
 /// The disks of `config/storage.toml`, by name.
@@ -250,8 +273,9 @@ pub struct Storage {
 
 impl Storage {
     /// Reads `storage.default` and `storage.disks.<name>`. A relative `root` of
-    /// a local disk is below `folder`: without one, it is a boot error.
-    pub fn from_config(config: &Config, folder: Option<&Path>) -> Result<Self> {
+    /// a local disk is below `folder`: without one, it is a boot error. An S3
+    /// disk sends its requests with `client`.
+    pub fn from_config(config: &Config, folder: Option<&Path>, client: &Client) -> Result<Self> {
         let names: Vec<String> = config
             .get("storage.disks")
             .and_then(serde_json::Value::as_object)
@@ -284,15 +308,27 @@ impl Storage {
                     config.u64(&key("capacity"), DEFAULT_MEMORY_BYTES).max(1),
                 ))),
                 "s3" => {
-                    return Err(Error::boot(format!(
-                        "{}: \"s3\" is not built yet; use local or memory",
-                        key("driver")
-                    )));
+                    let text = |setting: &str| config.str(&key(setting)).unwrap_or_default().to_owned();
+                    let settings = S3Settings {
+                        bucket: text("bucket"),
+                        region: config.str(&key("region")).unwrap_or("us-east-1").to_owned(),
+                        endpoint: text("endpoint"),
+                        access_key: text("key"),
+                        secret_key: text("secret"),
+                        session_token: config.str(&key("token")).filter(|t| !t.is_empty()).map(str::to_owned),
+                        path_style: config.bool(&key("path_style"), !text("endpoint").is_empty()),
+                        root: text("root"),
+                    };
+                    let driver = S3Driver::new(client, settings)
+                        .map_err(|e| Error::boot(format!("storage.disks.{name}: {e}")))?
+                        .with_max_bytes(max_bytes)
+                        .with_timeout(Duration::from_secs(config.u64(&key("timeout"), 300).max(1)));
+                    Disk::new(Arc::new(driver))
                 }
-                "" => return Err(Error::boot(format!("{}: say local or memory", key("driver")))),
+                "" => return Err(Error::boot(format!("{}: say local, memory or s3", key("driver")))),
                 other => {
                     return Err(Error::boot(format!(
-                        "{} is \"{other}\": it can be local or memory",
+                        "{} is \"{other}\": it can be local, memory or s3",
                         key("driver")
                     )));
                 }

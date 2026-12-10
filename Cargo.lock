@@ -1604,9 +1604,14 @@ name = "lynx-storage"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "hmac 0.12.1",
+ "http",
+ "jiff",
+ "lynx-client",
  "lynx-core",
  "percent-encoding",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
 ]
 

@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use lynx_client::{Fake, Reply};
+
 use super::*;
 
 static FOLDERS: AtomicU32 = AtomicU32::new(0);
@@ -206,7 +208,7 @@ fn the_disks_come_from_the_settings() {
         ("storage.disks.scratch.driver", "memory"),
         ("storage.default", "scratch"),
     ]);
-    let storage = Storage::from_config(&ok, Some(&folder.0)).unwrap();
+    let storage = Storage::from_config(&ok, Some(&folder.0), &Client::new()).unwrap();
     assert_eq!(storage.names(), ["main", "scratch"]);
     assert!(storage.default_disk().unwrap().describe().starts_with("memory"));
     assert!(storage.disk("main").unwrap().describe().contains("app"));
@@ -218,19 +220,38 @@ fn the_disks_come_from_the_settings() {
 
     // One disk is the default without being said.
     let one = config(&[("storage.disks.only.driver", "memory")]);
-    assert!(Storage::from_config(&one, None).unwrap().default_disk().is_ok());
+    assert!(
+        Storage::from_config(&one, None, &Client::new())
+            .unwrap()
+            .default_disk()
+            .is_ok()
+    );
     // None at all: nothing is the default.
     assert!(
-        Storage::from_config(&Config::default(), None)
+        Storage::from_config(&Config::default(), None, &Client::new())
             .unwrap()
             .default_disk()
             .is_err()
     );
 
     for (settings, said) in [
-        (vec![("storage.disks.a.driver", "s3")], "not built"),
+        (vec![("storage.disks.a.driver", "s3")], "bucket"),
+        (
+            vec![("storage.disks.a.driver", "s3"), ("storage.disks.a.bucket", "files")],
+            "key and secret",
+        ),
+        (
+            vec![
+                ("storage.disks.a.driver", "s3"),
+                ("storage.disks.a.bucket", "files"),
+                ("storage.disks.a.key", "k"),
+                ("storage.disks.a.secret", "s"),
+                ("storage.disks.a.endpoint", "ftp://x"),
+            ],
+            "http:// or https://",
+        ),
         (vec![("storage.disks.a.driver", "ftp")], "ftp"),
-        (vec![("storage.disks.a.root", "x")], "say local or memory"),
+        (vec![("storage.disks.a.root", "x")], "say local, memory or s3"),
         (vec![("storage.disks.a.driver", "local")], "which folder"),
         (vec![("storage.disks.A.driver", "memory")], "lowercase"),
         (
@@ -242,12 +263,167 @@ fn the_disks_come_from_the_settings() {
             "cannot hold",
         ),
     ] {
-        let error = Storage::from_config(&config(&settings), Some(&folder.0))
+        let error = Storage::from_config(&config(&settings), Some(&folder.0), &Client::new())
             .unwrap_err()
             .to_string();
         assert!(error.contains(said), "{error}");
     }
     // A relative folder needs something to be relative to.
     let relative = config(&[("storage.disks.a.driver", "local"), ("storage.disks.a.root", "app")]);
-    assert!(Storage::from_config(&relative, None).is_err());
+    assert!(Storage::from_config(&relative, None, &Client::new()).is_err());
+}
+
+fn s3(fake: &Fake, extra: &[(&str, &str)]) -> Disk {
+    let mut settings = vec![
+        ("storage.disks.files.driver", "s3"),
+        ("storage.disks.files.bucket", "files"),
+        ("storage.disks.files.key", "AKID"),
+        ("storage.disks.files.secret", "secret"),
+        ("storage.disks.files.endpoint", "http://minio.test:9000"),
+    ];
+    settings.extend_from_slice(extra);
+    Storage::from_config(&config(&settings), None, &Client::new().faked(fake))
+        .unwrap()
+        .disk("files")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_s3_disk_writes_and_reads_with_signed_requests() {
+    let fake = Fake::new()
+        .reply("PUT http://minio.test:9000/files/", Reply::new(200))
+        .reply(
+            "GET http://minio.test:9000/files/reports/may%20one.csv",
+            Reply::new(200).body("a,b"),
+        )
+        .reply("GET http://minio.test:9000/files/missing", Reply::new(404))
+        .reply(
+            "HEAD http://minio.test:9000/files/reports/",
+            Reply::new(200).header("content-length", "3"),
+        );
+    let disk = s3(&fake, &[]);
+    assert!(disk.shared());
+    disk.put("reports/may one.csv", "a,b").await.unwrap();
+    assert_eq!(
+        disk.get_text("reports/may one.csv").await.unwrap().as_deref(),
+        Some("a,b")
+    );
+    assert_eq!(disk.get("missing").await.unwrap(), None);
+    assert_eq!(disk.size("reports/may one.csv").await.unwrap(), Some(3));
+
+    let sent = fake.requests();
+    let put = &sent[0];
+    assert_eq!(put.url, "http://minio.test:9000/files/reports/may%20one.csv");
+    assert_eq!(put.text(), "a,b");
+    // The SHA-256 of "a,b".
+    let hash = put.header("x-amz-content-sha256").unwrap();
+    assert_eq!(hash.len(), 64);
+    assert_ne!(hash, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    let authorization = put.header("authorization").unwrap();
+    assert!(
+        authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKID/"),
+        "{authorization}"
+    );
+    assert!(
+        authorization
+            .contains("/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=")
+    );
+    assert!(put.header("x-amz-date").unwrap().ends_with('Z'));
+}
+
+#[tokio::test]
+async fn an_s3_disk_on_amazon_names_the_bucket_in_the_host_and_keeps_to_its_root() {
+    let fake = Fake::new().reply("PUT https://files.s3.eu-west-1.amazonaws.com/", Reply::new(200));
+    let disk = Storage::from_config(
+        &config(&[
+            ("storage.disks.files.driver", "s3"),
+            ("storage.disks.files.bucket", "files"),
+            ("storage.disks.files.region", "eu-west-1"),
+            ("storage.disks.files.key", "AKID"),
+            ("storage.disks.files.secret", "secret"),
+            ("storage.disks.files.root", "app/uploads"),
+            ("storage.disks.files.token", "session"),
+        ]),
+        None,
+        &Client::new().faked(&fake),
+    )
+    .unwrap()
+    .disk("files")
+    .unwrap();
+    disk.put("a.txt", "x").await.unwrap();
+    let put = &fake.requests()[0];
+    assert_eq!(put.url, "https://files.s3.eu-west-1.amazonaws.com/app/uploads/a.txt");
+    assert_eq!(put.header("x-amz-security-token"), Some("session"));
+    assert!(
+        put.header("authorization")
+            .unwrap()
+            .contains("x-amz-date;x-amz-security-token")
+    );
+}
+
+#[tokio::test]
+async fn an_s3_disk_lists_page_by_page_and_says_what_it_deleted() {
+    let first = "<ListBucketResult><Contents><Key>root%2Fdocs%2Fb.txt</Key></Contents>\
+                 <Contents><Key>root%2Fdocs%2F</Key></Contents>\
+                 <IsTruncated>true</IsTruncated><NextContinuationToken>next&amp;1</NextContinuationToken></ListBucketResult>";
+    let second = "<ListBucketResult><Contents><Key>root%2Fdocs%2Fa+b%2B.txt</Key></Contents>\
+                  <IsTruncated>false</IsTruncated></ListBucketResult>";
+    let fake = Fake::new()
+        .reply("GET http://minio.test:9000/files?", Reply::new(200).body(first))
+        .reply("GET http://minio.test:9000/files?", Reply::new(200).body(second))
+        .reply("HEAD http://minio.test:9000/files/root/gone", Reply::new(404))
+        .reply(
+            "HEAD http://minio.test:9000/files/root/here",
+            Reply::new(200).header("content-length", "1"),
+        )
+        .reply("DELETE http://minio.test:9000/files/root/here", Reply::new(204));
+    let disk = s3(&fake, &[("storage.disks.files.root", "root")]);
+    assert_eq!(disk.list("docs").await.unwrap(), ["docs/a b+.txt", "docs/b.txt"]);
+    let sent = fake.requests();
+    assert!(sent[0].url.contains("prefix=root%2Fdocs%2F"), "{}", sent[0].url);
+    assert!(sent[1].url.contains("continuation-token=next%261"), "{}", sent[1].url);
+    assert!(sent[1].url.contains("prefix=root%2Fdocs%2F"), "{}", sent[1].url);
+
+    assert!(!disk.delete("gone").await.unwrap());
+    assert!(disk.delete("here").await.unwrap());
+    let methods: Vec<String> = fake.requests()[2..].iter().map(|r| r.method.to_string()).collect();
+    assert_eq!(methods, ["HEAD", "HEAD", "DELETE"]);
+}
+
+#[tokio::test]
+async fn an_s3_disk_says_what_the_bucket_refused() {
+    let fake = Fake::new().reply(
+        "PUT http://minio.test:9000/",
+        Reply::new(403).body("<Error><Code>AccessDenied</Code><Message>Access &amp; Denied</Message></Error>"),
+    );
+    let error = s3(&fake, &[]).put("a.txt", "x").await.unwrap_err().to_string();
+    assert!(
+        error.contains("403") && error.contains("AccessDenied: Access & Denied"),
+        "{error}"
+    );
+}
+
+#[test]
+fn only_an_s3_disk_makes_temporary_urls() {
+    let disk = s3(&Fake::new(), &[]);
+    let url = disk
+        .temporary_url("reports/may.csv", std::time::Duration::from_secs(300))
+        .unwrap()
+        .unwrap();
+    assert!(
+        url.starts_with("http://minio.test:9000/files/reports/may.csv?X-Amz-Algorithm=AWS4-HMAC-SHA256&"),
+        "{url}"
+    );
+    assert!(url.contains("X-Amz-Expires=300") && url.contains("X-Amz-Signature="));
+    assert!(
+        disk.temporary_url("a", std::time::Duration::from_secs(8 * 86_400))
+            .is_err()
+    );
+    assert!(disk.temporary_url("../a", std::time::Duration::from_secs(60)).is_err());
+    assert_eq!(
+        Disk::memory()
+            .temporary_url("a", std::time::Duration::from_secs(60))
+            .unwrap(),
+        None
+    );
 }

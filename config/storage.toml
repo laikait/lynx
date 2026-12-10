@@ -10,7 +10,11 @@
 #                    as it is. The folder is made when a file is first written.
 # driver = "memory"  files in this process, gone when it stops: for tests.
 #                    capacity is the most bytes kept in all (default 64 MiB).
-# driver = "s3"      is not built yet.
+# driver = "s3"      an S3 bucket: Amazon's, or MinIO, R2, B2 and the like.
+#                    bucket, region (default us-east-1, "auto" for R2), key,
+#                    secret; endpoint for anything but Amazon; path_style
+#                    (default true with an endpoint); root, a folder in the
+#                    bucket; token for temporary credentials; timeout (300 s).
 #
 # url is where a browser can fetch the files from, if a web server or a CDN
 # serves them. This application does not serve a disk: files kept without a

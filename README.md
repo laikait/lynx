@@ -224,7 +224,7 @@ To call another service, take `Arc<Client>`: `client.bearer(&key)?.retry(2).post
 
 To change something the web must not see half done, run `down --retry=120 --message="Back at 14:00" --allow=10.0.0.0/8` and later `up`: the web gets a 503 while the console, queue workers and the scheduler keep running, and `--secret` gives you a link to look at the site meanwhile. See [Maintenance mode](docs/architecture.md#maintenance-mode).
 
-Files are kept on a named disk, so that code says where in a file and `config/storage.toml` says which folder: `storage.default_disk()?.put("reports/may.csv", bytes).await?`, or `UploadPolicy::images().store_on(&file, &disk, "avatars")` for an upload. `local` keeps them in a folder below `storage/` that no path can leave, `memory` is for tests, and S3 is not built. See [Storage disks](docs/architecture.md#storage-disks).
+Files are kept on a named disk, so that code says where in a file and `config/storage.toml` says which folder: `storage.default_disk()?.put("reports/may.csv", bytes).await?`, or `UploadPolicy::images().store_on(&file, &disk, "avatars")` for an upload. `local` keeps them in a folder below `storage/` that no path can leave, `memory` is for tests, and `s3` is an S3 bucket (Amazon, MinIO, R2 and the like) with presigned `temporary_url`s. See [Storage disks](docs/architecture.md#storage-disks).
 
 To serve the application under a prefix of a host it shares, set `app.base_path = "/shop"` (or `APP_BASE_PATH`): links, redirects and asset URLs carry it, and a request is routed with or without it, so a proxy may strip the prefix or leave it. See [Base path](docs/architecture.md#base-path).
 

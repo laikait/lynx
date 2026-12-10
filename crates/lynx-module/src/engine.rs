@@ -362,6 +362,7 @@ impl Engine {
         // Both are made here, not when first asked for, so that a mistake in
         // config/client.toml or config/webhooks.toml stops the boot.
         let client = Client::from_config(&config)?;
+        let client_for_storage = client.clone();
         builder.singleton(move |b| Ok(client.with_hooks(b.get::<Hooks>()?)));
         builder.instance(lynx_webhook::Webhooks::from_config(&config, cache.clone())?);
         let sending = lynx_webhook::SendSettings::from_config(&config)?;
@@ -374,7 +375,11 @@ impl Engine {
             ))
         });
         system(&mut builder, &config, root)?;
-        builder.instance(lynx_storage::Storage::from_config(&config, storage.as_deref())?);
+        builder.instance(lynx_storage::Storage::from_config(
+            &config,
+            storage.as_deref(),
+            &client_for_storage,
+        )?);
         let maintenance = runtime
             .map(|folder| {
                 Maintenance::new(

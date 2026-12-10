@@ -1016,9 +1016,9 @@ Differences from LPHP:
 |---|---|
 | `local` | A folder. A relative `root` is below the application's `storage/` folder (ignored by git), an absolute one is used as it is. Made when a file is first written. |
 | `memory` | This process, up to `capacity` bytes in all. For tests. |
-| `s3` | Not built: naming it stops the boot. The `Driver` trait is what an S3 driver would implement, and nothing else changes. |
+| `s3` | An S3 bucket: Amazon's, or any service that speaks its API (MinIO, Cloudflare R2, Backblaze B2, Spaces, Wasabi). Seen by every instance. |
 
-A `Disk` has `put`, `get`, `get_text`, `exists`, `size`, `delete`, `list(prefix)`, `copy` and `url`. Paths are checked before any driver sees them: relative, `/` between plain names, no `.` or `..`, no name beginning with a dot, no `\ : < > " | ? *` or control character, no name Windows keeps for a device (`con`, `nul`, ...), at most 1024 bytes and 255 to a name. Anything else is an error, not a different file. So a path made from what a user sent cannot leave the disk, though it is still better to make names yourself, as `store_on` does.
+A `Disk` has `put`, `get`, `get_text`, `exists`, `size`, `delete`, `list(prefix)`, `copy`, `url` and `temporary_url`. Paths are checked before any driver sees them: relative, `/` between plain names, no `.` or `..`, no name beginning with a dot, no `\ : < > " | ? *` or control character, no name Windows keeps for a device (`con`, `nul`, ...), at most 1024 bytes and 255 to a name. Anything else is an error, not a different file. So a path made from what a user sent cannot leave the disk, though it is still better to make names yourself, as `store_on` does.
 
 On a `local` disk:
 
@@ -1027,6 +1027,29 @@ On a `local` disk:
 - `list` returns the files below a folder, sorted, and at most 10,000: more is an error, so ask for a longer prefix. Partial files and dotfiles are not listed.
 - `get` reads a whole file into memory, and refuses one over `max_bytes` (256 MiB unless set).
 - Nothing is kept in a database: removing a file and saving its row are two steps, as with uploads.
+
+On an `s3` disk:
+
+```toml
+[disks.files]
+driver = "s3"
+bucket = "my-files"
+region = "eu-west-1"        # "auto" for R2; us-east-1 if left out
+key = "..."
+secret = "..."
+# endpoint = "https://<account>.r2.cloudflarestorage.com"   for anything but Amazon
+# path_style = true         the bucket in the path; the default when there is an endpoint
+# root = "app"              a folder in the bucket that the disk keeps to
+# token = "..."             for temporary credentials
+# timeout = 300             seconds one request may take
+```
+
+- Requests are signed with AWS Signature Version 4 (checked against Amazon's own examples) and sent with the HTTP client, so `client.proxy` applies. Redirects are not followed: a bucket in another region is an error that says so, not a second request.
+- A mistake in the settings (no bucket, no key, an endpoint that is not `http://` or `https://` and a host) stops the boot; nothing is sent until a file is asked for.
+- `delete` asks first whether the file is there, since S3 answers a delete the same either way: two requests, so the answer can be stale if another instance writes or deletes the file between them.
+- `list` pages through the bucket 1,000 keys at a time, up to the same 10,000. A key that is not a path a disk takes (a `folder/` made in a console) is left out.
+- `put` sends the whole file in one request, so 5 GiB at most, the S3 limit; `max_bytes` (256 MiB unless set) is the real one. Files are written as `application/octet-stream`.
+- `disk.temporary_url(path, Duration::from_secs(300))` is a presigned address that fetches a private file without credentials until the time is up (at most 7 days). Anyone who has it can use it. On `local` and `memory` it is `None`.
 
 A disk with `url` set can say where a browser fetches a file from (`disk.url(path)`). **This application does not serve a disk.** Without a `url`, files are private and only code reads them; serve them through a route that decides who may have which, or let a web server or CDN serve a folder.
 
@@ -1191,7 +1214,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | HTTP client | Pooling and HTTP/2 (left out on purpose), a body read piece by piece in code, HTTPS and SOCKS proxies; a log of webhook attempts |
 | Queue | `file` and `memory` stores; a memory limit on systems other than Linux |
 | Scheduler | `file` and `redis` lock stores |
-| Storage | An S3 driver, streaming a file in or out, signed temporary URLs (a disk's own; routes have `SignedUrls`), `storage:*` commands, serving a disk |
+| Storage | Streaming a file in or out (so S3 multipart uploads past 5 GiB), signed temporary URLs for a local disk (routes have `SignedUrls`), content types on S3, `storage:*` commands, serving a disk |
 | Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |
 | Observability | Profiling (statements, hooks and time per request); shipping logs to another service, `syslog` |
 | Models | Non-integer ids, version checks, batch store |
