@@ -1,6 +1,6 @@
 use lynx_core::{Error, Result};
 
-use crate::{Dialect, Value};
+use crate::{Dialect, Executor, Value};
 
 /// A column being described. Not null unless `nullable()`.
 pub struct Column {
@@ -10,8 +10,11 @@ pub struct Column {
     default: Option<Value>,
     index: bool,
     unique: bool,
+    // A column that is there, described as it is to become.
+    change: bool,
 }
 
+#[derive(Clone, Copy)]
 enum Kind {
     Id,
     Text,
@@ -38,6 +41,19 @@ impl Column {
 
     pub fn unique(&mut self) -> &mut Self {
         self.unique = true;
+        self
+    }
+
+    /// Only when altering: the column is there, and becomes what is described,
+    /// its type, whether it is nullable and its default all together. What is
+    /// not said is not kept: `t.big_integer("score").change()` makes a
+    /// nullable column with a default `NOT NULL` with none.
+    ///
+    /// The values there are converted by the database's own rules, and one
+    /// that does not convert fails the migration. SQLite has no way to change
+    /// a column, so there the table is rebuilt: see `docs/architecture.md`.
+    pub fn change(&mut self) -> &mut Self {
+        self.change = true;
         self
     }
 }
@@ -198,6 +214,7 @@ impl Table {
             default: None,
             index: false,
             unique: false,
+            change: false,
         });
         self.columns.last_mut().expect("just pushed")
     }
@@ -245,10 +262,19 @@ impl Table {
                 return refuse(format!("\"{name}\" defaults to NULL but is not nullable"));
             }
             if !altering {
+                if column.change {
+                    return refuse(format!("\"{name}\" is changed in a new table: use alter"));
+                }
                 continue;
             }
             if matches!(column.kind, Kind::Id) {
-                return refuse("an id cannot be added to a table that exists".to_owned());
+                return refuse("an id cannot be added to a table that exists, or made of a column".to_owned());
+            }
+            if column.change {
+                if self.dropped_columns.contains(name) || self.renamed.iter().any(|(from, _)| from == name) {
+                    return refuse(format!("\"{name}\" is changed but also dropped or renamed"));
+                }
+                continue;
             }
             // Databases differ over what the rows already there would get.
             if !column.nullable && column.default.is_none() {
@@ -312,7 +338,25 @@ impl Table {
 enum Step {
     Create(String, Table),
     Alter(String, Table),
+    Rename(String, String),
     Drop(String),
+}
+
+/// One thing a migration does: a statement, or on SQLite the rebuild of a
+/// table, whose statements depend on what the table holds when it runs.
+pub enum Planned {
+    Sql(String),
+    Rebuild(Rebuild),
+}
+
+/// A SQLite table made again with some columns changed: its rows kept aside,
+/// the table dropped and made again under its own name, the rows put back,
+/// and its indexes and triggers made again. Put back, the rows count again as
+/// what other tables point at, which a new table renamed would not.
+pub struct Rebuild {
+    table: String,
+    // Each changed column's name and its new definition.
+    changed: Vec<(String, String)>,
 }
 
 /// Records schema changes; `statements` writes them for one dialect.
@@ -341,6 +385,14 @@ impl Tables {
         self.steps.push(Step::Drop(name.to_owned()));
     }
 
+    /// Gives a table another name. Its rows, indexes and foreign keys go with
+    /// it, and foreign keys of other tables follow. Indexes and foreign keys
+    /// keep the names made from the old name, so drop one a later change will
+    /// drop before renaming. In a schema, the new name stays in it.
+    pub fn rename(&mut self, from: &str, to: &str) {
+        self.steps.push(Step::Rename(from.to_owned(), to.to_owned()));
+    }
+
     /// Whether a column is renamed, which not every MySQL-like server can do.
     pub fn renames_columns(&self) -> bool {
         self.steps
@@ -348,16 +400,299 @@ impl Tables {
             .any(|step| matches!(step, Step::Alter(_, table) if !table.renamed.is_empty()))
     }
 
-    /// All of them or an error, so that a change this database cannot make is
-    /// refused before anything runs.
+    /// The statements, a SQLite rebuild written as a comment that says what
+    /// it does. For showing: [`Tables::plan`] is what is run.
     pub fn statements(&self, dialect: Dialect) -> Result<Vec<String>> {
-        let mut statements = Vec::new();
+        Ok(self
+            .plan(dialect)?
+            .into_iter()
+            .map(|planned| match planned {
+                Planned::Sql(sql) => sql,
+                Planned::Rebuild(rebuild) => rebuild.describe(),
+            })
+            .collect())
+    }
+
+    /// All of it or an error, so that a change this database cannot make is
+    /// refused before anything runs.
+    pub fn plan(&self, dialect: Dialect) -> Result<Vec<Planned>> {
+        let mut planned = Vec::new();
         for step in &self.steps {
             match step {
-                Step::Drop(name) => statements.push(format!("DROP TABLE {}", dialect.name(name)?)),
-                Step::Create(name, table) => create(dialect, name, table, &mut statements)?,
-                Step::Alter(name, table) => alter(dialect, name, table, &mut statements)?,
+                Step::Drop(name) => planned.push(Planned::Sql(format!("DROP TABLE {}", dialect.name(name)?))),
+                Step::Rename(from, to) => planned.push(Planned::Sql(rename(dialect, from, to)?)),
+                Step::Create(name, table) => {
+                    let mut statements = Vec::new();
+                    create(dialect, name, table, &mut statements)?;
+                    planned.extend(statements.into_iter().map(Planned::Sql));
+                }
+                Step::Alter(name, table) => alter(dialect, name, table, &mut planned)?,
             }
+        }
+        Ok(planned)
+    }
+}
+
+// ALTER TABLE .. RENAME TO, on all three. PostgreSQL names the new table
+// without its schema; MySQL would move a table named so into the database in
+// use, so it is given the old one's.
+fn rename(dialect: Dialect, from: &str, to: &str) -> Result<String> {
+    let schema = from.rsplit_once('.').map(|(schema, _)| schema);
+    let bare = match to.rsplit_once('.') {
+        None => to,
+        Some((other, bare)) if Some(other) == schema => bare,
+        Some(_) => {
+            return Err(Error::internal(format!(
+                "the table \"{from}\" cannot be renamed into another schema"
+            )));
+        }
+    };
+    if from == to || schema.map_or(from, |s| &from[s.len() + 1..]) == bare {
+        return Err(Error::internal(format!(
+            "the table \"{from}\" is renamed to its own name"
+        )));
+    }
+    let new = match (dialect, schema) {
+        (Dialect::Mysql, Some(schema)) => dialect.name(&format!("{schema}.{bare}"))?,
+        _ => dialect.name(bare)?,
+    };
+    Ok(format!("ALTER TABLE {} RENAME TO {new}", dialect.name(from)?))
+}
+
+impl Rebuild {
+    fn describe(&self) -> String {
+        let columns: Vec<&str> = self.changed.iter().map(|(name, _)| name.as_str()).collect();
+        format!(
+            "-- the table \"{}\" is rebuilt to change {}",
+            self.table,
+            columns.join(", ")
+        )
+    }
+
+    /// The statements of the rebuild, from the table as it is now. Run them
+    /// in the same transaction, which the migrator does.
+    ///
+    /// Refused where SQLite would lose something: a table that another points
+    /// at with an action (dropping the old one would fire it), and a table with
+    /// a `CHECK`, a collation, a generated column or no rowid, which the
+    /// catalog does not give back whole.
+    pub async fn statements(&self, on: &mut dyn Executor) -> Result<Vec<String>> {
+        let table = &self.table;
+        let cannot =
+            |why: &str| Error::internal(format!("SQLite cannot rebuild \"{table}\" to change a column: {why}"));
+        if table.contains('.') {
+            return Err(cannot("it is in another schema"));
+        }
+        let quoted = Dialect::Sqlite.name(table)?;
+        let found = on
+            .fetch(
+                "SELECT \"sql\" FROM sqlite_master WHERE \"type\" = 'table' AND \"name\" = ?",
+                vec![table.as_str().into()],
+            )
+            .await?;
+        let Some(created) = found.first() else {
+            return Err(cannot("there is no such table"));
+        };
+        let created = created.text("sql")?.to_ascii_uppercase();
+        for (word, why) in [
+            ("CHECK", "it has a CHECK"),
+            ("COLLATE", "a column has a collation"),
+            ("GENERATED", "it has a generated column"),
+            ("WITHOUT ROWID", "it has no rowid"),
+        ] {
+            if created.contains(word) {
+                return Err(cannot(why));
+            }
+        }
+        // Dropping the table deletes its rows first, which sets off what is
+        // to happen to the rows that point at them.
+        let acting = on
+            .fetch(
+                "SELECT m.\"name\" AS \"name\" FROM sqlite_master AS m, pragma_foreign_key_list(m.\"name\") AS f \
+                 WHERE m.\"type\" = 'table' AND m.\"name\" <> ? AND f.\"table\" = ? COLLATE NOCASE \
+                 AND f.\"on_delete\" <> 'NO ACTION'",
+                vec![table.as_str().into(), table.as_str().into()],
+            )
+            .await?;
+        if let Some(row) = acting.first() {
+            let other = row.text("name")?;
+            return Err(cannot(&format!(
+                "\"{other}\" points at it with an ON DELETE, which dropping the table would set off"
+            )));
+        }
+
+        // The columns, in order, the changed ones as they are to be.
+        let columns = on
+            .fetch(
+                "SELECT \"name\", \"type\", \"notnull\", \"dflt_value\", \"pk\" FROM pragma_table_info(?) ORDER BY \"cid\"",
+                vec![table.as_str().into()],
+            )
+            .await?;
+        let mut names = Vec::new();
+        let mut parts = Vec::new();
+        let mut keys: Vec<(i64, String)> = Vec::new();
+        for column in &columns {
+            let name = column.text("name")?;
+            let quoted_name = Dialect::Sqlite.name(name)?;
+            names.push(quoted_name.clone());
+            let key = column.int("pk")?;
+            if key > 0 {
+                keys.push((key, quoted_name.clone()));
+            }
+            if let Some((_, definition)) = self.changed.iter().find(|(changed, _)| changed == name) {
+                if key > 0 {
+                    return Err(cannot(&format!("\"{name}\" is part of the primary key")));
+                }
+                parts.push(definition.clone());
+                continue;
+            }
+            let kind = column.text("type")?;
+            if !kind.chars().all(|c| c.is_ascii_alphanumeric() || " _(),".contains(c)) {
+                return Err(cannot(&format!("the type of \"{name}\" is not one it can write again")));
+            }
+            let mut part = format!("{quoted_name} {kind}");
+            if column.int("notnull")? == 1 {
+                part.push_str(" NOT NULL");
+            }
+            if let Value::Text(default) = column.get("dflt_value")? {
+                part.push_str(&format!(" DEFAULT {default}"));
+            }
+            parts.push(part);
+        }
+        for (changed, _) in &self.changed {
+            if !columns
+                .iter()
+                .any(|column| column.text("name").is_ok_and(|name| name == changed))
+            {
+                return Err(cannot(&format!("it has no column \"{changed}\"")));
+            }
+        }
+        keys.sort();
+        let keys: Vec<String> = keys.into_iter().map(|(_, name)| name).collect();
+        // An id as the builder makes it stays one, so that rows keep their ids.
+        let autoincrement = created.contains("AUTOINCREMENT");
+        match keys.as_slice() {
+            [] => {}
+            [key] if autoincrement => {
+                let position = names.iter().position(|name| name == key).expect("a column");
+                parts[position] = format!("{key} INTEGER PRIMARY KEY AUTOINCREMENT");
+            }
+            _ => parts.push(format!("PRIMARY KEY ({})", keys.join(", "))),
+        }
+
+        // UNIQUE written in the table, which the catalog lists as an index.
+        let uniques = on
+            .fetch(
+                "SELECT \"name\" FROM pragma_index_list(?) WHERE \"origin\" = 'u'",
+                vec![table.as_str().into()],
+            )
+            .await?;
+        for unique in &uniques {
+            let columns = on
+                .fetch(
+                    "SELECT \"name\" FROM pragma_index_info(?) ORDER BY \"seqno\"",
+                    vec![unique.get("name")?.clone()],
+                )
+                .await?;
+            let columns = columns
+                .iter()
+                .map(|column| Dialect::Sqlite.name(column.text("name")?))
+                .collect::<Result<Vec<_>>>()?;
+            parts.push(format!("UNIQUE ({})", columns.join(", ")));
+        }
+
+        // Its own foreign keys, under the names the builder gives them.
+        let foreign = on
+            .fetch(
+                "SELECT \"id\", \"table\", \"from\", \"to\", \"on_update\", \"on_delete\" \
+                 FROM pragma_foreign_key_list(?) ORDER BY \"id\", \"seq\"",
+                vec![table.as_str().into()],
+            )
+            .await?;
+        let mut position = 0;
+        while position < foreign.len() {
+            let id = foreign[position].int("id")?;
+            let group: Vec<_> = foreign[position..]
+                .iter()
+                .take_while(|row| row.int("id").is_ok_and(|other| other == id))
+                .collect();
+            position += group.len();
+            let first = group[0];
+            let from = group
+                .iter()
+                .map(|row| row.text("from").map(str::to_owned))
+                .collect::<Result<Vec<_>>>()?;
+            let from_refs: Vec<&str> = from.iter().map(String::as_str).collect();
+            let constraint = Dialect::Sqlite.name(&made_name(table, &from_refs, "foreign"))?;
+            let from = from_refs
+                .iter()
+                .map(|name| Dialect::Sqlite.name(name))
+                .collect::<Result<Vec<_>>>()?;
+            let mut part = format!(
+                "CONSTRAINT {constraint} FOREIGN KEY ({}) REFERENCES {}",
+                from.join(", "),
+                Dialect::Sqlite.name(first.text("table")?)?
+            );
+            // No column is the other table's primary key.
+            if let Value::Text(_) = first.get("to")? {
+                let to = group
+                    .iter()
+                    .map(|row| Dialect::Sqlite.name(row.text("to")?))
+                    .collect::<Result<Vec<_>>>()?;
+                part.push_str(&format!(" ({})", to.join(", ")));
+            }
+            for (clause, field) in [("ON DELETE", "on_delete"), ("ON UPDATE", "on_update")] {
+                let action = first.text(field)?;
+                if !["NO ACTION", "RESTRICT", "CASCADE", "SET NULL", "SET DEFAULT"].contains(&action) {
+                    return Err(cannot(&format!("its foreign key has the action {action}")));
+                }
+                if action != "NO ACTION" {
+                    part.push_str(&format!(" {clause} {action}"));
+                }
+            }
+            parts.push(part);
+        }
+
+        // Indexes and triggers go with the old table, and are made again.
+        let after = on
+            .fetch(
+                "SELECT \"sql\" FROM sqlite_master WHERE \"type\" IN ('index', 'trigger') \
+                 AND \"tbl_name\" = ? AND \"sql\" IS NOT NULL ORDER BY \"type\", \"name\"",
+                vec![table.as_str().into()],
+            )
+            .await?;
+        // Ids not to be given again, past the highest there is now.
+        let mut sequence = None;
+        if autoincrement {
+            let rows = on
+                .fetch(
+                    "SELECT \"seq\" FROM sqlite_sequence WHERE \"name\" = ?",
+                    vec![table.as_str().into()],
+                )
+                .await?;
+            sequence = rows.first().map(|row| row.int("seq")).transpose()?;
+        }
+
+        let aside = Dialect::Sqlite.name(&format!("temp.lynx_rebuild_{table}"))?;
+        let names = names.join(", ");
+        // The rows that point at this table are checked at the commit, by when
+        // the rows they point at are back.
+        let mut statements = vec![
+            "PRAGMA defer_foreign_keys = ON".to_owned(),
+            format!("CREATE TEMP TABLE {aside} AS SELECT * FROM {quoted}"),
+            format!("DROP TABLE {quoted}"),
+            format!("CREATE TABLE {quoted} ({})", parts.join(", ")),
+            format!("INSERT INTO {quoted} ({names}) SELECT {names} FROM {aside}"),
+            format!("DROP TABLE {aside}"),
+        ];
+        for row in &after {
+            statements.push(row.text("sql")?.to_owned());
+        }
+        if let Some(sequence) = sequence {
+            statements.push(format!(
+                "UPDATE sqlite_sequence SET \"seq\" = MAX(\"seq\", {sequence}) WHERE \"name\" = '{}'",
+                table.replace('\'', "''")
+            ));
         }
         Ok(statements)
     }
@@ -392,7 +727,8 @@ fn create(dialect: Dialect, name: &str, table: &Table, statements: &mut Vec<Stri
     Ok(())
 }
 
-fn alter(dialect: Dialect, name: &str, table: &Table, statements: &mut Vec<String>) -> Result<()> {
+fn alter(dialect: Dialect, name: &str, table: &Table, planned: &mut Vec<Planned>) -> Result<()> {
+    let mut statements = Vec::new();
     table.check(name, true)?;
     let quoted = dialect.name(name)?;
     let change = |what: String| format!("ALTER TABLE {quoted} {what}");
@@ -427,7 +763,48 @@ fn alter(dialect: Dialect, name: &str, table: &Table, statements: &mut Vec<Strin
         let (from, to) = (dialect.name(from)?, dialect.name(to)?);
         statements.push(change(format!("RENAME COLUMN {from} TO {to}")));
     }
-    for column in &table.columns {
+    let mut rebuilt = Vec::new();
+    for column in table.columns.iter().filter(|column| column.change) {
+        let column_name = dialect.name(&column.name)?;
+        let alter_column = |what: String| change(format!("ALTER COLUMN {column_name} {what}"));
+        match dialect {
+            Dialect::Sqlite => rebuilt.push((column.name.clone(), definition(dialect, column)?)),
+            Dialect::Mysql => statements.push(change(format!("MODIFY COLUMN {}", definition(dialect, column)?))),
+            // The old default may not convert, so it goes first.
+            Dialect::Postgres => {
+                let kind = type_name(dialect, column.kind).trim_start();
+                // No cast from a whole number to a boolean but through text.
+                let through = if matches!(column.kind, Kind::Boolean) {
+                    "::TEXT"
+                } else {
+                    ""
+                };
+                statements.push(alter_column("DROP DEFAULT".to_owned()));
+                statements.push(alter_column(format!(
+                    "TYPE {kind} USING {column_name}{through}::{kind}"
+                )));
+                statements.push(alter_column(
+                    if column.nullable {
+                        "DROP NOT NULL"
+                    } else {
+                        "SET NOT NULL"
+                    }
+                    .to_owned(),
+                ));
+                if let Some(default) = &column.default {
+                    statements.push(alter_column(format!("SET DEFAULT {}", literal(dialect, default)?)));
+                }
+            }
+        }
+    }
+    if !rebuilt.is_empty() {
+        planned.extend(statements.drain(..).map(Planned::Sql));
+        planned.push(Planned::Rebuild(Rebuild {
+            table: name.to_owned(),
+            changed: rebuilt,
+        }));
+    }
+    for column in table.columns.iter().filter(|column| !column.change) {
         let mut added = format!("ADD COLUMN {}", definition(dialect, column)?);
         if dialect == Dialect::Sqlite {
             for key in table.foreign.iter().filter(|key| key.column == column.name) {
@@ -450,6 +827,12 @@ fn alter(dialect: Dialect, name: &str, table: &Table, statements: &mut Vec<Strin
     for key in &table.foreign {
         if dialect == Dialect::Sqlite {
             match table.column(&key.column) {
+                Some(column) if column.change => {
+                    return Err(cannot(format!(
+                        "add a foreign key to \"{}\", which it changes",
+                        key.column
+                    )));
+                }
                 // Written with the column above.
                 Some(_) => continue,
                 None => return Err(cannot(format!("add a foreign key to \"{}\"", key.column))),
@@ -462,12 +845,12 @@ fn alter(dialect: Dialect, name: &str, table: &Table, statements: &mut Vec<Strin
             "ADD CONSTRAINT {constraint} FOREIGN KEY ({column}) {reference}"
         )));
     }
+    planned.extend(statements.into_iter().map(Planned::Sql));
     Ok(())
 }
 
-fn definition(dialect: Dialect, column: &Column) -> Result<String> {
-    let mut sql = dialect.name(&column.name)?;
-    sql.push_str(match (dialect, &column.kind) {
+fn type_name(dialect: Dialect, kind: Kind) -> &'static str {
+    match (dialect, kind) {
         (Dialect::Sqlite, Kind::Id) => " INTEGER PRIMARY KEY AUTOINCREMENT",
         (Dialect::Postgres, Kind::Id) => " BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
         (Dialect::Mysql, Kind::Id) => " BIGINT PRIMARY KEY AUTO_INCREMENT",
@@ -479,7 +862,12 @@ fn definition(dialect: Dialect, column: &Column) -> Result<String> {
         (Dialect::Sqlite, Kind::Boolean) => " INTEGER",
         (Dialect::Postgres, Kind::Boolean) => " BOOLEAN",
         (Dialect::Mysql, Kind::Boolean) => " TINYINT(1)",
-    });
+    }
+}
+
+fn definition(dialect: Dialect, column: &Column) -> Result<String> {
+    let mut sql = dialect.name(&column.name)?;
+    sql.push_str(type_name(dialect, column.kind));
     if !column.nullable && !matches!(column.kind, Kind::Id) {
         sql.push_str(" NOT NULL");
     }
@@ -640,6 +1028,104 @@ mod tests {
             assert!(written(Dialect::Sqlite, describe).is_err());
             assert!(written(Dialect::Postgres, describe).is_ok());
         }
+    }
+
+    #[test]
+    fn a_column_is_changed_and_a_table_renamed_as_each_server_says() {
+        let changed = |t: &mut Table| {
+            t.big_integer("score").nullable().change();
+            t.boolean("done").default_value(true).change();
+            t.string("extra").nullable();
+        };
+        assert_eq!(
+            written(Dialect::Postgres, changed).unwrap(),
+            [
+                r#"ALTER TABLE "notes" ALTER COLUMN "score" DROP DEFAULT"#,
+                r#"ALTER TABLE "notes" ALTER COLUMN "score" TYPE BIGINT USING "score"::BIGINT"#,
+                r#"ALTER TABLE "notes" ALTER COLUMN "score" DROP NOT NULL"#,
+                r#"ALTER TABLE "notes" ALTER COLUMN "done" DROP DEFAULT"#,
+                r#"ALTER TABLE "notes" ALTER COLUMN "done" TYPE BOOLEAN USING "done"::TEXT::BOOLEAN"#,
+                r#"ALTER TABLE "notes" ALTER COLUMN "done" SET NOT NULL"#,
+                r#"ALTER TABLE "notes" ALTER COLUMN "done" SET DEFAULT TRUE"#,
+                r#"ALTER TABLE "notes" ADD COLUMN "extra" TEXT"#,
+            ]
+        );
+        assert_eq!(
+            written(Dialect::Mysql, changed).unwrap(),
+            [
+                r#"ALTER TABLE "notes" MODIFY COLUMN "score" BIGINT"#,
+                r#"ALTER TABLE "notes" MODIFY COLUMN "done" TINYINT(1) NOT NULL DEFAULT 1"#,
+                r#"ALTER TABLE "notes" ADD COLUMN "extra" VARCHAR(255)"#,
+            ]
+        );
+        // SQLite's rebuild is written once the table can be read.
+        let mut tables = Tables::default();
+        tables.alter("notes", changed);
+        let planned = tables.plan(Dialect::Sqlite).unwrap();
+        assert!(matches!(&planned[0], Planned::Rebuild(r) if r.changed.len() == 2));
+        assert!(matches!(&planned[1], Planned::Sql(sql) if sql == "ALTER TABLE `notes` ADD COLUMN `extra` TEXT"));
+        assert_eq!(
+            tables.statements(Dialect::Sqlite).unwrap()[0],
+            "-- the table \"notes\" is rebuilt to change score, done"
+        );
+
+        let renamed = |dialect, from: &str, to: &str| {
+            let mut tables = Tables::default();
+            tables.rename(from, to);
+            tables.statements(dialect)
+        };
+        assert_eq!(
+            renamed(Dialect::Sqlite, "notes", "memos").unwrap(),
+            ["ALTER TABLE `notes` RENAME TO `memos`"]
+        );
+        assert_eq!(
+            renamed(Dialect::Postgres, "app.notes", "app.memos").unwrap(),
+            [r#"ALTER TABLE "app"."notes" RENAME TO "memos""#]
+        );
+        assert_eq!(
+            renamed(Dialect::Mysql, "app.notes", "memos").unwrap(),
+            [r#"ALTER TABLE "app"."notes" RENAME TO "app"."memos""#]
+        );
+        for (from, to) in [
+            ("notes", "notes"),
+            ("app.notes", "other.memos"),
+            ("notes", "memos; --"),
+            ("app.notes", "notes"),
+        ] {
+            assert!(renamed(Dialect::Postgres, from, to).is_err(), "{from} to {to}");
+        }
+
+        // A change is of a column that is there, and stays there.
+        type Describe = fn(&mut Table);
+        let refused: [Describe; 3] = [
+            |t| {
+                t.id().change();
+            },
+            |t| {
+                t.drop_column("score");
+                t.string("score").change();
+            },
+            |t| {
+                t.rename_column("score", "points");
+                t.string("score").change();
+            },
+        ];
+        for describe in refused {
+            assert!(written(Dialect::Postgres, describe).is_err());
+        }
+        let mut tables = Tables::default();
+        tables.create("notes", |t| {
+            t.id();
+            t.string("title").change();
+        });
+        assert!(tables.statements(Dialect::Postgres).is_err());
+        // SQLite adds no key to a column it rebuilds.
+        let keyed: Describe = |t| {
+            t.big_integer("account_id").change();
+            t.foreign("account_id").references("accounts");
+        };
+        assert!(written(Dialect::Sqlite, keyed).is_err());
+        assert!(written(Dialect::Postgres, keyed).is_ok());
     }
 
     #[test]

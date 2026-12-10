@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use lynx_core::{BoxFuture, Error, Result};
-use lynx_database::{Database, Dialect, Executor, Query, Sent, Tables, Transaction, Value};
+use lynx_database::{Database, Dialect, Executor, Planned, Query, Sent, Tables, Transaction, Value};
 
 const TABLE: &str = "migrations";
 
@@ -192,7 +192,7 @@ async fn apply(transaction: &mut Transaction, tables: &Tables, id: &str) -> Resu
         true => "and was rolled back",
         false => "and is not recorded, but the changes of structure made before it failed are kept",
     };
-    let statements = tables.statements(transaction.dialect())?;
+    let planned = tables.plan(transaction.dialect())?;
     // Asked first: on these servers what ran before a refusal would stay.
     if transaction.dialect() == Dialect::Mysql && tables.renames_columns() {
         let rows = transaction.fetch("SELECT VERSION() AS \"version\"", Vec::new()).await?;
@@ -203,11 +203,16 @@ async fn apply(transaction: &mut Transaction, tables: &Tables, id: &str) -> Resu
             )));
         }
     }
-    for statement in statements {
-        transaction
-            .execute(&statement, Vec::new())
-            .await
-            .map_err(|e| Error::internal(format!("migration {id} failed {kept}: {e}")))?;
+    let failed = |e: Error| Error::internal(format!("migration {id} failed {kept}: {e}"));
+    for step in planned {
+        // A SQLite rebuild is written from the table as it is by now.
+        let statements = match step {
+            Planned::Sql(statement) => vec![statement],
+            Planned::Rebuild(rebuild) => rebuild.statements(transaction).await.map_err(failed)?,
+        };
+        for statement in statements {
+            transaction.execute(&statement, Vec::new()).await.map_err(failed)?;
+        }
     }
     Ok(())
 }

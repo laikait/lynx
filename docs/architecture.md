@@ -739,7 +739,12 @@ tables.alter("notes", |t| {
 `alter` has `drop_column`, `rename_column`, `drop_index`, `drop_unique` and `drop_foreign`, and adds with the same methods as `create`. It drops foreign keys, indexes and columns first, then renames, then adds. A migration's statements are all written before the first runs, so what the builder knows a database cannot do is refused with nothing changed.
 
 - A column added to a table must be nullable or have a default. An id cannot be added.
-- Column types cannot be changed and tables cannot be renamed. Use a raw statement.
+- **Changing a column.** In `alter`, `t.big_integer("score").nullable().change()` makes a column that is there into what is described: its type, whether it is nullable, and its default, all together. What is not said is not kept, so a nullable column with a default becomes `NOT NULL` with none. Values are converted by the database's own rules, and on PostgreSQL and MySQL one that does not convert fails the migration. SQLite keeps such a value as it was: `'abc'` stays text in a whole-number column. An `id` cannot be changed, and neither can a column that the same change drops or renames. LPHP cannot change a column.
+  - **PostgreSQL** drops the default, then changes the type `USING "column"::TYPE` (through text for a boolean, since a whole number has no cast to one), then sets `NOT NULL` and the default.
+  - **MySQL and MariaDB** take `MODIFY COLUMN` with the whole definition.
+  - **SQLite** cannot change a column, so the migration rebuilds the table. It reads the table from the catalog when the step runs, keeps the rows aside in a temporary table, then drops the table and makes it again under its own name with the changed columns. It puts the rows back and makes its indexes and triggers again, all in the migration's transaction. Ids are kept, and so is the highest one `AUTOINCREMENT` gave. Foreign keys of other tables are checked at the commit, by which time the rows they point at are back. `pretend` shows the step as a comment, since its statements depend on the table.
+  - **What SQLite refuses to rebuild:** a table another table points at with an `on_delete`, since dropping it would delete or change those rows first. Also a table with a `CHECK`, a collation, a generated column or no rowid, or a type it cannot write again, all of which the catalog does not give back whole. A foreign key cannot be added to a column in the same change. Its own foreign keys come back under the names the builder gives them.
+- **Renaming a table.** `tables.rename("accounts", "customers")` is `ALTER TABLE .. RENAME TO` on all three. Rows, indexes and foreign keys go with it, and foreign keys of other tables follow. Indexes and foreign keys keep the names made from the old name, as after `rename_column`, so drop one that a later change will drop before renaming. A table in a schema stays in it, and renaming into another schema is refused. LPHP cannot rename a table.
 - A foreign key column is a `big_integer` where it points at an `id`. Left unsaid, a delete or key change is refused while rows point there. The database's refusal is an ordinary error, a 500: check first where a user can cause it.
 - Names are made from the table and columns, as `notes_account_id_foreign`; one over 63 bytes is cut and given a hash. A rename keeps the old names.
 - Drop a column's index and foreign key in the same change. Otherwise SQLite refuses to drop it, PostgreSQL drops a whole index over it, and MySQL takes it out of the index, which can make a unique one stricter.
@@ -1242,7 +1247,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Area | Missing |
 |---|---|
 | Security | The `auth.social_user` hook. **Not reviewed; not ready for production.** |
-| Database | SQL Server; raw values in `insert` and `update`; changing column types and renaming tables in the schema builder; capability table |
+| Database | SQL Server; raw values in `insert` and `update`; on SQLite, rebuilding a table that is pointed at with an `on_delete`, and adding or dropping a foreign key by rebuilding; capability table |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
