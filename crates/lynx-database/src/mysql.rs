@@ -82,7 +82,10 @@ fn failure(sql: &str, bound: usize, error: sqlx::Error) -> Error {
     let message = format!("query failed: {reason} [sql: {sql}] [bound values: {bound}]");
     // 40001 is a serialization failure, which MySQL also reports its
     // deadlocks as; 1213 is InnoDB's deadlock, whatever state it comes with.
-    let conflict = number(&error) == Some(1213) || database.and_then(|e| e.code()).as_deref() == Some("40001");
+    // A lock not got is one too: 3572 is MySQL's NOWAIT, and 1205 the wait
+    // that ran out, which is also how MariaDB answers NOWAIT.
+    let conflict = matches!(number(&error), Some(1213 | 1205 | 3572))
+        || database.and_then(|e| e.code()).as_deref() == Some("40001");
     match (duplicate, conflict) {
         (true, _) => Error::Duplicate(message),
         (_, true) => Error::Conflict(message),

@@ -2,10 +2,9 @@ use lynx_core::{Error, Result};
 use serde::de::DeserializeOwned;
 
 use crate::conditions::Condition;
-use crate::grammar::operator;
-use crate::join::Join;
+use crate::join::{Join, JoinKind};
 use crate::page::{self, CursorPage, Page};
-use crate::{Aggregate, Conditions, Dialect, Executor, JoinClause, Row, Value};
+use crate::{Aggregate, Conditions, Dialect, Executor, JoinClause, Raw, Row, Value};
 
 // The most values one statement of a bulk insert binds.
 const PLACEHOLDERS: usize = 999;
@@ -17,15 +16,28 @@ enum Lock {
     Shared,
 }
 
+// What a locked read does about a row somebody else has locked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Busy {
+    Wait,
+    Fail,
+    Skip,
+}
+
 impl Lock {
     // SQLite has one writer, so there is nothing to lock.
-    fn clause(self, dialect: Dialect) -> &'static str {
-        match (dialect, self) {
-            (Dialect::Sqlite, _) => "",
-            (_, Lock::Update) => " FOR UPDATE",
-            (Dialect::Postgres, Lock::Shared) => " FOR SHARE",
+    fn clause(self, dialect: Dialect, busy: Busy) -> &'static str {
+        match (dialect, self, busy) {
+            (Dialect::Sqlite, _, _) => "",
+            (_, Lock::Update, Busy::Wait) => " FOR UPDATE",
+            (_, Lock::Update, Busy::Fail) => " FOR UPDATE NOWAIT",
+            (_, Lock::Update, Busy::Skip) => " FOR UPDATE SKIP LOCKED",
+            (Dialect::Postgres, Lock::Shared, Busy::Wait) => " FOR SHARE",
             // MariaDB 10.4 has no `FOR SHARE`.
-            (Dialect::Mysql, Lock::Shared) => " LOCK IN SHARE MODE",
+            (Dialect::Mysql, Lock::Shared, Busy::Wait) => " LOCK IN SHARE MODE",
+            // MySQL takes no NOWAIT or SKIP LOCKED after LOCK IN SHARE MODE.
+            (_, Lock::Shared, Busy::Fail) => " FOR SHARE NOWAIT",
+            (_, Lock::Shared, Busy::Skip) => " FOR SHARE SKIP LOCKED",
         }
     }
 }
@@ -37,18 +49,21 @@ impl Lock {
 pub struct Query {
     table: String,
     columns: Vec<String>,
+    // Written as they are, after the columns.
+    raw_columns: Vec<Raw>,
     // Selected after the columns, each under its name.
     aggregates: Vec<(Aggregate, String)>,
     joins: Vec<Join>,
     conditions: Conditions,
     groups: Vec<String>,
-    havings: Vec<(Aggregate, &'static str, Value)>,
+    havings: Conditions,
     // The unique column that breaks ties when walking by cursor.
     key: String,
     order: Vec<(String, bool)>,
     limit: Option<u64>,
     offset: u64,
     lock: Option<Lock>,
+    busy: Busy,
     // The first mistake made while building, reported when the query runs.
     invalid: Option<String>,
 }
@@ -58,16 +73,18 @@ impl Query {
         Self {
             table: table.to_owned(),
             columns: Vec::new(),
+            raw_columns: Vec::new(),
             aggregates: Vec::new(),
             joins: Vec::new(),
             conditions: Conditions::default(),
             groups: Vec::new(),
-            havings: Vec::new(),
+            havings: Conditions::default(),
             key: "id".to_owned(),
             order: Vec::new(),
             limit: None,
             offset: 0,
             lock: None,
+            busy: Busy::Wait,
             invalid: None,
         }
     }
@@ -76,6 +93,14 @@ impl Query {
     /// `total AS amount`. None means all of them.
     pub fn select(mut self, columns: &[&str]) -> Self {
         self.columns = columns.iter().map(|c| (*c).to_owned()).collect();
+        self
+    }
+
+    /// Also selects SQL written by hand, after the columns:
+    /// `select_raw(Raw::new("COALESCE(nickname, name) AS shown"))`. With no
+    /// [`Query::select`] only what is written by hand is read. See [`Raw`].
+    pub fn select_raw(mut self, raw: Raw) -> Self {
+        self.raw_columns.push(raw);
         self
     }
 
@@ -139,6 +164,13 @@ impl Query {
         self.narrowed(|all| all.filter_all(group))
     }
 
+    /// A condition written by hand, in brackets:
+    /// `filter_raw(Raw::new("LOWER(email) = LOWER(?)").bind(&email))`. It
+    /// counts as a condition for an update or delete. See [`Raw`].
+    pub fn filter_raw(self, raw: Raw) -> Self {
+        self.narrowed(|all| all.filter_raw(raw))
+    }
+
     fn narrowed(mut self, add: impl FnOnce(Conditions) -> Conditions) -> Self {
         self.conditions = add(self.conditions);
         self
@@ -155,7 +187,7 @@ impl Query {
 
     /// [`Query::join`] on more than one thing.
     pub fn join_with(self, table: &str, clause: impl FnOnce(JoinClause) -> JoinClause) -> Self {
-        self.joining(false, table, clause(JoinClause::default()))
+        self.joining(JoinKind::Inner, table, clause(JoinClause::default()))
     }
 
     /// Every row on the left, the other side's columns `NULL` where nothing
@@ -166,12 +198,24 @@ impl Query {
 
     /// [`Query::left_join`] on more than one thing.
     pub fn left_join_with(self, table: &str, clause: impl FnOnce(JoinClause) -> JoinClause) -> Self {
-        self.joining(true, table, clause(JoinClause::default()))
+        self.joining(JoinKind::Left, table, clause(JoinClause::default()))
     }
 
-    fn joining(mut self, left: bool, table: &str, clause: JoinClause) -> Self {
+    /// Every row of the joined table, this one's columns `NULL` where nothing
+    /// matched. A left join with the tables the other way round says the same,
+    /// and reads more easily.
+    pub fn right_join(self, table: &str, first: &str, op: &str, second: &str) -> Self {
+        self.right_join_with(table, |join| join.on(first, op, second))
+    }
+
+    /// [`Query::right_join`] on more than one thing.
+    pub fn right_join_with(self, table: &str, clause: impl FnOnce(JoinClause) -> JoinClause) -> Self {
+        self.joining(JoinKind::Right, table, clause(JoinClause::default()))
+    }
+
+    fn joining(mut self, kind: JoinKind, table: &str, clause: JoinClause) -> Self {
         let join = Join {
-            left,
+            kind,
             table: table.to_owned(),
             clause,
         };
@@ -197,20 +241,36 @@ impl Query {
     }
 
     /// Only the groups whose aggregate compares so. A condition on a grouped
-    /// column is a `filter`.
+    /// column is a `filter`. Every `having` has to hold.
     pub fn having(mut self, aggregate: Aggregate, op: &str, value: impl Into<Value>) -> Self {
-        let value = value.into();
-        match operator(op) {
-            Ok(_) if value == Value::Null => self.invalid = Some("an aggregate compared with NULL".to_owned()),
-            Ok(op) => self.havings.push((aggregate, op, value)),
-            Err(error) => self.invalid = Some(error.to_string()),
-        }
+        self.havings = self.havings.having(aggregate, op, value);
+        self
+    }
+
+    /// The groups that meet at least one of a group of conditions, which is
+    /// how `OR` is written in `HAVING`:
+    ///
+    /// ```ignore
+    /// .having_any(|any| any.having(Aggregate::count(), ">", 10).having(Aggregate::sum("total"), ">", 1000))
+    /// ```
+    ///
+    /// The group takes the conditions a filter does as well, for grouped
+    /// columns. A group with nothing in it matches no group.
+    pub fn having_any(mut self, group: impl FnOnce(Conditions) -> Conditions) -> Self {
+        self.havings = self.havings.filter_any(group);
+        self
+    }
+
+    /// A `HAVING` condition written by hand, in brackets:
+    /// `having_raw(Raw::new("COUNT(DISTINCT customer_id) > ?").bind(5))`.
+    pub fn having_raw(mut self, raw: Raw) -> Self {
+        self.havings = self.havings.filter_raw(raw);
         self
     }
 
     // Whether a result row is something other than a row of the tables.
     fn is_grouped(&self) -> bool {
-        !(self.aggregates.is_empty() && self.groups.is_empty() && self.havings.is_empty())
+        !(self.aggregates.is_empty() && self.groups.is_empty() && self.havings.list.is_empty())
     }
 
     /// The unique column [`Query::cursor`] orders by last. `id` unless said.
@@ -256,21 +316,46 @@ impl Query {
         self
     }
 
+    /// Instead of waiting for rows somebody else has locked, fails at once
+    /// with [`Error::Conflict`]: `NOWAIT`. With a lock only, on PostgreSQL,
+    /// MySQL 8 and MariaDB 10.3 or later. A shared lock that does not wait is
+    /// `FOR SHARE NOWAIT`, which MariaDB does not have.
+    pub fn no_wait(mut self) -> Self {
+        self.busy = Busy::Fail;
+        self
+    }
+
+    /// Instead of waiting for rows somebody else has locked, leaves them out:
+    /// `SKIP LOCKED`, for taking work from a table that several workers share.
+    /// With a lock only, on PostgreSQL, MySQL 8 and MariaDB 10.6 or later. A
+    /// shared lock that skips is `FOR SHARE SKIP LOCKED`, which MariaDB does
+    /// not have.
+    pub fn skip_locked(mut self) -> Self {
+        self.busy = Busy::Skip;
+        self
+    }
+
     pub fn compile(&self, dialect: Dialect) -> Result<(String, Vec<Value>)> {
         let mut columns = self
             .columns
             .iter()
             .map(|c| dialect.column(c))
             .collect::<Result<Vec<_>>>()?;
+        let mut bindings = Vec::new();
+        for raw in &self.raw_columns {
+            columns.push(raw.sql.to_owned());
+            bindings.extend(raw.bindings.iter().cloned());
+        }
         for (aggregate, name) in &self.aggregates {
             columns.push(format!("{} AS {}", aggregate.write(dialect)?, dialect.alias(name)?));
         }
         if columns.is_empty() {
             columns.push("*".to_owned());
         }
-        let (mut sql, bindings) = self.write_select(dialect, &columns.join(", "))?;
+        let (mut sql, rest) = self.write_select(dialect, &columns.join(", "))?;
+        bindings.extend(rest);
         if let Some(lock) = self.lock {
-            sql.push_str(lock.clause(dialect));
+            sql.push_str(lock.clause(dialect, self.busy));
         }
         Ok((sql, bindings))
     }
@@ -287,7 +372,7 @@ impl Query {
 
     // Whether nothing has been said about which columns to read.
     pub(crate) fn selects_every_column(&self) -> bool {
-        self.columns.is_empty() && self.aggregates.is_empty()
+        self.columns.is_empty() && self.raw_columns.is_empty() && self.aggregates.is_empty()
     }
 
     // What stands for a result row where its columns are not wanted. Aggregates
@@ -314,12 +399,7 @@ impl Query {
                 .collect::<Result<Vec<_>>>()?;
             sql.push_str(&format!(" GROUP BY {}", groups.join(", ")));
         }
-        for (index, (aggregate, op, value)) in self.havings.iter().enumerate() {
-            sql.push_str(if index == 0 { " HAVING " } else { " AND " });
-            sql.push_str(&format!("{} {op} ?", aggregate.write(dialect)?));
-            bindings.push(value.clone());
-        }
-        Ok(())
+        self.havings.write_clause(" HAVING ", dialect, sql, bindings)
     }
 
     // The whole SELECT, of what is given in place of a list of columns.
@@ -511,7 +591,7 @@ impl Query {
                 .list
                 .push(Condition::After(walk.order.clone(), position.values));
         }
-        if !walk.columns.is_empty() {
+        if !walk.columns.is_empty() || !walk.raw_columns.is_empty() {
             for (column, _) in &order {
                 if !walk.columns.contains(column) {
                     walk.columns.push(column.clone());
@@ -741,10 +821,21 @@ impl Query {
     }
 
     fn check(&self) -> Result<()> {
-        match self.invalid.as_ref().or(self.conditions.invalid.as_ref()) {
-            Some(problem) => Err(Error::internal(problem)),
-            None => Ok(()),
+        let problem = self
+            .invalid
+            .as_ref()
+            .or(self.conditions.invalid.as_ref())
+            .or(self.havings.invalid.as_ref());
+        if let Some(problem) = problem {
+            return Err(Error::internal(problem));
         }
+        if self.conditions.has_aggregate() {
+            return Err(Error::internal("an aggregate is compared in having, not in a filter"));
+        }
+        if self.busy != Busy::Wait && self.lock.is_none() {
+            return Err(Error::internal("no_wait and skip_locked go with a row lock"));
+        }
+        Ok(())
     }
 
     fn check_write(&self) -> Result<()> {
@@ -753,7 +844,12 @@ impl Query {
         if self.conditions.list.iter().all(Condition::matches_every_row) {
             return Err(Error::internal("an update or delete needs a condition"));
         }
-        if !self.order.is_empty() || self.limit.is_some() || self.offset != 0 || !self.columns.is_empty() {
+        if !self.order.is_empty()
+            || self.limit.is_some()
+            || self.offset != 0
+            || !self.columns.is_empty()
+            || !self.raw_columns.is_empty()
+        {
             return Err(Error::internal("an update or delete takes no columns, order or limit"));
         }
         if !self.joins.is_empty() || self.is_grouped() {
@@ -879,6 +975,102 @@ mod tests {
     }
 
     #[test]
+    fn raw_sql_or_and_right_joins_are_written_in_place() {
+        let query = Query::table("customers AS c")
+            .select(&["c.region"])
+            .select_raw(Raw::new("COALESCE(c.nickname, ?) AS shown").bind("none"))
+            .aggregate(Aggregate::count(), "orders")
+            .right_join_with("orders AS o", |join| {
+                join.on_any(|any| {
+                    any.on("o.customer_id", "=", "c.id")
+                        .on_all(|all| all.on("o.agent_id", "=", "c.id").filter("o.status", "=", "agent"))
+                })
+                .on_raw(Raw::new("o.total > ? OR o.total < ?").bind(10).bind(-10))
+            })
+            .filter_raw(Raw::new("LOWER(c.region) = ?").bind("north"))
+            .group_by(&["c.region"])
+            .having(Aggregate::count(), ">", 1)
+            .having_any(|any| {
+                any.having(Aggregate::sum("o.total"), ">", 100)
+                    .filter("c.region", "=", "south")
+                    .filter_raw(Raw::new("MAX(o.total) > ?").bind(50))
+            })
+            .having_raw(Raw::new("MIN(o.total) >= 0"));
+
+        let (sql, bindings) = query.compile(Dialect::Sqlite).unwrap();
+
+        assert_eq!(
+            sql,
+            "SELECT `c`.`region`, COALESCE(c.nickname, ?) AS shown, COUNT(1) AS `orders` FROM `customers` AS `c` \
+             RIGHT JOIN `orders` AS `o` ON (`o`.`customer_id` = `c`.`id` OR (`o`.`agent_id` = `c`.`id` AND `o`.`status` = ?)) \
+             AND (o.total > ? OR o.total < ?) WHERE (LOWER(c.region) = ?) GROUP BY `c`.`region` \
+             HAVING COUNT(1) > ? AND (SUM(`o`.`total`) > ? OR `c`.`region` = ? OR (MAX(o.total) > ?)) AND (MIN(o.total) >= 0)"
+        );
+        // In the order of the statement; the last raw binds nothing.
+        let expected: [Value; 9] = [
+            "none".into(),
+            "agent".into(),
+            10.into(),
+            (-10).into(),
+            "north".into(),
+            1.into(),
+            100.into(),
+            "south".into(),
+            50.into(),
+        ];
+        assert_eq!(bindings, expected);
+
+        // A raw condition narrows a write; a raw column does not belong in one.
+        let raw = Query::table("t").filter_raw(Raw::new("a = 1"));
+        assert!(raw.check_write().is_ok());
+        assert!(raw.select_raw(Raw::new("1")).check_write().is_err());
+    }
+
+    #[test]
+    fn a_lock_can_fail_or_skip_instead_of_waiting() {
+        let query = Query::table("jobs").filter("queue", "=", "mail").limit(1);
+        for (dialect, update_fail, update_skip, shared_fail, shared_skip) in [
+            (Dialect::Sqlite, "", "", "", ""),
+            (
+                Dialect::Postgres,
+                " FOR UPDATE NOWAIT",
+                " FOR UPDATE SKIP LOCKED",
+                " FOR SHARE NOWAIT",
+                " FOR SHARE SKIP LOCKED",
+            ),
+            (
+                Dialect::Mysql,
+                " FOR UPDATE NOWAIT",
+                " FOR UPDATE SKIP LOCKED",
+                " FOR SHARE NOWAIT",
+                " FOR SHARE SKIP LOCKED",
+            ),
+        ] {
+            let plain = query.compile(dialect).unwrap().0;
+            let locked = |q: Query| q.compile(dialect).unwrap().0;
+            assert_eq!(
+                locked(query.clone().lock_for_update().no_wait()),
+                format!("{plain}{update_fail}")
+            );
+            assert_eq!(
+                locked(query.clone().skip_locked().lock_for_update()),
+                format!("{plain}{update_skip}")
+            );
+            assert_eq!(
+                locked(query.clone().lock_shared().no_wait()),
+                format!("{plain}{shared_fail}")
+            );
+            assert_eq!(
+                locked(query.clone().lock_shared().skip_locked()),
+                format!("{plain}{shared_skip}")
+            );
+            // Without a lock there is nothing to wait for.
+            assert!(query.clone().skip_locked().compile(dialect).is_err());
+            assert!(query.clone().no_wait().compile(dialect).is_err());
+        }
+    }
+
+    #[test]
     fn hostile_names_operators_and_null_comparisons_are_refused() {
         for query in [
             Query::table("notes; DROP TABLE x"),
@@ -899,6 +1091,12 @@ mod tests {
             Query::table("notes; --").filter_between("id", 1, 2),
             Query::table("notes").filter_any(|any| any.filter("id) OR (1", "=", 1)),
             Query::table("notes").filter_any(|any| any.filter_all(|all| all.filter("id", "=", None::<i64>))),
+            // An aggregate belongs in having, and a join's OR checks what it holds.
+            Query::table("notes").filter_any(|any| any.having(Aggregate::count(), ">", 1)),
+            Query::table("notes").having_any(|any| any.having(Aggregate::count(), ">", None::<i64>)),
+            Query::table("notes").having_any(|any| any.having(Aggregate::count(), "; --", 1)),
+            Query::table("notes").join_with("tags", |join| join.on_any(|any| any.on("a", "=", "b; --"))),
+            Query::table("notes").right_join("tags", "tags.id", "=", "notes.id OR 1"),
         ] {
             assert!(query.compile(Dialect::Sqlite).is_err());
         }

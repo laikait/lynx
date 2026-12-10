@@ -100,7 +100,9 @@ Commands are declared in `module.php`, never discovered from a folder. Declared 
   - **By hand.** `Transaction::savepoint(name)`, `rollback_to(name)` and `release(name)` are there too. In PostgreSQL a failed statement ends the work until `rollback_to` a point from before it, which makes a savepoint the way to carry on after an expected failure. A name is letters, digits and `_`.
   - **Differences.** Isolation and retries go to `Database::transaction`, and `nested` has neither, so the rule that only the outermost transaction takes them cannot be broken. There are no `transaction.retrying`, `.committed` or `.rolled_back` hooks. The closure returns a boxed future (`Box::pin(async move { .. })`), which Rust needs to lend it the transaction.
 - Upsert: `Query::upsert(row, conflict, update)` and `insert_missing(row, conflict)`, one statement each (`ON CONFLICT` on SQLite and PostgreSQL, `ON DUPLICATE KEY UPDATE` on MySQL and MariaDB), so two at once cannot both insert. `conflict` must be a unique or primary key. MySQL and MariaDB react to any unique key of the table, and count a changed row as 2: test the result against 0 only.
-- Row locks: `lock_for_update()` and `lock_shared()` on a query that reads rows (`get`, `first`, `column`, `value`) add `FOR UPDATE`, and `FOR SHARE` (`LOCK IN SHARE MODE` on MySQL and MariaDB). They are an error outside a transaction, where the lock would end at once, and on `count`, `exists` and totals. SQLite has one writer and locks nothing, so a lock is left out there. Not built: `SKIP LOCKED` and `NOWAIT`, and locks through `find` and the models.
+- Row locks: `lock_for_update()` and `lock_shared()` on a query that reads rows (`get`, `first`, `column`, `value`) add `FOR UPDATE`, and `FOR SHARE` (`LOCK IN SHARE MODE` on MySQL and MariaDB). They are an error outside a transaction, where the lock would end at once, and on `count`, `exists` and totals. SQLite has one writer and locks nothing, so a lock is left out there. Not built: locks through `find` and the models.
+  - **Not waiting.** After a lock, `skip_locked()` leaves out the rows somebody else has locked (`SKIP LOCKED`), for workers that take jobs from one table; `no_wait()` fails at once with `Error::Conflict` (`NOWAIT`), so `.retries(n)` on the transaction tries again. Either is an error without a lock. They need PostgreSQL, MySQL 8, or MariaDB 10.3 for `NOWAIT` and 10.6 for `SKIP LOCKED`. With `lock_shared()` they are written `FOR SHARE NOWAIT` and `FOR SHARE SKIP LOCKED`, which MariaDB does not have. LPHP has neither.
+  - **A lock not got** is an `Error::Conflict` like a deadlock: PostgreSQL's `55P03`, MySQL's `3572`, and `1205`, the lock wait that ran out, which is also how MariaDB answers `NOWAIT`.
 - Errors report the SQL and the number of bound values, never the values.
 - A schema builder with a per-dialect capability table.
 - Above SQL: `Repository`, `Data\Query` (also works in memory), read models and explicit relations.
@@ -765,17 +767,31 @@ let revenue = Query::table("customers AS c")
 let total = Query::table("orders").filter("status", "=", "paid").sum(&mut db, "total").await?;
 ```
 
-- `join` and `left_join` compare two columns; `join_with` and `left_join_with` take more, and values. A join with no condition is refused. `filter_column` compares two columns anywhere else.
+- `join`, `left_join` and `right_join` compare two columns; `join_with`, `left_join_with` and `right_join_with` take more, and values. A join with no condition is refused. `filter_column` compares two columns anywhere else.
+- **`OR` in a join** is a bracketed group, as in a filter: `join_with("tickets AS t", |j| j.on_any(|any| any.on("t.owner_id", "=", "a.id").on("t.helper_id", "=", "a.id")))`. `on_all` inside one gives `a OR (b AND c)`.
+- **`OR` in `having`** is `having_any(|any| any.having(Aggregate::count(), ">", 10).having(Aggregate::sum("total"), ">", 1000))`. The group takes filters on grouped columns too. An aggregate in a `filter` is refused.
+- **A right join** keeps every row of the joined table. The bundled SQLite (3.39 or later) has it, unlike the system SQLite LPHP counts on. A left join with the tables swapped is the same query and usually reads better.
 - `select` takes `table.column`, `table.*` and `name AS other`. With a join, name what you want: `*` returns both tables' `id`, which `Row::read` refuses.
 - `count`, `exists` and `page` of a grouped query count its groups. `sum`, `avg`, `min` and `max` are refused on one; select those with `aggregate`. They give `None` where nothing matches.
 - `having` takes an aggregate, not a selected name. Select only grouped columns and aggregates: PostgreSQL refuses others, and SQLite and MariaDB take any row's.
 - `update`, `delete` and `insert` refuse joins and groups, and so does `cursor`, which could not be sure of a unique key. Do not order a cursor by a decimal column either.
 - **What a total comes back as differs.** `SUM` of integers is an integer. `AVG` is a float on SQLite and a decimal, so text, on the servers; an `f64` field reads either. For money, read the text.
 
-Differences from LPHP:
+### SQL written by hand
 
-- No `right_join`: swap the tables of a left join.
-- No raw expression yet: use a raw statement. Upserts and row locks are built (section 3.5).
+```rust
+let found = Query::table("users")
+    .select(&["id"])
+    .select_raw(Raw::new("COALESCE(nickname, name) AS shown"))
+    .filter_raw(Raw::new("LOWER(email) = LOWER(?)").bind(email.as_str()))
+    .get(&mut db)
+    .await?;
+```
+
+- `select_raw`, `filter_raw` (also in a `filter_any` group), `having_raw` and a join's `on_raw` write the SQL as it is, the conditions in brackets so an `OR` inside stays inside. Values go in with `.bind(..)`, one for each `?` in order, and are bound like any other.
+- The SQL is a `&'static str`: a literal in the code, so that text from a request cannot be passed as SQL by mistake. LPHP's `RawExpression` takes any string. Names in it are not quoted or checked, so write them as the database reads them (on SQLite a mistyped name in double quotes is text, not an error).
+- A raw condition counts as a condition for `update` and `delete`, so `filter_raw(Raw::new("1 = 1"))` lets one touch every row. A raw column is refused there.
+- A raw column comes after the named columns and before the aggregates. Raw values in `insert` and `update`, and a raw `order_by`, are not built: use a raw statement.
 
 ### Ranges and `OR`
 
@@ -795,7 +811,7 @@ let found = Query::table("notes")
 - `filter_between` includes both ends. Neither it nor `filter_not_between` matches `NULL`.
 - `update` and `delete` refuse a query whose conditions every row meets, however they are nested.
 - `like` is SQL's own: `%` and `_` in what a user typed are wildcards, and whether case matters depends on the database.
-- `having` conditions are joined with `AND` only, and `join_with` has no `OR`.
+- `having` and joins have `OR` groups of their own: `having_any`, and `on_any` in `join_with`.
 
 ### Repositories and pagination
 
@@ -1226,7 +1242,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Area | Missing |
 |---|---|
 | Security | The `auth.social_user` hook. **Not reviewed; not ready for production.** |
-| Database | SQL Server; `OR` in `having` and join conditions, raw expressions, right joins, `SKIP LOCKED`; changing column types and renaming tables in the schema builder; capability table |
+| Database | SQL Server; raw values in `insert` and `update`; changing column types and renaming tables in the schema builder; capability table |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |

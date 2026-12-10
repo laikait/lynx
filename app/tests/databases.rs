@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use lynx::{
     Aggregate, Booted, Cache, CommandRunner, Config, Connections, Count, Database, Engine, Error, Executor,
     ForeignAction, Isolation, Job, Limit, Mailer, Method, Migration, Migrator, ModuleContext, Outcome, Owned, Query,
-    Queue, RateLimiter, Request, RequestContext, ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider,
+    Queue, RateLimiter, Raw, Request, RequestContext, ScheduleOutcome, Scheduler, StatusCode, Tables, TokenProvider,
     TransactionOptions, UserProvider, Value, header, seed, totp,
 };
 use module_accounts::{Accounts, EmailVerification, TwoFactor};
@@ -964,6 +964,156 @@ async fn tables_are_joined_grouped_and_added_up() {
     }
 }
 
+#[tokio::test]
+async fn raw_sql_or_and_right_joins_read_the_same_everywhere() {
+    fn up(tables: &mut Tables) {
+        tables.create("agents", |t| {
+            t.id();
+            t.string("name");
+        });
+        tables.create("tickets", |t| {
+            t.id();
+            t.big_integer("owner_id").nullable();
+            t.big_integer("helper_id").nullable();
+            t.big_integer("minutes");
+        });
+    }
+    for url in databases("raw_and_or").await {
+        let mut db = Database::open(&url, 1).unwrap();
+        let step = [migration("2026_12_11_000010_tickets", Migration::new(up))];
+        Migrator::new(db.clone(), &step).migrate().await.unwrap();
+        for name in ["Ada", "Bo", "Cy"] {
+            Query::table("agents")
+                .insert(&mut db, vec![("name", name.into())])
+                .await
+                .unwrap();
+        }
+        // Ada owns two and helps with one, Bo owns one, Cy nothing; one has nobody.
+        for (owner, helper, minutes) in [
+            (Some(1), None, 30),
+            (Some(1), Some(2), 5),
+            (Some(2), Some(1), 50),
+            (None, None, 1),
+        ] {
+            let row = vec![
+                ("owner_id", owner.into()),
+                ("helper_id", helper.into()),
+                ("minutes", minutes.into()),
+            ];
+            Query::table("tickets").insert(&mut db, row).await.unwrap();
+        }
+
+        // A ticket counts for whoever owns it or helps with it.
+        let worked = || {
+            Query::table("agents AS a")
+                .select(&["a.name"])
+                .aggregate(Aggregate::count(), "tickets")
+                .aggregate(Aggregate::sum("t.minutes"), "minutes")
+                .join_with("tickets AS t", |join| {
+                    join.on_any(|any| any.on("t.owner_id", "=", "a.id").on("t.helper_id", "=", "a.id"))
+                })
+                .group_by(&["a.name"])
+                .order_by("a.name")
+        };
+        let rows = worked().get(&mut db).await.unwrap();
+        let read: Vec<(String, i64, i64)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.text("name").unwrap().to_owned(),
+                    r.int("tickets").unwrap(),
+                    r.int("minutes").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(read, [("Ada".to_owned(), 3, 85), ("Bo".to_owned(), 2, 55)], "{url}");
+
+        // Busy is many tickets or many minutes.
+        let busy = worked().having_any(|any| {
+            any.having(Aggregate::count(), ">=", 3)
+                .having(Aggregate::sum("t.minutes"), ">", 50)
+        });
+        assert_eq!(busy.count(&mut db).await.unwrap(), 2, "{url}");
+        let either = worked().having_any(|any| any.having(Aggregate::count(), ">=", 3).filter("a.name", "=", "Cy"));
+        assert_eq!(
+            either.value(&mut db, "a.name").await.unwrap(),
+            Some("Ada".into()),
+            "{url}"
+        );
+        let by_hand = worked().having_raw(Raw::new("SUM(t.minutes) BETWEEN ? AND ?").bind(50).bind(60));
+        assert_eq!(
+            by_hand.value(&mut db, "a.name").await.unwrap(),
+            Some("Bo".into()),
+            "{url}"
+        );
+        let nobody = worked().having_any(|any| any);
+        assert!(!nobody.exists(&mut db).await.unwrap(), "{url}");
+
+        // Raw columns and conditions, their values in the right places.
+        let found = Query::table("agents")
+            .select(&["id"])
+            .select_raw(Raw::new("UPPER(name) AS shouted"))
+            .select_raw(Raw::new("? AS label").bind("agent"))
+            .filter("id", ">", 0)
+            .filter_raw(Raw::new("LOWER(name) = ? OR LOWER(name) = ?").bind("bo").bind("cy"))
+            .order_by("id")
+            .get(&mut db)
+            .await
+            .unwrap();
+        let read: Vec<(String, String)> = found
+            .iter()
+            .map(|r| {
+                (
+                    r.text("shouted").unwrap().to_owned(),
+                    r.text("label").unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("BO".to_owned(), "agent".to_owned()),
+                ("CY".to_owned(), "agent".to_owned())
+            ],
+            "{url}"
+        );
+        let page = Query::table("agents")
+            .select_raw(Raw::new("UPPER(name) AS shouted"))
+            .order_by("name")
+            .cursor(&mut db, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(page.items[1].text("shouted").unwrap(), "BO", "{url}");
+        assert!(page.next.is_some());
+        let renamed = Query::table("agents")
+            .filter_raw(Raw::new("LOWER(name) = ?").bind("cy"))
+            .update(&mut db, vec![("name", "Cyd".into())])
+            .await
+            .unwrap();
+        assert_eq!(renamed, 1, "{url}");
+
+        // Every ticket with its owner where it has one: a right join, and the
+        // left join it is the same as.
+        let right = Query::table("agents AS a")
+            .select(&["t.id", "a.name"])
+            .right_join("tickets AS t", "t.owner_id", "=", "a.id")
+            .order_by("t.id");
+        let left = Query::table("tickets AS t")
+            .select(&["t.id", "a.name"])
+            .left_join("agents AS a", "t.owner_id", "=", "a.id")
+            .order_by("t.id");
+        let owners = |rows: Vec<lynx::Row>| {
+            rows.into_iter()
+                .map(|r| r.get("name").unwrap().clone())
+                .collect::<Vec<_>>()
+        };
+        let expected = vec!["Ada".into(), "Ada".into(), "Bo".into(), Value::Null];
+        assert_eq!(owners(right.get(&mut db).await.unwrap()), expected, "{url}");
+        assert_eq!(owners(left.get(&mut db).await.unwrap()), expected, "{url}");
+        assert_eq!(right.count(&mut db).await.unwrap(), 4, "{url}");
+    }
+}
+
 // What the servers add up in decimals loses no digit.
 #[tokio::test]
 async fn decimals_of_the_servers_are_read_exactly() {
@@ -1359,6 +1509,17 @@ async fn locked_rows_make_others_wait() {
             stock().lock_shared().first(&mut transaction).await.unwrap().is_some(),
             "{url}"
         );
+        assert!(
+            stock()
+                .lock_for_update()
+                .skip_locked()
+                .first(&mut transaction)
+                .await
+                .unwrap()
+                .is_some(),
+            "{url}"
+        );
+        assert!(stock().skip_locked().first(&mut transaction).await.is_err(), "{url}");
         transaction.rollback().await.unwrap();
 
         // SQLite has one writer: a second one is not made to wait, it is refused.
@@ -1406,6 +1567,14 @@ async fn locked_rows_make_others_wait() {
         };
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!waiter.is_finished(), "{url}: it did not wait");
+
+        // Others can skip the locked row, or fail at once, instead of waiting.
+        let mut other = db.begin().await.unwrap();
+        let skipped = stock().lock_for_update().skip_locked().first(&mut other).await.unwrap();
+        assert!(skipped.is_none(), "{url}");
+        let refused = stock().lock_for_update().no_wait().first(&mut other).await;
+        assert!(matches!(refused, Err(Error::Conflict(_))), "{url}: {refused:?}");
+        other.rollback().await.unwrap();
         holder.commit().await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), waiter)
             .await

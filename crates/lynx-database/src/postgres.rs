@@ -168,10 +168,11 @@ fn failure(sql: &str, bound: usize, error: sqlx::Error) -> Error {
         false => error.to_string(),
     };
     let message = format!("query failed: {reason} [sql: {sql}] [bound values: {bound}]");
-    // 40001 is a serialization failure, 40P01 a deadlock.
+    // 40001 is a serialization failure, 40P01 a deadlock, and 55P03 a lock
+    // not got, as NOWAIT and lock_timeout give.
     match (duplicate, code.as_ref()) {
         (true, _) => Error::Duplicate(message),
-        (_, "40001" | "40P01") => Error::Conflict(message),
+        (_, "40001" | "40P01" | "55P03") => Error::Conflict(message),
         _ => Error::internal(message),
     }
 }

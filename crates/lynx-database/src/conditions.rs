@@ -1,9 +1,46 @@
-//! The conditions of a WHERE clause, and the groups that put `OR` between them.
+//! The conditions of a WHERE, HAVING or ON clause, the groups that put `OR`
+//! between them, and SQL written by hand.
 
 use lynx_core::Result;
 
 use crate::grammar::operator;
-use crate::{Dialect, Value};
+use crate::{Aggregate, Dialect, Value};
+
+/// SQL written by hand, for what the builder has no method for:
+///
+/// ```ignore
+/// Query::table("users")
+///     .select_raw(Raw::new("LOWER(email) AS address"))
+///     .filter_raw(Raw::new("LOWER(email) = LOWER(?)").bind(&email))
+/// ```
+///
+/// The one place a query writes a caller's text into the statement, so the
+/// one place injection can come back in. The SQL has to be a literal in the
+/// code, `&'static str`, so that nothing that arrived in a request can be
+/// passed as SQL by mistake; values go in with [`Raw::bind`], one for each
+/// `?` in order. Names in it are not quoted or checked. A condition is put in
+/// brackets, so an `OR` inside it stays inside it.
+#[derive(Clone, Debug)]
+#[must_use]
+pub struct Raw {
+    pub(crate) sql: &'static str,
+    pub(crate) bindings: Vec<Value>,
+}
+
+impl Raw {
+    pub fn new(sql: &'static str) -> Self {
+        Self {
+            sql,
+            bindings: Vec::new(),
+        }
+    }
+
+    /// The value for the next `?`.
+    pub fn bind(mut self, value: impl Into<Value>) -> Self {
+        self.bindings.push(value.into());
+        self
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum Condition {
@@ -18,6 +55,9 @@ pub(crate) enum Condition {
     Any(Vec<Condition>),
     // The rows after a boundary in an order: (column, descending) and its value.
     After(Vec<(String, bool)>, Vec<Value>),
+    // An aggregate compared with a value, which only HAVING can say.
+    Aggregate(Aggregate, &'static str, Value),
+    Raw(Raw),
 }
 
 impl Condition {
@@ -29,6 +69,15 @@ impl Condition {
             Condition::In(_, true, values) => values.is_empty(),
             Condition::All(group) => group.iter().all(Condition::matches_every_row),
             Condition::Any(group) => group.iter().any(Condition::matches_every_row),
+            _ => false,
+        }
+    }
+
+    // Whether it compares an aggregate anywhere, which a WHERE cannot.
+    pub fn has_aggregate(&self) -> bool {
+        match self {
+            Condition::Aggregate(..) => true,
+            Condition::All(group) | Condition::Any(group) => group.iter().any(Condition::has_aggregate),
             _ => false,
         }
     }
@@ -65,6 +114,14 @@ impl Condition {
             Condition::All(group) => write_group(dialect, group, " AND ", "1 = 1", sql, bindings)?,
             Condition::Any(group) => write_group(dialect, group, " OR ", "1 = 0", sql, bindings)?,
             Condition::After(order, values) => write_after(dialect, order, values, sql, bindings)?,
+            Condition::Aggregate(aggregate, op, value) => {
+                sql.push_str(&format!("{} {op} ?", aggregate.write(dialect)?));
+                bindings.push(value.clone());
+            }
+            Condition::Raw(raw) => {
+                sql.push_str(&format!("({})", raw.sql));
+                bindings.extend(raw.bindings.iter().cloned());
+            }
         }
         Ok(())
     }
@@ -155,7 +212,27 @@ impl Conditions {
         self.grouped(Condition::All, group(Conditions::default()))
     }
 
-    fn grouped(mut self, kind: fn(Vec<Condition>) -> Condition, group: Conditions) -> Self {
+    /// SQL written by hand, in brackets. See [`Raw`].
+    pub fn filter_raw(mut self, raw: Raw) -> Self {
+        self.list.push(Condition::Raw(raw));
+        self
+    }
+
+    /// An aggregate compared with a value: only in a group given to
+    /// [`Query::having_any`].
+    ///
+    /// [`Query::having_any`]: crate::Query::having_any
+    pub fn having(mut self, aggregate: Aggregate, op: &str, value: impl Into<Value>) -> Self {
+        let value = value.into();
+        match operator(op) {
+            Ok(_) if value == Value::Null => self.refuse("an aggregate compared with NULL".to_owned()),
+            Ok(op) => self.list.push(Condition::Aggregate(aggregate, op, value)),
+            Err(error) => self.refuse(error.to_string()),
+        }
+        self
+    }
+
+    pub(crate) fn grouped(mut self, kind: fn(Vec<Condition>) -> Condition, group: Conditions) -> Self {
         if let Some(problem) = group.invalid {
             self.refuse(problem);
         }
@@ -163,14 +240,30 @@ impl Conditions {
         self
     }
 
-    fn refuse(&mut self, problem: String) {
+    pub(crate) fn refuse(&mut self, problem: String) {
         self.invalid.get_or_insert(problem);
+    }
+
+    pub(crate) fn has_aggregate(&self) -> bool {
+        self.list.iter().any(Condition::has_aggregate)
     }
 
     // The WHERE clause, if there is anything to say.
     pub(crate) fn write_where(&self, dialect: Dialect, sql: &mut String, bindings: &mut Vec<Value>) -> Result<()> {
+        self.write_clause(" WHERE ", dialect, sql, bindings)
+    }
+
+    // The conditions after a keyword, " WHERE ", " HAVING " or " ON ", joined
+    // with AND; nothing at all if there are none.
+    pub(crate) fn write_clause(
+        &self,
+        keyword: &str,
+        dialect: Dialect,
+        sql: &mut String,
+        bindings: &mut Vec<Value>,
+    ) -> Result<()> {
         for (index, condition) in self.list.iter().enumerate() {
-            sql.push_str(if index == 0 { " WHERE " } else { " AND " });
+            sql.push_str(if index == 0 { keyword } else { " AND " });
             condition.write(dialect, sql, bindings)?;
         }
         Ok(())

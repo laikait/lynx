@@ -2,55 +2,71 @@
 
 use lynx_core::Result;
 
-use crate::grammar::operator;
-use crate::{Dialect, Value};
+use crate::conditions::Condition;
+use crate::{Conditions, Dialect, Raw, Value};
 
-/// What a join matches rows on, as given to [`Query::join_with`] and
-/// [`Query::left_join_with`]. All of it has to hold.
+/// What a join matches rows on, as given to [`Query::join_with`],
+/// [`Query::left_join_with`] and [`Query::right_join_with`]. All of it has to
+/// hold; [`JoinClause::on_any`] is how `OR` is written.
 ///
 /// [`Query::join_with`]: crate::Query::join_with
 /// [`Query::left_join_with`]: crate::Query::left_join_with
+/// [`Query::right_join_with`]: crate::Query::right_join_with
 #[derive(Clone, Default)]
 #[must_use]
 pub struct JoinClause {
-    conditions: Vec<On>,
-    invalid: Option<String>,
-}
-
-#[derive(Clone)]
-enum On {
-    Columns(String, &'static str, String),
-    Value(String, &'static str, Value),
+    conditions: Conditions,
 }
 
 impl JoinClause {
     /// One column compared with another. Both are names, never values.
     pub fn on(mut self, first: &str, op: &str, second: &str) -> Self {
-        match operator(op) {
-            Ok(op) => self
-                .conditions
-                .push(On::Columns(first.to_owned(), op, second.to_owned())),
-            Err(error) => self.invalid = Some(error.to_string()),
-        }
+        self.conditions = self.conditions.filter_column(first, op, second);
         self
     }
 
     /// A column compared with a value. In a left join this narrows what is
     /// matched, where a `filter` on the query would drop the rows with no match.
     pub fn filter(mut self, column: &str, op: &str, value: impl Into<Value>) -> Self {
-        let value = value.into();
-        match operator(op) {
-            Ok(_) if value == Value::Null => self.invalid = Some(format!("{column} compared with NULL")),
-            Ok(op) => self.conditions.push(On::Value(column.to_owned(), op, value)),
-            Err(error) => self.invalid = Some(error.to_string()),
-        }
+        self.conditions = self.conditions.filter(column, op, value);
+        self
+    }
+
+    /// At least one of a group, in brackets:
+    /// `on_any(|any| any.on("m.sender_id", "=", "u.id").on("m.receiver_id", "=", "u.id"))`.
+    /// A group with nothing in it matches no row.
+    pub fn on_any(self, group: impl FnOnce(JoinClause) -> JoinClause) -> Self {
+        self.grouped(Condition::Any, group(JoinClause::default()))
+    }
+
+    /// Every one of a group, which inside [`JoinClause::on_any`] is how
+    /// `a OR (b AND c)` is written.
+    pub fn on_all(self, group: impl FnOnce(JoinClause) -> JoinClause) -> Self {
+        self.grouped(Condition::All, group(JoinClause::default()))
+    }
+
+    fn grouped(mut self, kind: fn(Vec<Condition>) -> Condition, group: JoinClause) -> Self {
+        self.conditions = self.conditions.grouped(kind, group.conditions);
+        self
+    }
+
+    /// SQL written by hand, in brackets. See [`Raw`].
+    pub fn on_raw(mut self, raw: Raw) -> Self {
+        self.conditions = self.conditions.filter_raw(raw);
         self
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JoinKind {
+    Inner,
+    Left,
+    Right,
+}
+
 #[derive(Clone)]
 pub(crate) struct Join {
-    pub left: bool,
+    pub kind: JoinKind,
     pub table: String,
     pub clause: JoinClause,
 }
@@ -58,28 +74,20 @@ pub(crate) struct Join {
 impl Join {
     // A join with nothing to match on would pair every row with every other.
     pub fn problem(&self) -> Option<String> {
-        match self.clause.conditions.is_empty() {
+        match self.clause.conditions.list.is_empty() {
             true => Some(format!("the join of \"{}\" has no condition", self.table)),
-            false => self.clause.invalid.clone(),
+            false => self.clause.conditions.invalid.clone(),
         }
     }
 
     pub fn write(&self, dialect: Dialect, sql: &mut String, bindings: &mut Vec<Value>) -> Result<()> {
-        sql.push_str(if self.left { " LEFT JOIN " } else { " INNER JOIN " });
+        sql.push_str(match self.kind {
+            JoinKind::Inner => " INNER JOIN ",
+            JoinKind::Left => " LEFT JOIN ",
+            JoinKind::Right => " RIGHT JOIN ",
+        });
         sql.push_str(&dialect.table(&self.table)?);
-        for (index, on) in self.clause.conditions.iter().enumerate() {
-            sql.push_str(if index == 0 { " ON " } else { " AND " });
-            match on {
-                On::Columns(first, op, second) => {
-                    sql.push_str(&format!("{} {op} {}", dialect.name(first)?, dialect.name(second)?));
-                }
-                On::Value(column, op, value) => {
-                    sql.push_str(&format!("{} {op} ?", dialect.name(column)?));
-                    bindings.push(value.clone());
-                }
-            }
-        }
-        Ok(())
+        self.clause.conditions.write_clause(" ON ", dialect, sql, bindings)
     }
 }
 

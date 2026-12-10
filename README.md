@@ -134,7 +134,7 @@ Query::table("notes").order_by_desc("id").cursor(&mut db, 25, cursor).await?.rea
 
 `request.query_value("page")` reads the query string. There are also `count`, `exists`, `column`, `value`, `filter_in`, `filter_null`, `filter_between`, `insert_id` and `insert_many`. `OR` is a bracketed group, `filter_any`; see [Ranges and `OR`](docs/architecture.md#ranges-and-or).
 
-Reads can join and add up, with `join`, `left_join`, `group_by`, `having` and `Aggregate`; see [Joins, grouping and aggregates](docs/architecture.md#joins-grouping-and-aggregates).
+Reads can join and add up, with `join`, `left_join`, `right_join`, `group_by`, `having`, `having_any` and `Aggregate`; see [Joins, grouping and aggregates](docs/architecture.md#joins-grouping-and-aggregates). What the builder cannot say can be written by hand with `Raw` in `select_raw`, `filter_raw` and `having_raw`, its values still bound; see [SQL written by hand](docs/architecture.md#sql-written-by-hand).
 
 A model is a struct whose changes are tracked, so that an update writes only what changed. It needs `serde`'s two derives, a table name and an integer `id`:
 
