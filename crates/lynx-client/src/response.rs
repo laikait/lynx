@@ -23,6 +23,17 @@ impl Response {
         }
     }
 
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(crate) fn without_body(self) -> Self {
+        Self {
+            body: Bytes::new(),
+            ..self
+        }
+    }
+
     pub fn status(&self) -> StatusCode {
         self.status
     }

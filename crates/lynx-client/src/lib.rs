@@ -14,21 +14,27 @@
 //!     .json_at("id");
 //! ```
 
+mod cookies;
 mod fake;
+mod multipart;
 mod net;
+mod proxy;
 mod response;
 mod wire;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT};
+use http::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, USER_AGENT};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
 use lynx_core::{Config, Error, HookKey, Hooks, RequestContext, Result};
 use serde::Serialize;
 
+pub use cookies::CookieJar;
 pub use fake::{Fake, Recorded, Reply};
+pub use multipart::Multipart;
 pub use net::is_public;
 pub use response::Response;
 
@@ -77,6 +83,11 @@ struct Settings {
     public_only: bool,
     follow: bool,
     max_body: usize,
+    cookies: Option<CookieJar>,
+    proxy: Option<proxy::Proxy>,
+    no_proxy: Vec<String>,
+    // With a client certificate; `None` uses the shared configuration.
+    tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 /// Makes requests. Immutable: every setting returns a new client, so one
@@ -113,6 +124,10 @@ impl Client {
                 public_only: false,
                 follow: true,
                 max_body: 10 * 1024 * 1024,
+                cookies: None,
+                proxy: None,
+                no_proxy: Vec::new(),
+                tls: None,
             }),
             hooks: None,
             fake: None,
@@ -120,7 +135,8 @@ impl Client {
     }
 
     /// What `config/client.toml` says: `timeout` (seconds), `max_body` (bytes),
-    /// `user_agent`.
+    /// `user_agent`, `proxy` and `no_proxy`, and `certificate` and `key` (paths to
+    /// PEM files) for a client certificate shown to every site.
     pub fn from_config(config: &Config) -> Result<Self> {
         let mut client = Self::new();
         let timeout = config.u64("client.timeout", 30);
@@ -132,6 +148,29 @@ impl Client {
         client = client.timeout(Duration::from_secs(timeout));
         let max = config.u64("client.max_body", 10 * 1024 * 1024);
         client = client.max_body(usize::try_from(max).map_err(|_| Error::boot("client.max_body is too large"))?);
+        if let Some(proxy) = config.str("client.proxy").filter(|p| !p.is_empty()) {
+            client = client
+                .proxy(proxy)
+                .map_err(|e| Error::boot(format!("client.proxy: {e}")))?;
+        }
+        let skip = config.strings("client.no_proxy");
+        client = client.no_proxy(&skip.iter().map(String::as_str).collect::<Vec<_>>());
+        match (config.str("client.certificate"), config.str("client.key")) {
+            (None, None) => {}
+            (Some(certificate), Some(key)) => {
+                let read = |path: &str| {
+                    std::fs::read(path).map_err(|e| Error::boot(format!("client certificate: cannot read {path}: {e}")))
+                };
+                client = client
+                    .identity(&read(certificate)?, &read(key)?)
+                    .map_err(|e| Error::boot(format!("client.certificate: {e}")))?;
+            }
+            _ => {
+                return Err(Error::boot(
+                    "client.certificate and client.key go together: set both or neither",
+                ));
+            }
+        }
         if let Some(agent) = config.str("client.user_agent") {
             client = client
                 .header("user-agent", agent)
@@ -233,6 +272,42 @@ impl Client {
         self.edit(|s| s.follow = false)
     }
 
+    /// Keeps the cookies sites set, and sends them back, as a browser does. Every
+    /// client given the same jar shares them.
+    #[must_use]
+    pub fn with_cookies(&self, jar: &CookieJar) -> Self {
+        let jar = jar.clone();
+        self.edit(|s| s.cookies = Some(jar))
+    }
+
+    /// Sends requests through an HTTP proxy: `http://host:port`, or with a user
+    /// and password, percent-encoded, as `http://user:password@host:port`. HTTPS
+    /// goes through a `CONNECT` tunnel; the proxy cannot read it.
+    pub fn proxy(&self, url: &str) -> Result<Self> {
+        let proxy = proxy::Proxy::parse(url).map_err(Error::internal)?;
+        Ok(self.edit(|s| s.proxy = Some(proxy)))
+    }
+
+    /// Hosts reached without the proxy: a name, `.example.com` for it and all
+    /// under it, or `*` for every host.
+    #[must_use]
+    pub fn no_proxy(&self, hosts: &[&str]) -> Self {
+        let hosts = hosts
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        self.edit(|s| s.no_proxy = hosts)
+    }
+
+    /// Shows a client certificate to every HTTPS site: a chain of PEM certificates,
+    /// the client's first, and its PEM private key. For a service that knows its
+    /// callers by their certificates (mutual TLS).
+    pub fn identity(&self, certificates: &[u8], key: &[u8]) -> Result<Self> {
+        let tls = wire::tls_with_identity(certificates, key).map_err(Error::internal)?;
+        Ok(self.edit(|s| s.tls = Some(tls)))
+    }
+
     /// The most of an answer that is read, in bytes.
     #[must_use]
     pub fn max_body(&self, bytes: usize) -> Self {
@@ -276,19 +351,20 @@ impl Client {
         }
     }
 
-    async fn run(&self, request: Prepared) -> Result<Response> {
+    async fn run(&self, request: Prepared, save_to: Option<&Path>) -> Result<Response> {
         let host = wire::host_of(&request.uri);
         let label = format!("{} {host}", request.method);
         let mut attempt = 0;
         loop {
             let started = Instant::now();
-            let outcome = match tokio::time::timeout(self.settings.timeout, self.follow(request.clone_parts())).await {
-                Ok(outcome) => outcome,
-                Err(_) => Err(Failure::Network(format!(
-                    "{host} did not answer within {} seconds",
-                    self.settings.timeout.as_secs_f64()
-                ))),
-            };
+            let outcome =
+                match tokio::time::timeout(self.settings.timeout, self.follow(request.clone_parts(), save_to)).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(Failure::Network(format!(
+                        "{host} did not answer within {} seconds",
+                        self.settings.timeout.as_secs_f64()
+                    ))),
+                };
             if let Some(hooks) = &self.hooks {
                 let sent = ClientSent {
                     method: request.method.to_string(),
@@ -332,12 +408,64 @@ impl Client {
     }
 
     /// One try, with redirects.
-    async fn follow(&self, mut request: Prepared) -> std::result::Result<Response, Failure> {
+    async fn follow(&self, mut request: Prepared, save_to: Option<&Path>) -> std::result::Result<Response, Failure> {
+        let settings = &self.settings;
+        // What the caller put in the request, kept apart from what the jar adds.
+        let mut own_cookie = request.headers.remove(COOKIE);
         for hop in 0.. {
+            let mut sent = request.clone_parts();
+            let from_jar = settings.cookies.as_ref().and_then(|jar| jar.header_for(&request.uri));
+            match (&own_cookie, from_jar) {
+                (Some(own), Some(jar)) => {
+                    let both = format!("{}; {}", own.to_str().unwrap_or(""), jar.to_str().unwrap_or(""));
+                    if let Ok(mut value) = HeaderValue::from_str(&both) {
+                        value.set_sensitive(true);
+                        sent.headers.insert(COOKIE, value);
+                    }
+                }
+                (Some(own), None) => {
+                    sent.headers.insert(COOKIE, own.clone());
+                }
+                (None, Some(jar)) => {
+                    sent.headers.insert(COOKIE, jar);
+                }
+                (None, None) => {}
+            }
             let response = match &self.fake {
-                Some(fake) => fake.respond(&request)?,
-                None => wire::exchange(&request, self.settings.public_only, self.settings.max_body).await?,
+                Some(fake) => {
+                    let response = fake.respond(&sent)?;
+                    match save_to.filter(|_| response.successful()) {
+                        Some(path) => {
+                            if response.bytes().len() > settings.max_body {
+                                return Err(Failure::Refused(format!(
+                                    "{} sent more than {} bytes",
+                                    response.host(),
+                                    settings.max_body
+                                )));
+                            }
+                            let mut file = wire::Partial::create(path).await?;
+                            file.write(response.bytes()).await?;
+                            file.finish().await?;
+                            response.without_body()
+                        }
+                        None => response,
+                    }
+                }
+                None => {
+                    let wire = wire::Wire {
+                        public_only: settings.public_only,
+                        max_body: settings.max_body,
+                        proxy: settings.proxy.as_ref(),
+                        no_proxy: &settings.no_proxy,
+                        tls: settings.tls.as_ref(),
+                        save_to,
+                    };
+                    wire::exchange(&sent, &wire).await?
+                }
             };
+            if let Some(jar) = &settings.cookies {
+                jar.store(&request.uri, response.headers());
+            }
             let status = response.status().as_u16();
             let location = response.header("location").map(str::to_owned);
             let Some(location) = location.filter(|_| matches!(status, 301 | 302 | 303 | 307 | 308)) else {
@@ -365,8 +493,10 @@ impl Client {
                     ));
                 }
                 // Credentials go in headers with names of the caller's choosing; only
-                // what is about content is taken along.
+                // what is about content is taken along. The jar's cookies are
+                // chosen again for the new address.
                 request.headers.retain(|name, _| PORTABLE.contains(name));
+                own_cookie = None;
             }
             request.uri = next;
         }
@@ -394,7 +524,7 @@ pub struct Pending {
     query: Vec<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
-    content_type: Option<&'static str>,
+    content_type: Option<HeaderValue>,
     failed: Option<Error>,
 }
 
@@ -425,7 +555,7 @@ impl Pending {
         match serde_json::to_vec(value) {
             Ok(body) => {
                 self.body = Bytes::from(body);
-                self.content_type = Some("application/json");
+                self.content_type = Some(HeaderValue::from_static("application/json"));
             }
             Err(e) => {
                 self.failed = self
@@ -443,18 +573,47 @@ impl Pending {
             encoded.append_pair(key.as_ref(), value.as_ref());
         }
         self.body = Bytes::from(encoded.finish());
-        self.content_type = Some("application/x-www-form-urlencoded");
+        self.content_type = Some(HeaderValue::from_static("application/x-www-form-urlencoded"));
         self
     }
 
     /// The body as it is, with the content type if it has one.
     pub fn body(mut self, body: impl Into<Bytes>, content_type: Option<&'static str>) -> Self {
         self.body = body.into();
-        self.content_type = content_type;
+        self.content_type = content_type.map(HeaderValue::from_static);
+        self
+    }
+
+    /// The body as `multipart/form-data`: fields and files.
+    pub fn multipart(mut self, form: Multipart) -> Self {
+        match form.encode() {
+            Ok((content_type, body)) => match HeaderValue::from_str(&content_type) {
+                Ok(value) => {
+                    self.body = body;
+                    self.content_type = Some(value);
+                }
+                Err(e) => self.failed = self.failed.or(Some(Error::internal(e))),
+            },
+            Err(e) => self.failed = self.failed.or(Some(e)),
+        }
         self
     }
 
     pub async fn send(self) -> Result<Response> {
+        self.go(None).await
+    }
+
+    /// Sends it and writes a successful answer's body to a file as it arrives,
+    /// instead of keeping it in memory: for a download. The file is written
+    /// beside `path` and put in place only when it is whole, so an answer cut
+    /// short leaves what was there. The answer that comes back has no body; one
+    /// that is not a success keeps its body, and the file is not touched. The
+    /// client's `max_body` still applies: raise it for a large file.
+    pub async fn save_to(self, path: impl AsRef<Path>) -> Result<Response> {
+        self.go(Some(path.as_ref())).await
+    }
+
+    async fn go(self, save_to: Option<&Path>) -> Result<Response> {
         if let Some(e) = self.failed {
             return Err(e);
         }
@@ -463,7 +622,7 @@ impl Pending {
             .map_err(|why| Error::internal(format!("{} request: {why}", self.method)))?;
         let mut headers = settings.headers.clone();
         if let Some(content_type) = self.content_type {
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert(CONTENT_TYPE, content_type);
         }
         headers.extend(self.headers);
         let request = Prepared {
@@ -472,7 +631,7 @@ impl Pending {
             headers,
             body: self.body,
         };
-        self.client.run(request).await
+        self.client.run(request, save_to).await
     }
 }
 

@@ -13,7 +13,9 @@ pub use lynx_auth::{
     Identity, Passwords, TokenProvider, UserProvider, generate_token, token_fingerprint, totp,
 };
 pub use lynx_cache::{Cache, CacheSettings, DatabaseStore, Lock, MemoryStore, NullStore, Store};
-pub use lynx_client::{Client, ClientSent, Fake, HTTP_SENT, Pending, Recorded, Reply, Response as ClientResponse};
+pub use lynx_client::{
+    Client, ClientSent, CookieJar, Fake, HTTP_SENT, Multipart, Pending, Recorded, Reply, Response as ClientResponse,
+};
 pub use lynx_console::{Command, Input};
 pub use lynx_core::{
     BoxFuture, Cipher, Config, CorrelationId, Error, Filters, HookKey, Hooks, Inject, Invalid, RequestContext, Result,

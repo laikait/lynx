@@ -568,3 +568,293 @@ async fn a_real_https_server_is_trusted_and_a_wrong_host_is_not() {
         .to_string();
     assert!(error.contains("TLS handshake"), "{error}");
 }
+
+#[tokio::test]
+async fn a_multipart_body_has_its_fields_and_files_and_a_fresh_boundary() {
+    let (base, seen) = serve(|_, _, _| answer("204 No Content", &[], "")).await;
+    let form = Multipart::new().text("title", "Report").file(
+        "upload",
+        "a \"b\"\r\n.txt",
+        "text/plain",
+        "line one\r\nline two",
+    );
+    Client::new()
+        .post(&format!("{base}/upload"))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    let (head, body) = seen.lock().unwrap()[0].clone();
+    let lower = head.to_lowercase();
+    let boundary = lower
+        .lines()
+        .find_map(|l| l.strip_prefix("content-type: multipart/form-data; boundary="))
+        .expect("a multipart content type")
+        .to_owned();
+    assert!(boundary.starts_with("lynx-") && boundary.len() > 20, "{boundary}");
+    assert_eq!(
+        body,
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nReport\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"a %22b%22%0D%0A.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\nline one\r\nline two\r\n--{boundary}--\r\n"
+        )
+    );
+    let bad = Multipart::new().file("f", "x", "text/plain\r\nX-Evil: 1", "");
+    assert!(
+        Client::new()
+            .post(&format!("{base}/upload"))
+            .multipart(bad)
+            .send()
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_jar_keeps_cookies_as_a_browser_does() {
+    let (base, seen) = serve(|number, head, _| {
+        let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+        match path.as_str() {
+            "/login" => answer(
+                "200 OK",
+                &[
+                    ("set-cookie", "session=abc; Path=/; HttpOnly"),
+                    ("set-cookie", "narrow=1; Path=/admin"),
+                    ("set-cookie", "theirs=1; Domain=other.example"),
+                    ("set-cookie", "tls=1; Secure"),
+                    ("set-cookie", "short=1; Max-Age=60"),
+                    ("set-cookie", "past=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT"),
+                ],
+                "",
+            ),
+            "/logout" => answer("200 OK", &[("set-cookie", "session=; Max-Age=0; Path=/")], ""),
+            "/hop" => answer(
+                "302 Found",
+                &[("location", "/landed"), ("set-cookie", "hop=1; Path=/")],
+                "",
+            ),
+            _ => answer("200 OK", &[], &number.to_string()),
+        }
+    })
+    .await;
+    let jar = CookieJar::new();
+    let client = Client::new().with_cookies(&jar);
+    client.post(&format!("{base}/login")).send().await.unwrap();
+    assert_eq!(jar.get(&format!("{base}/"), "session").as_deref(), Some("abc"));
+    // Not for another site, not over HTTPS only from plain HTTP, not already over.
+    assert_eq!(jar.len(), 3, "session, narrow and short");
+
+    client
+        .get(&format!("{base}/admin/x"))
+        .header("cookie", "mine=2")
+        .send()
+        .await
+        .unwrap();
+    client.get(&format!("{base}/page")).send().await.unwrap();
+    client.get(&format!("{base}/hop")).send().await.unwrap();
+    client.get(&format!("{base}/logout")).send().await.unwrap();
+    client.get(&format!("{base}/after")).send().await.unwrap();
+
+    let seen_heads = heads(&seen);
+    let cookie = |head: &str| head.lines().find_map(|l| l.strip_prefix("cookie: ")).map(str::to_owned);
+    assert_eq!(cookie(&seen_heads[0]), None);
+    // Its own first, then the jar's, the longer path before the shorter.
+    let admin = cookie(&seen_heads[1]).unwrap();
+    assert!(admin.starts_with("mine=2; narrow=1; "), "{admin}");
+    assert!(admin.contains("session=abc") && admin.contains("short=1"), "{admin}");
+    let page = cookie(&seen_heads[2]).unwrap();
+    assert!(!page.contains("narrow") && page.contains("session=abc"), "{page}");
+    // A cookie set by a redirect goes with the request that follows it.
+    assert!(cookie(&seen_heads[4]).unwrap().contains("hop=1"), "{}", seen_heads[4]);
+    // Deleted by the site.
+    assert!(
+        !cookie(&seen_heads[6]).unwrap().contains("session"),
+        "{}",
+        seen_heads[6]
+    );
+
+    // Another host gets none of them.
+    let other = base.replace("127.0.0.1", "localhost");
+    client.get(&format!("{other}/elsewhere")).send().await.unwrap();
+    assert_eq!(cookie(heads(&seen).last().unwrap()), None);
+    jar.clear();
+    assert!(jar.is_empty());
+}
+
+#[test]
+fn the_dates_of_cookies_are_read() {
+    use crate::cookies::http_date;
+    assert_eq!(http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+    assert_eq!(http_date("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1_445_412_480));
+    assert_eq!(http_date("Tue, 29 Feb 2028 12:00:00 GMT"), Some(1_835_438_400));
+    for bad in [
+        "",
+        "yesterday",
+        "Wed, 21 Oct 2015 07:28:00 PST",
+        "Wed, 32 Oct 2015 07:28:00 GMT",
+    ] {
+        assert_eq!(http_date(bad), None, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn plain_http_goes_to_the_proxy_whole_with_its_credentials() {
+    let (proxy, seen) = serve(|_, _, _| answer("200 OK", &[], "via proxy")).await;
+    let address = proxy.trim_start_matches("http://");
+    let client = Client::new()
+        .proxy(&format!("http://us%40er:p%3Ass@{address}"))
+        .unwrap();
+    let response = client.get("http://203.0.113.9:8080/a?b=1").send().await.unwrap();
+    assert_eq!(response.text(), "via proxy");
+    let head = heads(&seen).remove(0);
+    assert!(head.starts_with("get http://203.0.113.9:8080/a?b=1 http/1.1"), "{head}");
+    assert!(head.contains("host: 203.0.113.9:8080"), "{head}");
+    // "us@er:p:ss", in base 64.
+    assert!(head.contains("proxy-authorization: basic dxnazxi6cdpzcw=="), "{head}");
+
+    // A host it is told to skip is reached directly, and the proxy never hears of it.
+    let (direct, _) = serve(|_, _, _| answer("200 OK", &[], "direct")).await;
+    let skipping = client.no_proxy(&["127.0.0.1"]);
+    assert_eq!(
+        skipping.get(&format!("{direct}/")).send().await.unwrap().text(),
+        "direct"
+    );
+    assert_eq!(heads(&seen).len(), 1);
+}
+
+#[tokio::test]
+async fn https_asks_the_proxy_for_a_tunnel_and_a_refusal_is_reported() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let asked = Arc::new(Mutex::new(String::new()));
+    let log = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).await.unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            *log.lock().unwrap() = String::from_utf8_lossy(&head).into_owned();
+            let _ = stream
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    let client = Client::new().proxy(&format!("http://{address}")).unwrap();
+    let failed = client
+        .get("https://example.test/secret?key=1")
+        .send()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(failed.contains("wants credentials"), "{failed}");
+    assert!(!failed.contains("secret") && !failed.contains("key=1"), "{failed}");
+    let head = asked.lock().unwrap().clone();
+    assert!(
+        head.starts_with("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n"),
+        "{head}"
+    );
+    assert!(!head.contains("secret"), "the path stays inside the tunnel: {head}");
+}
+
+#[test]
+fn proxies_are_http_addresses() {
+    for bad in [
+        "https://proxy:3128",
+        "socks5://proxy:1080",
+        "proxy:3128",
+        "http://proxy:port",
+        "http://proxy/path",
+        "http://",
+    ] {
+        assert!(Client::new().proxy(bad).is_err(), "{bad}");
+    }
+    assert!(Client::new().proxy("http://proxy.internal:3128/").is_ok());
+    assert!(Client::new().proxy("http://[::1]:3128").is_ok());
+    assert!(crate::proxy::applies("api.example.com", &[]));
+    let skip = [".example.com".to_owned(), "localhost".to_owned()];
+    assert!(!crate::proxy::applies("api.example.com", &skip));
+    assert!(!crate::proxy::applies("example.com", &skip));
+    assert!(!crate::proxy::applies("LOCALHOST", &skip));
+    assert!(crate::proxy::applies("example.org", &skip));
+    assert!(!crate::proxy::applies("anything", &["*".to_owned()]));
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("lynx-client-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn a_download_is_written_to_a_file_and_put_in_place_only_when_whole() {
+    let (base, _) = serve(|_, head, _| {
+        let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+        match path.as_str() {
+            "/file" => answer("200 OK", &[], "the whole file"),
+            "/missing" => answer("404 Not Found", &[], "no such file"),
+            _ => answer("200 OK", &[], &"x".repeat(5000)),
+        }
+    })
+    .await;
+    let dir = scratch("download");
+    let path = dir.join("saved.txt");
+    let client = Client::new();
+    let response = client.get(&format!("{base}/file")).save_to(&path).await.unwrap();
+    assert!(response.successful() && response.bytes().is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "the whole file");
+
+    // Not a success: the answer keeps its body and the file is left alone.
+    let response = client.get(&format!("{base}/missing")).save_to(&path).await.unwrap();
+    assert_eq!(
+        (response.status().as_u16(), response.text().as_str()),
+        (404, "no such file")
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "the whole file");
+
+    // Too large: refused, and what was there stays, with nothing half-written beside it.
+    let failed = client.max_body(1000).get(&format!("{base}/large")).save_to(&path).await;
+    assert!(failed.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "the whole file");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+    // A fake writes the file too.
+    let fake = Fake::new().reply("https://files.example.com/", Reply::new(200).body("faked"));
+    client
+        .faked(&fake)
+        .get("https://files.example.com/a")
+        .save_to(&path)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "faked");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_client_certificate_must_be_pem_with_its_key() {
+    let failed = Client::new()
+        .identity(b"not pem", b"not pem")
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(failed.contains("certificate"), "{failed}");
+    let one = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    assert!(Client::new().identity(one, b"").is_err());
+
+    let mut config = Config::default();
+    config.set("client.certificate", "/nowhere/cert.pem");
+    let failed = Client::from_config(&config).err().unwrap().to_string();
+    assert!(failed.contains("go together"), "{failed}");
+    config.set("client.key", "/nowhere/key.pem");
+    let failed = Client::from_config(&config).err().unwrap().to_string();
+    assert!(failed.contains("cannot read"), "{failed}");
+
+    let mut config = Config::default();
+    config.set("client.proxy", "socks5://proxy:1080");
+    assert!(Client::from_config(&config).is_err());
+    config.set("client.proxy", "http://proxy:3128");
+    config.set("client.no_proxy", json!(["localhost"]));
+    assert!(Client::from_config(&config).is_ok());
+}

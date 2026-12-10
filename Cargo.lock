@@ -1239,13 +1239,16 @@ dependencies = [
 name = "lynx-client"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "form_urlencoded",
+ "getrandom 0.3.4",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "lynx-core",
+ "percent-encoding",
  "rustls",
  "rustls-native-certs",
  "serde",

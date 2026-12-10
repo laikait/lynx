@@ -895,22 +895,27 @@ let charge = client
     .json_at("data.id");   // or .json::<T>(), .text(), .status(), .header("..")
 ```
 
-`get`, `head`, `post`, `put`, `patch` and `delete` start a request; `.query(&[..])`, `.header(..)`, `.json(&v)`, `.form(&[..])` and `.body(bytes, content_type)` fill it in. `base_url`, `header`, `bearer`, `timeout`, `retry`, `retry_delay`, `retry_always`, `public_only`, `no_redirects` and `max_body` are set on the client. `config/client.toml` gives the defaults: `timeout` (30 seconds), `max_body` (10 MiB) and `user_agent`.
+`get`, `head`, `post`, `put`, `patch` and `delete` start a request; `.query(&[..])`, `.header(..)`, `.json(&v)`, `.form(&[..])`, `.multipart(form)` and `.body(bytes, content_type)` fill it in, and `.send()` or `.save_to(path)` sends it. `base_url`, `header`, `bearer`, `timeout`, `retry`, `retry_delay`, `retry_always`, `public_only`, `no_redirects`, `max_body`, `with_cookies`, `proxy`, `no_proxy` and `identity` are set on the client. `config/client.toml` gives the defaults: `timeout` (30 seconds), `max_body` (10 MiB), `user_agent`, `proxy`, `no_proxy`, and `certificate` and `key`.
 
 - **Retries** are for failures that may pass: no connection, a timeout, a 429 or a 5xx. Only GET, HEAD, PUT, DELETE and OPTIONS are retried, unless `retry_always()` says repeating is harmless: a POST that timed out may have charged the card. The wait doubles from `retry_delay` (100 ms); a `Retry-After` in seconds is obeyed, up to a minute.
 - **Redirects** are followed here, up to five. A 301, 302 or 303 turns the request into a GET without its body; a 307 or 308 keeps both. A redirect to another origin takes only `Accept`, `Accept-Encoding`, `Accept-Language` and `User-Agent` along, so credentials stay behind, and is refused if there is a body to send. A `Location` that is not http or https is refused.
 - **`public_only()`** is for a URL somebody else supplied: a webhook address, an avatar to fetch. The host is resolved, the request is refused if any address is this machine, a private network, link-local (cloud metadata), carrier-grade NAT or otherwise reserved, including an IPv4 address wrapped in IPv6, NAT64 or 6to4, and the connection goes to the very address that was checked, so a second lookup cannot answer differently. Every redirect is checked again. A URL with a user in it (`http://good@evil/`) is refused always: put credentials in a header.
 - **TLS** uses rustls with the operating system's certificate authorities. On Linux that is the `ca-certificates` package; a fresh Windows machine can lack a rarely used root until Windows fetches it.
 - **Errors** say the method, the host and why, and never the path, the query or the body, which hold keys. Each try is announced on the `HTTP_SENT` hook with the method, host, status, milliseconds and attempt, and nothing else.
+- **Multipart.** `Multipart::new().text("title", "Report").file("upload", "report.pdf", "application/pdf", bytes)` is a form with files, as a browser sends one. The boundary is random and checked against the content; a quote or a line break in a name or file name is escaped as browsers do, and a line break in a media type is an error.
+- **Cookies.** `client.with_cookies(&jar)` keeps what sites set in a `CookieJar`, as a browser does, and sends it back: per host, or per domain with `Domain=`, which must be the host or above it and have a dot in it (there is no list of public suffixes, so `Domain=co.uk` is still taken); per path; `Secure` ones only over HTTPS, and never set from plain HTTP; until `Max-Age` or `Expires` (the one date form sites are told to send), and dropped when a site sets one that is over. Cookies set by a redirect go with the request that follows it, and a redirect to another host gets that host's. A `Cookie` header the caller sets is sent first, and is left behind on a redirect to another origin. At most 300 cookies of 4 KiB each. Every client given the same jar shares it; the jar is in memory.
+- **Proxies.** `client.proxy("http://user:password@proxy:3128")` (percent-encoded) sends requests through an HTTP proxy: plain HTTP is sent to it whole, with `Proxy-Authorization`; HTTPS goes through a `CONNECT` tunnel, which the proxy cannot read, and the path never leaves it. `no_proxy(&["localhost", ".internal.example"])` lists hosts reached directly (`*` for all). With `public_only()` the host is still resolved and checked here and the proxy is sent to that very address, so a proxy cannot be used to reach a private network; otherwise the proxy finds the host. An HTTPS proxy, SOCKS and proxies from the environment (`HTTPS_PROXY`) are not built.
+- **Client certificates.** `client.identity(chain_pem, key_pem)` shows a certificate to every HTTPS site, for a service that knows its callers by one (mutual TLS); `certificate` and `key` in `config/client.toml` name PEM files, read at boot. The site is still checked against the system's authorities.
+- **Downloads.** `.save_to(path)` writes a successful answer's body to `path` as it arrives, instead of keeping it in memory. It is written beside it as `<name>.part` and put in place only when whole, so an answer cut short, or one over `max_body` (raise it for a large file), leaves what was there. An answer that is not a success keeps its body and the file is not touched. With retries, each try starts the file again.
 - **`Fake`** answers from a list instead of the network, for tests: `client.faked(&Fake::new().reply("POST https://api.example.com/charges", Reply::new(201).json(&..)))`, then `fake.requests()`. A request no route matches fails.
 
 Differences from LPHP:
 
-- One connection per request: no pooling and no HTTP/2. The cost is a handshake; the gain is that the address checked is the address used.
-- The answer is read whole, up to `max_body`; no streaming to a file. Compressed answers are not asked for.
+- One connection per request: no pooling and no HTTP/2. The cost is a handshake; the gain is that the address checked is the address used. This is a choice, not a gap.
+- An answer is read whole, up to `max_body`, or written to a file; there is no body to read piece by piece in code. Compressed answers are not asked for.
 - No `http.client.request` filter; the request is built by the code that sends it.
 - A `Retry-After` as a date is ignored; only seconds are read.
-- Not built: cookies kept between requests, proxies, client certificates, multipart bodies, a body read as a stream.
+- LPHP has none of cookies kept between requests, proxies, client certificates, multipart bodies or downloads to a file.
 
 ### Webhooks
 
@@ -1183,7 +1188,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Mail | `sendmail`, transports for provider APIs, inline images |
-| HTTP client | Pooling, HTTP/2, streamed bodies, cookies, proxies, client certificates, multipart; a log of webhook attempts |
+| HTTP client | Pooling and HTTP/2 (left out on purpose), a body read piece by piece in code, HTTPS and SOCKS proxies; a log of webhook attempts |
 | Queue | `file` and `memory` stores; a memory limit on systems other than Linux |
 | Scheduler | `file` and `redis` lock stores |
 | Storage | An S3 driver, streaming a file in or out, signed temporary URLs (a disk's own; routes have `SignedUrls`), `storage:*` commands, serving a disk |
