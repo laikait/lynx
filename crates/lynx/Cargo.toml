@@ -44,6 +44,7 @@ lynx-notifications.workspace = true
 lynx-icons.workspace = true
 lynx-system.workspace = true
 lynx-update.workspace = true
+lynx-social.workspace = true
 serde.workspace = true
 jiff.workspace = true
 serde_json.workspace = true

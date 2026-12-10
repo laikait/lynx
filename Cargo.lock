@@ -44,6 +44,7 @@ dependencies = [
  "module-shared",
  "module-transfers",
  "module-workspaces",
+ "ring",
  "serde",
  "serde_json",
  "tokio",
@@ -1170,6 +1171,7 @@ dependencies = [
  "lynx-schema",
  "lynx-security",
  "lynx-session",
+ "lynx-social",
  "lynx-storage",
  "lynx-system",
  "lynx-template",
@@ -1572,6 +1574,25 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "lynx-social"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "form_urlencoded",
+ "getrandom 0.3.4",
+ "lynx-cache",
+ "lynx-client",
+ "lynx-core",
+ "lynx-http",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "tokio",
 ]
 

@@ -10,5 +10,7 @@
 <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
 <button>Log in</button>
 </form>
+{% for provider in providers %}<p><a href="{{ provider.url }}">Log in with {{ provider.label }}</a></p>
+{% endfor %}
 {% if can_reset %}<p><a href="{{ url("password.forgot") }}">Forgot your password?</a></p>{% endif %}
 {% endblock %}

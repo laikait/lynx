@@ -61,6 +61,9 @@ pub use lynx_security::{
     generate_key,
 };
 pub use lynx_session::{Session, Sessions};
+pub use lynx_social::{
+    Arrived as SocialArrived, Facebook, GitHub, Oidc, OidcSettings, Provider as SocialProvider, Social, SocialUser,
+};
 pub use lynx_storage::{Disk, Driver, LocalDriver, MAX_LISTED, MemoryDriver, Storage};
 /// Commands, processes, the crontab, systemd units and services, the machine.
 pub use lynx_system as system;

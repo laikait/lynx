@@ -42,6 +42,7 @@ lynx-schedule = { path = "crates/lynx-schedule" }
 lynx-notifications = { path = "crates/lynx-notifications" }
 lynx-system = { path = "crates/lynx-system" }
 lynx-update = { path = "crates/lynx-update" }
+lynx-social = { path = "crates/lynx-social" }
 lynx-icons = { path = "crates/lynx-icons", default-features = false }
 
 argon2 = "0.6"

@@ -129,6 +129,23 @@ impl Fake {
         self
     }
 
+    /// [`Fake::reply`] for a route that already has replies: they are dropped, and
+    /// this is the only one, given from now on. For a test whose answer to the next
+    /// request depends on what an earlier one said.
+    #[must_use]
+    pub fn replace(self, route: &str, reply: Reply) -> Self {
+        let (method, prefix) = match route.split_once(' ') {
+            Some((m, rest)) if m.bytes().all(|b| b.is_ascii_uppercase()) => {
+                (Method::from_bytes(m.as_bytes()).ok(), rest)
+            }
+            _ => (None, route),
+        };
+        self.state()
+            .routes
+            .retain(|r| !(r.method == method && r.prefix == prefix));
+        self.reply(route, reply)
+    }
+
     /// Every request made so far, oldest first.
     pub fn requests(&self) -> Vec<Recorded> {
         self.state().sent.clone()

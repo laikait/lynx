@@ -1,0 +1,24 @@
+[package]
+name = "lynx-social"
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lynx-core.workspace = true
+lynx-http.workspace = true
+lynx-client.workspace = true
+lynx-cache.workspace = true
+base64.workspace = true
+form_urlencoded.workspace = true
+getrandom.workspace = true
+ring = { version = "0.17", default-features = false, features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

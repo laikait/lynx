@@ -8,6 +8,7 @@
 mod reset;
 mod role_pages;
 mod roles;
+mod social;
 mod token_pages;
 mod tokens;
 mod two_factor;
@@ -19,14 +20,16 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lynx::{
-    Account, Auth, Authorizer, BoxFuture, Config, Connections, Database, ERROR_RESPONSE, Encrypter, Error, Field,
-    Identity, Input, Limit, Mailer, ModuleContext, PageRequest, Passwords, Query, Queue, RateLimiter, Request,
-    RequestContext, Response, Result, Schema, Sessions, StatusCode, Urls, UserProvider, Value, Views, header,
+    Account, Auth, Authorizer, BoxFuture, Cache, Client, Config, Connections, Database, ERROR_RESPONSE, Encrypter,
+    Error, Field, Filters, Identity, Input, Limit, Mailer, ModuleContext, PageRequest, Passwords, Query, Queue,
+    RateLimiter, Request, RequestContext, Response, Result, Schema, Sessions, Social, StatusCode, Urls, UserProvider,
+    Value, Views, header,
 };
 use serde::{Deserialize, Serialize};
 
 pub use reset::PasswordReset;
 pub use roles::StoredRole;
+pub use social::{SOCIAL_ACCOUNT, SocialDecision, SocialSignIn};
 pub use tokens::ListedToken;
 pub use two_factor::{Enrolment, TwoFactor};
 pub use verification::{EmailVerification, PendingEmail};
@@ -441,6 +444,24 @@ pub fn module(m: &mut ModuleContext) {
                 b.get::<Config>()?.u64("Accounts.verification_minutes", 1440),
             ))
         });
+        // Read here and at boot, so that a mistake in config/auth.toml stops it.
+        s.singleton(|b| {
+            let config = b.get::<Config>()?;
+            Social::from_config(
+                &config,
+                &*b.get::<Client>()?,
+                Some(b.get::<Cache>()?),
+                b.get::<Encrypter>()?,
+            )
+        });
+        s.singleton(|b| {
+            Ok(SocialSignIn::new(
+                b.get::<Social>()?,
+                b.get::<Accounts>()?,
+                b.get::<Filters>()?,
+                b.get::<Urls>()?,
+            ))
+        });
         s.singleton(|b| {
             let issuer = b.get::<Config>()?.str("Accounts.issuer").unwrap_or("LYNX").to_owned();
             Ok(TwoFactor::new(
@@ -451,6 +472,7 @@ pub fn module(m: &mut ModuleContext) {
             ))
         });
     });
+    m.on_boot(|services| services.get::<Social>().map(drop));
     m.user_provider::<Accounts>();
     m.token_provider::<Accounts>();
     m.job(|job: reset::ResetMail, reset: Arc<PasswordReset>| async move { reset.send(&job.email).await.map(drop) });
@@ -482,6 +504,12 @@ pub fn module(m: &mut ModuleContext) {
         r.post(LOGIN_PATH, log_in);
         r.get("/login/code", two_factor::code_form).name("login.code");
         r.post("/login/code", two_factor::code).rate_limit("15/1m");
+        r.get("/auth/{provider}", social::redirect)
+            .name("social.redirect")
+            .rate_limit("30/1m");
+        r.get("/auth/{provider}/callback", social::callback)
+            .name("social.callback")
+            .rate_limit("30/1m");
         r.post("/logout", log_out).name("logout");
         r.get("/account", home).name("account").auth();
         r.post("/account/password", change_own_password)
@@ -631,10 +659,17 @@ async fn form(
     views: Arc<Views>,
     sessions: Arc<Sessions>,
     reset: Arc<PasswordReset>,
+    signin: Arc<SocialSignIn>,
+    urls: Arc<Urls>,
 ) -> Result<Response> {
     let status = sessions.open(&request.ctx).await?.get::<String>("status");
     let next = request.query_value("next").filter(|n| is_local(n));
-    let data = serde_json::json!({ "status": status, "next": next, "can_reset": reset.available() });
+    let data = serde_json::json!({
+        "status": status,
+        "next": next,
+        "can_reset": reset.available(),
+        "providers": signin.links(next.as_deref(), &urls)?,
+    });
     let page = views.render(&request.ctx, "@Accounts/login", data).await?;
     Ok(Response::html(page))
 }
