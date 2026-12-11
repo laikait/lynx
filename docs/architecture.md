@@ -799,7 +799,10 @@ let found = Query::table("users")
 - `select_raw`, `filter_raw` (also in a `filter_any` group), `having_raw` and a join's `on_raw` write the SQL as it is, the conditions in brackets so an `OR` inside stays inside. Values go in with `.bind(..)`, one for each `?` in order, and are bound like any other.
 - The SQL is a `&'static str`: a literal in the code, so that text from a request cannot be passed as SQL by mistake. LPHP's `RawExpression` takes any string. Names in it are not quoted or checked, so write them as the database reads them (on SQLite a mistyped name in double quotes is text, not an error).
 - A raw condition counts as a condition for `update` and `delete`, so `filter_raw(Raw::new("1 = 1"))` lets one touch every row. A raw column is refused there.
-- A raw column comes after the named columns and before the aggregates. Raw values in `insert` and `update`, and a raw `order_by`, are not built: use a raw statement.
+- A raw column comes after the named columns and before the aggregates. A raw `order_by` is not built: use a raw statement.
+- **Values worked out by the database.** `set_raw(column, raw)` has the next `insert`, `insert_id`, `insert_many`, `upsert`, `insert_missing` or `update` set that column to the SQL, in brackets, after the values it is given: `.set_raw("count", Raw::new("count - ?").bind(2)).update(&mut tx, vec![])` takes 2 off in the same statement, so two at once cannot lose one. In an insert it is written once per row, its values bound again each time. An `upsert` may name the column in what it updates.
+  - **Refused:** a column given a value and set by hand, or set by hand twice; an update with nothing to set; and `set_raw` on a read or a `delete`.
+  - **Differences.** LPHP takes a `RawExpression` in place of a value in the row. In LYNX a row holds only `Value`s, so the hand-written SQL goes on the query. Models do not take it.
 
 ### Ranges and `OR`
 
@@ -1250,7 +1253,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Area | Missing |
 |---|---|
 | Security | The `auth.social_user` hook. **Not reviewed; not ready for production.** |
-| Database | SQL Server; raw values in `insert` and `update`; on SQLite, rebuilding a table that is pointed at with an `on_delete`, and adding or dropping a foreign key by rebuilding |
+| Database | SQL Server; on SQLite, rebuilding a table that is pointed at with an `on_delete`, and adding or dropping a foreign key by rebuilding |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |

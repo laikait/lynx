@@ -51,6 +51,8 @@ pub struct Query {
     columns: Vec<String>,
     // Written as they are, after the columns.
     raw_columns: Vec<Raw>,
+    // Columns an insert or update sets to SQL written by hand.
+    sets: Vec<(String, Raw)>,
     // Selected after the columns, each under its name.
     aggregates: Vec<(Aggregate, String)>,
     joins: Vec<Join>,
@@ -74,6 +76,7 @@ impl Query {
             table: table.to_owned(),
             columns: Vec::new(),
             raw_columns: Vec::new(),
+            sets: Vec::new(),
             aggregates: Vec::new(),
             joins: Vec::new(),
             conditions: Conditions::default(),
@@ -101,6 +104,23 @@ impl Query {
     /// [`Query::select`] only what is written by hand is read. See [`Raw`].
     pub fn select_raw(mut self, raw: Raw) -> Self {
         self.raw_columns.push(raw);
+        self
+    }
+
+    /// Has the next `insert`, `insert_many`, `upsert` or `update` set
+    /// `column` to SQL written by hand, after the values it is given:
+    ///
+    /// ```ignore
+    /// Query::table("stock")
+    ///     .filter("id", "=", id)
+    ///     .set_raw("count", Raw::new("count - ?").bind(2))
+    ///     .update(&mut tx, vec![("checked_at", now.into())])
+    /// ```
+    ///
+    /// The SQL goes in brackets, once in every row inserted. A column given
+    /// a value too is refused, and so is a read or delete with one. See [`Raw`].
+    pub fn set_raw(mut self, column: &str, raw: Raw) -> Self {
+        self.sets.push((column.to_owned(), raw));
         self
     }
 
@@ -386,6 +406,7 @@ impl Query {
 
     // FROM, the joins, WHERE, GROUP BY and HAVING.
     fn write_body(&self, dialect: Dialect, sql: &mut String, bindings: &mut Vec<Value>) -> Result<()> {
+        self.reads_only()?;
         sql.push_str(&format!(" FROM {}", dialect.table(&self.table)?));
         for join in &self.joins {
             join.write(dialect, sql, bindings)?;
@@ -675,7 +696,8 @@ impl Query {
             return Err(Error::internal("the rows of a bulk insert name different columns"));
         }
         let dialect = on.dialect();
-        let per_statement = (PLACEHOLDERS / width.max(1)).max(1);
+        let raw: usize = self.sets.iter().map(|(_, raw)| raw.bindings.len()).sum();
+        let per_statement = (PLACEHOLDERS / (width + raw).max(1)).max(1);
         let mut written = 0;
         let mut rows = rows.into_iter().peekable();
         while rows.peek().is_some() {
@@ -700,18 +722,52 @@ impl Query {
                 "an insert takes no joins, groups, conditions, order or limit",
             ));
         }
-        let Some(first) = rows.first().filter(|row| !row.is_empty()) else {
+        let Some(first) = rows.first().filter(|row| !row.is_empty() || !self.sets.is_empty()) else {
             return Err(Error::internal("an insert needs at least one column"));
         };
-        let names = first.iter().map(|(c, _)| dialect.name(c)).collect::<Result<Vec<_>>>()?;
-        let one = format!("({})", vec!["?"; first.len()].join(", "));
+        let given: Vec<&str> = first.iter().map(|(c, _)| *c).collect();
+        self.check_sets(&given)?;
+        let mut names = given.iter().map(|c| dialect.name(c)).collect::<Result<Vec<_>>>()?;
+        let mut places = vec!["?".to_owned(); given.len()];
+        for (column, raw) in &self.sets {
+            names.push(dialect.name(column)?);
+            places.push(format!("({})", raw.sql));
+        }
+        let one = format!("({})", places.join(", "));
         let sql = format!(
             "INSERT INTO {} ({}) VALUES {}",
             dialect.name(&self.table)?,
             names.join(", "),
             vec![one; rows.len()].join(", ")
         );
-        Ok((sql, rows.into_iter().flatten().map(|(_, v)| v).collect()))
+        let mut bindings = Vec::new();
+        for row in rows {
+            bindings.extend(row.into_iter().map(|(_, v)| v));
+            for (_, raw) in &self.sets {
+                bindings.extend(raw.bindings.iter().cloned());
+            }
+        }
+        Ok((sql, bindings))
+    }
+
+    // Each column set once, whether by a value or by hand.
+    fn check_sets(&self, given: &[&str]) -> Result<()> {
+        let mut seen: Vec<&str> = given.to_vec();
+        for (column, _) in &self.sets {
+            if seen.contains(&column.as_str()) {
+                return Err(Error::internal(format!("the column \"{column}\" is set twice")));
+            }
+            seen.push(column);
+        }
+        Ok(())
+    }
+
+    // A read or delete has nothing to set.
+    fn reads_only(&self) -> Result<()> {
+        match self.sets.is_empty() {
+            true => Ok(()),
+            false => Err(Error::internal("set_raw goes with an insert or update")),
+        }
     }
 
     /// Inserts the row, or where it meets a row with the same `conflict`
@@ -760,7 +816,10 @@ impl Query {
         if conflict.is_empty() {
             return Err(Error::internal("an upsert names the columns that make a row the same"));
         }
-        if update.iter().any(|c| !row.iter().any(|(given, _)| given == c)) {
+        if update
+            .iter()
+            .any(|c| !row.iter().any(|(given, _)| given == c) && !self.sets.iter().any(|(set, _)| set == c))
+        {
             return Err(Error::internal("an upsert can only update a column it inserts"));
         }
         let (mut sql, bindings) = self.compile_insert(dialect, vec![row])?;
@@ -800,12 +859,21 @@ impl Query {
     pub async fn update(&self, on: &mut dyn Executor, changes: Vec<(&str, Value)>) -> Result<u64> {
         self.check_write()?;
         let dialect = on.dialect();
-        let sets = changes
+        let given: Vec<&str> = changes.iter().map(|(c, _)| *c).collect();
+        self.check_sets(&given)?;
+        if given.is_empty() && self.sets.is_empty() {
+            return Err(Error::internal("an update needs at least one column"));
+        }
+        let mut sets = given
             .iter()
-            .map(|(c, _)| Ok(format!("{} = ?", dialect.name(c)?)))
+            .map(|c| Ok(format!("{} = ?", dialect.name(c)?)))
             .collect::<Result<Vec<_>>>()?;
-        let mut sql = format!("UPDATE {} SET {}", dialect.name(&self.table)?, sets.join(", "));
         let mut bindings: Vec<Value> = changes.into_iter().map(|(_, v)| v).collect();
+        for (column, raw) in &self.sets {
+            sets.push(format!("{} = ({})", dialect.name(column)?, raw.sql));
+            bindings.extend(raw.bindings.iter().cloned());
+        }
+        let mut sql = format!("UPDATE {} SET {}", dialect.name(&self.table)?, sets.join(", "));
         self.conditions.write_where(dialect, &mut sql, &mut bindings)?;
         on.execute(&sql, bindings).await
     }
@@ -813,6 +881,7 @@ impl Query {
     /// Refuses to run without a condition.
     pub async fn delete(&self, on: &mut dyn Executor) -> Result<u64> {
         self.check_write()?;
+        self.reads_only()?;
         let dialect = on.dialect();
         let mut sql = format!("DELETE FROM {}", dialect.name(&self.table)?);
         let mut bindings = Vec::new();
@@ -1024,6 +1093,55 @@ mod tests {
         let raw = Query::table("t").filter_raw(Raw::new("a = 1"));
         assert!(raw.check_write().is_ok());
         assert!(raw.select_raw(Raw::new("1")).check_write().is_err());
+    }
+
+    #[test]
+    fn a_column_is_set_by_hand_after_the_values() {
+        let stamped = Query::table("t").set_raw("made", Raw::new("CURRENT_TIMESTAMP"));
+        let counted = stamped.clone().set_raw("n", Raw::new("? + ?").bind(1).bind(2));
+        let rows = vec![vec![("a", Value::Int(7))], vec![("a", Value::Int(8))]];
+
+        let (sql, bindings) = counted.compile_insert(Dialect::Sqlite, rows).unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO `t` (`a`, `made`, `n`) VALUES (?, (CURRENT_TIMESTAMP), (? + ?)), (?, (CURRENT_TIMESTAMP), (? + ?))"
+        );
+        let expected = [7, 1, 2, 8, 1, 2].map(Value::Int);
+        assert_eq!(bindings, expected);
+
+        // Only what is set by hand is enough for an insert.
+        let (sql, bindings) = stamped.compile_insert(Dialect::Postgres, vec![vec![]]).unwrap();
+        assert_eq!(sql, r#"INSERT INTO "t" ("made") VALUES ((CURRENT_TIMESTAMP))"#);
+        assert!(bindings.is_empty());
+
+        // An upsert may update a column set by hand.
+        let (sql, _) = stamped
+            .compile_upsert(Dialect::Mysql, vec![("a", Value::Int(1))], &["a"], &["made"])
+            .unwrap();
+        assert!(
+            sql.ends_with(r#"ON DUPLICATE KEY UPDATE "made" = VALUES("made")"#),
+            "{sql}"
+        );
+
+        // A column set twice, a read and an empty insert are refused.
+        let twice = stamped.compile_insert(Dialect::Sqlite, vec![vec![("made", Value::Null)]]);
+        assert!(twice.unwrap_err().to_string().contains("set twice"));
+        assert!(
+            stamped
+                .clone()
+                .set_raw("made", Raw::new("1"))
+                .compile_insert(Dialect::Sqlite, vec![vec![]])
+                .is_err()
+        );
+        assert!(stamped.compile(Dialect::Sqlite).is_err());
+        assert!(Query::table("t").compile_insert(Dialect::Sqlite, vec![vec![]]).is_err());
+        assert!(
+            stamped
+                .clone()
+                .set_raw("bad name", Raw::new("1"))
+                .compile_insert(Dialect::Sqlite, vec![vec![]])
+                .is_err()
+        );
     }
 
     #[test]

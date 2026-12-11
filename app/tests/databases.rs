@@ -1114,6 +1114,71 @@ async fn tables_are_joined_grouped_and_added_up() {
 }
 
 #[tokio::test]
+async fn a_column_set_by_hand_is_written_the_same_everywhere() {
+    for url in databases("set_raw").await {
+        let mut db = with_items(&url).await;
+        let items = || Query::table("items");
+        let shout = || items().set_raw("note", Raw::new("UPPER(?)").bind("hi"));
+
+        let id = shout().insert_id(&mut db, named("a")).await.unwrap();
+        let written = shout()
+            .insert_many(&mut db, vec![named("b"), named("c")])
+            .await
+            .unwrap();
+        assert_eq!(written, 2, "{url}");
+        let notes = items().order_by("id").column(&mut db, "note").await.unwrap();
+        assert_eq!(notes, vec![Value::from("HI"); 3], "{url}");
+
+        // Worked out from what the row holds, in the same statement.
+        items()
+            .filter("id", "=", id)
+            .update(&mut db, vec![("score", 10.into())])
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            items()
+                .filter("id", "=", id)
+                .set_raw("score", Raw::new("score - ?").bind(3))
+                .update(&mut db, vec![("active", false.into())])
+                .await
+                .unwrap();
+        }
+        let row = items().filter("id", "=", id).first(&mut db).await.unwrap().unwrap();
+        assert_eq!(row.int("score").unwrap(), 4, "{url}");
+        let off = items()
+            .filter("active", "=", false)
+            .column(&mut db, "id")
+            .await
+            .unwrap();
+        assert_eq!(off, [Value::Int(id)], "{url}");
+
+        // An upsert can set a column by hand when the row is there.
+        items()
+            .set_raw("score", Raw::new("? * 2").bind(21))
+            .upsert(&mut db, named("a"), &["name"], &["score"])
+            .await
+            .unwrap();
+        let score = items().filter("id", "=", id).value(&mut db, "score").await.unwrap();
+        assert_eq!(score, Some(Value::Int(42)), "{url}");
+
+        // Mistakes are refused before anything runs.
+        let twice = items()
+            .filter("id", "=", id)
+            .set_raw("score", Raw::new("1"))
+            .update(&mut db, vec![("score", 2.into())])
+            .await;
+        assert!(twice.is_err(), "{url}");
+        assert!(shout().get(&mut db).await.is_err(), "{url}");
+        assert!(shout().filter("id", "=", id).delete(&mut db).await.is_err(), "{url}");
+        assert!(
+            items().filter("id", "=", id).update(&mut db, vec![]).await.is_err(),
+            "{url}"
+        );
+        assert_eq!(items().count(&mut db).await.unwrap(), 3, "{url}");
+    }
+}
+
+#[tokio::test]
 async fn raw_sql_or_and_right_joins_read_the_same_everywhere() {
     fn up(tables: &mut Tables) {
         tables.create("agents", |t| {
