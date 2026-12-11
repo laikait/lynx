@@ -11,6 +11,7 @@ use crate::{
 
 pub(crate) struct Sqlite {
     pool: sqlx::SqlitePool,
+    memory: bool,
 }
 
 impl Sqlite {
@@ -29,10 +30,22 @@ impl Sqlite {
                 .max_lifetime(None)
                 // A query dropped while the pool was still checking the connection
                 // would close it, and the database with it.
-                .test_before_acquire(false);
+                .test_before_acquire(false)
+                // The one connection cannot be closed without losing the
+                // database, so foreign keys turned off for a migration are
+                // turned on again when it goes back, however it ended.
+                .after_release(|connection, _| {
+                    Box::pin(async move {
+                        sqlx::query("PRAGMA foreign_keys = ON")
+                            .execute(&mut *connection)
+                            .await?;
+                        Ok(true)
+                    })
+                });
         }
         Ok(Self {
             pool: pool.connect_lazy_with(options),
+            memory,
         })
     }
 }
@@ -172,6 +185,37 @@ impl Driver for Sqlite {
             let transaction = self.pool.begin().await.map_err(Error::internal)?;
             Ok(Box::new(SqliteTransaction(transaction)) as Box<dyn DriverTransaction>)
         })
+    }
+
+    fn begin_without_foreign_keys(&self) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>> {
+        Box::pin(self.begin_unchecked())
+    }
+}
+
+impl Sqlite {
+    // Foreign keys can only be turned off outside a transaction, so on a
+    // connection of its own. A file's connection is closed afterwards rather
+    // than going back to the pool unchecked; the next is opened checking.
+    async fn begin_unchecked(&self) -> Result<Box<dyn DriverTransaction>> {
+        let mut connection = self.pool.acquire().await.map_err(Error::internal)?;
+        if !self.memory {
+            connection.close_on_drop();
+        }
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *connection)
+            .await
+            .map_err(Error::internal)?;
+        let on: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(Error::internal)?;
+        if on != 0 {
+            return Err(Error::internal("SQLite did not turn foreign keys off"));
+        }
+        let transaction = sqlx::Transaction::<'static, sqlx::Sqlite>::begin(connection, None)
+            .await
+            .map_err(Error::internal)?;
+        Ok(Box::new(SqliteTransaction(transaction)))
     }
 }
 

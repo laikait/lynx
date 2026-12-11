@@ -349,14 +349,19 @@ pub enum Planned {
     Rebuild(Rebuild),
 }
 
-/// A SQLite table made again with some columns changed: its rows kept aside,
-/// the table dropped and made again under its own name, the rows put back,
-/// and its indexes and triggers made again. Put back, the rows count again as
-/// what other tables point at, which a new table renamed would not.
+/// A SQLite table made again with columns changed or foreign keys added or
+/// dropped: its rows kept aside, the table dropped and made again under its
+/// own name, the rows put back, and its indexes and triggers made again. Put
+/// back, the rows count again as what other tables point at, which a new
+/// table renamed would not.
 pub struct Rebuild {
     table: String,
     // Each changed column's name and its new definition.
     changed: Vec<(String, String)>,
+    // The columns whose foreign key goes.
+    dropped_foreign: Vec<String>,
+    // Each column given a foreign key, and the constraint.
+    added_foreign: Vec<(String, String)>,
 }
 
 /// Records schema changes; `statements` writes them for one dialect.
@@ -461,25 +466,42 @@ fn rename(dialect: Dialect, from: &str, to: &str) -> Result<String> {
 
 impl Rebuild {
     fn describe(&self) -> String {
-        let columns: Vec<&str> = self.changed.iter().map(|(name, _)| name.as_str()).collect();
-        format!(
-            "-- the table \"{}\" is rebuilt to change {}",
-            self.table,
-            columns.join(", ")
-        )
+        let list = |names: Vec<&str>| names.join(", ");
+        let mut what = Vec::new();
+        if !self.changed.is_empty() {
+            what.push(format!(
+                "change {}",
+                list(self.changed.iter().map(|(c, _)| c.as_str()).collect())
+            ));
+        }
+        if !self.dropped_foreign.is_empty() {
+            what.push(format!(
+                "drop the foreign key on {}",
+                list(self.dropped_foreign.iter().map(String::as_str).collect())
+            ));
+        }
+        if !self.added_foreign.is_empty() {
+            what.push(format!(
+                "add a foreign key on {}",
+                list(self.added_foreign.iter().map(|(c, _)| c.as_str()).collect())
+            ));
+        }
+        format!("-- the table \"{}\" is rebuilt to {}", self.table, what.join("; "))
     }
 
     /// The statements of the rebuild, from the table as it is now. Run them
-    /// in the same transaction, which the migrator does.
+    /// in the same transaction, then [`Rebuild::check`] it; the migrator does
+    /// both.
     ///
-    /// Refused where SQLite would lose something: a table that another points
-    /// at with an action (dropping the old one would fire it), and a table with
-    /// a `CHECK`, a collation, a generated column or no rowid, which the
-    /// catalog does not give back whole.
+    /// Begun with [`Database::begin_without_foreign_keys`](crate::Database::begin_without_foreign_keys),
+    /// as the migrator does, dropping the table sets off no `ON DELETE` of
+    /// the tables that point at it. In a transaction that checks foreign keys,
+    /// a table pointed at with one is refused. So is a table with a `CHECK`, a
+    /// collation, a generated column or no rowid, which the catalog does not
+    /// give back whole.
     pub async fn statements(&self, on: &mut dyn Executor) -> Result<Vec<String>> {
         let table = &self.table;
-        let cannot =
-            |why: &str| Error::internal(format!("SQLite cannot rebuild \"{table}\" to change a column: {why}"));
+        let cannot = |why: &str| Error::internal(format!("SQLite cannot rebuild \"{table}\": {why}"));
         if table.contains('.') {
             return Err(cannot("it is in another schema"));
         }
@@ -504,21 +526,26 @@ impl Rebuild {
                 return Err(cannot(why));
             }
         }
-        // Dropping the table deletes its rows first, which sets off what is
-        // to happen to the rows that point at them.
-        let acting = on
-            .fetch(
-                "SELECT m.\"name\" AS \"name\" FROM sqlite_master AS m, pragma_foreign_key_list(m.\"name\") AS f \
-                 WHERE m.\"type\" = 'table' AND m.\"name\" <> ? AND f.\"table\" = ? COLLATE NOCASE \
-                 AND f.\"on_delete\" <> 'NO ACTION'",
-                vec![table.as_str().into(), table.as_str().into()],
-            )
-            .await?;
-        if let Some(row) = acting.first() {
-            let other = row.text("name")?;
-            return Err(cannot(&format!(
-                "\"{other}\" points at it with an ON DELETE, which dropping the table would set off"
-            )));
+        // Where foreign keys are checked, dropping the table deletes its rows
+        // first, which sets off what is to happen to the rows that point at them.
+        let checked = on.fetch("PRAGMA foreign_keys", Vec::new()).await?;
+        let checked = checked.first().map(|row| row.int("foreign_keys")).transpose()? == Some(1);
+        if checked {
+            let acting = on
+                .fetch(
+                    "SELECT m.\"name\" AS \"name\" FROM sqlite_master AS m, pragma_foreign_key_list(m.\"name\") AS f \
+                     WHERE m.\"type\" = 'table' AND m.\"name\" <> ? AND f.\"table\" = ? COLLATE NOCASE \
+                     AND f.\"on_delete\" <> 'NO ACTION'",
+                    vec![table.as_str().into(), table.as_str().into()],
+                )
+                .await?;
+            if let Some(row) = acting.first() {
+                let other = row.text("name")?;
+                return Err(cannot(&format!(
+                    "\"{other}\" points at it with an ON DELETE, which dropping the table would set off \
+                     in a transaction that checks foreign keys: begin it with begin_without_foreign_keys"
+                )));
+            }
         }
 
         // The columns, in order, the changed ones as they are to be.
@@ -559,12 +586,16 @@ impl Rebuild {
             }
             parts.push(part);
         }
-        for (changed, _) in &self.changed {
+        let named = self.changed.iter().map(|(c, _)| c);
+        let named = named
+            .chain(&self.dropped_foreign)
+            .chain(self.added_foreign.iter().map(|(c, _)| c));
+        for wanted in named {
             if !columns
                 .iter()
-                .any(|column| column.text("name").is_ok_and(|name| name == changed))
+                .any(|column| column.text("name").is_ok_and(|name| name == wanted))
             {
-                return Err(cannot(&format!("it has no column \"{changed}\"")));
+                return Err(cannot(&format!("it has no column \"{wanted}\"")));
             }
         }
         keys.sort();
@@ -610,6 +641,7 @@ impl Rebuild {
             )
             .await?;
         let mut position = 0;
+        let mut dropped = Vec::new();
         while position < foreign.len() {
             let id = foreign[position].int("id")?;
             let group: Vec<_> = foreign[position..]
@@ -623,6 +655,15 @@ impl Rebuild {
                 .map(|row| row.text("from").map(str::to_owned))
                 .collect::<Result<Vec<_>>>()?;
             let from_refs: Vec<&str> = from.iter().map(String::as_str).collect();
+            if let [column] = from_refs.as_slice() {
+                if self.dropped_foreign.iter().any(|c| c == column) {
+                    dropped.push(column.to_string());
+                    continue;
+                }
+                if self.added_foreign.iter().any(|(c, _)| c == column) {
+                    return Err(cannot(&format!("\"{column}\" has a foreign key already")));
+                }
+            }
             let constraint = Dialect::Sqlite.name(&made_name(table, &from_refs, "foreign"))?;
             let from = from_refs
                 .iter()
@@ -652,6 +693,10 @@ impl Rebuild {
             }
             parts.push(part);
         }
+        if let Some(missing) = self.dropped_foreign.iter().find(|c| !dropped.contains(c)) {
+            return Err(cannot(&format!("\"{missing}\" has no foreign key of its own to drop")));
+        }
+        parts.extend(self.added_foreign.iter().map(|(_, constraint)| constraint.clone()));
 
         // Indexes and triggers go with the old table, and are made again.
         let after = on
@@ -677,14 +722,17 @@ impl Rebuild {
         let names = names.join(", ");
         // The rows that point at this table are checked at the commit, by when
         // the rows they point at are back.
-        let mut statements = vec![
-            "PRAGMA defer_foreign_keys = ON".to_owned(),
+        let mut statements = Vec::new();
+        if checked {
+            statements.push("PRAGMA defer_foreign_keys = ON".to_owned());
+        }
+        statements.extend([
             format!("CREATE TEMP TABLE {aside} AS SELECT * FROM {quoted}"),
             format!("DROP TABLE {quoted}"),
             format!("CREATE TABLE {quoted} ({})", parts.join(", ")),
             format!("INSERT INTO {quoted} ({names}) SELECT {names} FROM {aside}"),
             format!("DROP TABLE {aside}"),
-        ];
+        ]);
         for row in &after {
             statements.push(row.text("sql")?.to_owned());
         }
@@ -695,6 +743,39 @@ impl Rebuild {
             ));
         }
         Ok(statements)
+    }
+
+    /// An error if a row of the table points at nothing, or a row of another
+    /// table points at nothing in it: what the rebuild lost or let in while
+    /// foreign keys were off. Run before the commit.
+    pub async fn check(&self, on: &mut dyn Executor) -> Result<()> {
+        let table = self.table.as_str();
+        let pointing = on
+            .fetch(
+                "SELECT DISTINCT m.\"name\" AS \"name\" FROM sqlite_master AS m, pragma_foreign_key_list(m.\"name\") AS f \
+                 WHERE m.\"type\" = 'table' AND f.\"table\" = ? COLLATE NOCASE",
+                vec![table.into()],
+            )
+            .await?;
+        let mut tables = vec![table.to_owned()];
+        for row in &pointing {
+            tables.push(row.text("name")?.to_owned());
+        }
+        for name in tables {
+            let broken = on
+                .fetch(
+                    "SELECT \"parent\" FROM pragma_foreign_key_check(?) LIMIT 1",
+                    vec![name.as_str().into()],
+                )
+                .await?;
+            if let Some(row) = broken.first() {
+                let parent = row.text("parent")?;
+                return Err(Error::internal(format!(
+                    "after the table \"{table}\" was rebuilt, a row of \"{name}\" points at nothing in \"{parent}\""
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -732,18 +813,71 @@ fn alter(dialect: Dialect, name: &str, table: &Table, planned: &mut Vec<Planned>
     table.check(name, true)?;
     let quoted = dialect.name(name)?;
     let change = |what: String| format!("ALTER TABLE {quoted} {what}");
-    let cannot = |what: String| {
-        Error::internal(format!(
-            "SQLite cannot {what} on the table \"{name}\": it takes a foreign key only as part of a new column"
-        ))
-    };
+    let sqlite = dialect == Dialect::Sqlite;
 
-    for column in &table.dropped_foreign {
+    // SQLite changes a column or a foreign key by rebuilding the table, first,
+    // while every column has the name it has now.
+    if sqlite {
+        let cannot = |why: String| Err(Error::internal(format!("SQLite cannot change \"{name}\": {why}")));
+        let mut changed = Vec::new();
+        for column in table.columns.iter().filter(|column| column.change) {
+            if table.renamed.iter().any(|(_, to)| *to == column.name) {
+                return cannot(format!(
+                    "the column \"{}\" is renamed and changed at once: rename it in an earlier change",
+                    column.name
+                ));
+            }
+            changed.push((column.name.clone(), definition(dialect, column)?));
+        }
+        let mut added_foreign = Vec::new();
+        // A key on a new column is written with the column, further on.
+        for key in table
+            .foreign
+            .iter()
+            .filter(|key| !table.column(&key.column).is_some_and(|c| !c.change))
+        {
+            if table
+                .renamed
+                .iter()
+                .any(|(from, to)| *to == key.column || *from == key.column)
+            {
+                return cannot(format!(
+                    "the column \"{}\" is renamed and given a foreign key at once: rename it in an earlier change",
+                    key.column
+                ));
+            }
+            let constraint = dialect.name(&made_name(name, &[&key.column], "foreign"))?;
+            let column = dialect.name(&key.column)?;
+            added_foreign.push((
+                key.column.clone(),
+                format!(
+                    "CONSTRAINT {constraint} FOREIGN KEY ({column}) {}",
+                    reference(dialect, key)?
+                ),
+            ));
+        }
+        for column in &table.dropped_foreign {
+            if table.renamed.iter().any(|(from, to)| to == column || from == column) {
+                return cannot(format!(
+                    "the column \"{column}\" is renamed and loses its foreign key at once: do one in an earlier change"
+                ));
+            }
+        }
+        if !changed.is_empty() || !table.dropped_foreign.is_empty() || !added_foreign.is_empty() {
+            planned.push(Planned::Rebuild(Rebuild {
+                table: name.to_owned(),
+                changed,
+                dropped_foreign: table.dropped_foreign.clone(),
+                added_foreign,
+            }));
+        }
+    }
+
+    for column in table.dropped_foreign.iter().filter(|_| !sqlite) {
         let constraint = dialect.name(&made_name(name, &[column], "foreign"))?;
         statements.push(change(match dialect {
-            Dialect::Sqlite => return Err(cannot(format!("drop the foreign key on \"{column}\""))),
             Dialect::Postgres => format!("DROP CONSTRAINT {constraint}"),
-            Dialect::Mysql => format!("DROP FOREIGN KEY {constraint}"),
+            _ => format!("DROP FOREIGN KEY {constraint}"),
         }));
     }
     for index in &table.dropped_indexes {
@@ -763,12 +897,12 @@ fn alter(dialect: Dialect, name: &str, table: &Table, planned: &mut Vec<Planned>
         let (from, to) = (dialect.name(from)?, dialect.name(to)?);
         statements.push(change(format!("RENAME COLUMN {from} TO {to}")));
     }
-    let mut rebuilt = Vec::new();
     for column in table.columns.iter().filter(|column| column.change) {
         let column_name = dialect.name(&column.name)?;
         let alter_column = |what: String| change(format!("ALTER COLUMN {column_name} {what}"));
         match dialect {
-            Dialect::Sqlite => rebuilt.push((column.name.clone(), definition(dialect, column)?)),
+            // In the rebuild.
+            Dialect::Sqlite => {}
             Dialect::Mysql => statements.push(change(format!("MODIFY COLUMN {}", definition(dialect, column)?))),
             // The old default may not convert, so it goes first.
             Dialect::Postgres => {
@@ -797,21 +931,15 @@ fn alter(dialect: Dialect, name: &str, table: &Table, planned: &mut Vec<Planned>
             }
         }
     }
-    if !rebuilt.is_empty() {
-        planned.extend(statements.drain(..).map(Planned::Sql));
-        planned.push(Planned::Rebuild(Rebuild {
-            table: name.to_owned(),
-            changed: rebuilt,
-        }));
-    }
     for column in table.columns.iter().filter(|column| !column.change) {
         let mut added = format!("ADD COLUMN {}", definition(dialect, column)?);
         if dialect == Dialect::Sqlite {
             for key in table.foreign.iter().filter(|key| key.column == column.name) {
                 // The rows already there get the default, unchecked.
                 if !column.nullable || !matches!(column.default, None | Some(Value::Null)) {
-                    return Err(cannot(format!(
-                        "add \"{}\" with a foreign key unless it is nullable with no default",
+                    return Err(Error::internal(format!(
+                        "SQLite cannot add \"{}\" to \"{name}\" with a foreign key unless it is nullable \
+                         with no default: add the column, then the key in a later change",
                         column.name
                     )));
                 }
@@ -824,20 +952,8 @@ fn alter(dialect: Dialect, name: &str, table: &Table, planned: &mut Vec<Planned>
     for index in table.all_indexes() {
         statements.push(create_index(dialect, name, table, &index)?);
     }
-    for key in &table.foreign {
-        if dialect == Dialect::Sqlite {
-            match table.column(&key.column) {
-                Some(column) if column.change => {
-                    return Err(cannot(format!(
-                        "add a foreign key to \"{}\", which it changes",
-                        key.column
-                    )));
-                }
-                // Written with the column above.
-                Some(_) => continue,
-                None => return Err(cannot(format!("add a foreign key to \"{}\"", key.column))),
-            }
-        }
+    // On SQLite, written with the new column above, or in the rebuild.
+    for key in table.foreign.iter().filter(|_| !sqlite) {
         let constraint = dialect.name(&made_name(name, &[&key.column], "foreign"))?;
         let column = dialect.name(&key.column)?;
         let reference = reference(dialect, key)?;
@@ -1013,15 +1129,43 @@ mod tests {
             assert!(tables.statements(dialect).is_err());
         }
 
-        // Foreign keys SQLite cannot add or take away.
+        // SQLite adds or takes away a key on a column that is there by
+        // rebuilding the table, first.
+        let added: Describe = |t| {
+            t.foreign("account_id").references("accounts");
+            t.drop_index(&["title"]);
+        };
+        assert_eq!(
+            written(Dialect::Sqlite, added).unwrap(),
+            [
+                r#"-- the table "notes" is rebuilt to add a foreign key on account_id"#,
+                "DROP INDEX `notes_title_index`",
+            ]
+        );
+        assert_eq!(
+            written(Dialect::Sqlite, |t| {
+                t.drop_foreign("account_id");
+                t.drop_column("account_id");
+            })
+            .unwrap(),
+            [
+                r#"-- the table "notes" is rebuilt to drop the foreign key on account_id"#,
+                "ALTER TABLE `notes` DROP COLUMN `account_id`",
+            ]
+        );
+        // Not to a new column with a value for the rows there, nor to one renamed at once.
         let sqlite: [Describe; 3] = [
-            |t| {
-                t.foreign("account_id").references("accounts");
-            },
-            |t| t.drop_foreign("account_id"),
             |t| {
                 t.big_integer("account_id").default_value(1);
                 t.foreign("account_id").references("accounts");
+            },
+            |t| {
+                t.rename_column("owner_id", "account_id");
+                t.foreign("account_id").references("accounts");
+            },
+            |t| {
+                t.rename_column("account_id", "owner_id");
+                t.drop_foreign("account_id");
             },
         ];
         for describe in sqlite {
@@ -1119,13 +1263,23 @@ mod tests {
             t.string("title").change();
         });
         assert!(tables.statements(Dialect::Postgres).is_err());
-        // SQLite adds no key to a column it rebuilds.
+        // SQLite changes a column and gives it a key in one rebuild, but does
+        // not change one renamed at once.
         let keyed: Describe = |t| {
             t.big_integer("account_id").change();
             t.foreign("account_id").references("accounts");
         };
-        assert!(written(Dialect::Sqlite, keyed).is_err());
+        assert_eq!(
+            written(Dialect::Sqlite, keyed).unwrap(),
+            [r#"-- the table "notes" is rebuilt to change account_id; add a foreign key on account_id"#]
+        );
         assert!(written(Dialect::Postgres, keyed).is_ok());
+        let renamed: Describe = |t| {
+            t.rename_column("score", "points");
+            t.string("points").change();
+        };
+        assert!(written(Dialect::Sqlite, renamed).is_err());
+        assert!(written(Dialect::Postgres, renamed).is_ok());
     }
 
     #[test]

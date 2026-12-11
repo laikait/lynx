@@ -786,7 +786,7 @@ async fn a_column_changes_its_type_and_a_table_its_name() {
 }
 
 #[tokio::test]
-async fn sqlite_will_not_rebuild_what_a_cascade_points_at() {
+async fn a_table_a_cascade_points_at_is_rebuilt_without_setting_it_off() {
     fn base(tables: &mut Tables) {
         tables.create("owners", |t| {
             t.id();
@@ -799,38 +799,63 @@ async fn sqlite_will_not_rebuild_what_a_cascade_points_at() {
                 .references("owners")
                 .on_delete(ForeignAction::Cascade);
         });
+        tables.create("toys", |t| {
+            t.id();
+            t.big_integer("owner_id").nullable();
+            t.foreign("owner_id")
+                .references("owners")
+                .on_delete(ForeignAction::SetNull);
+        });
     }
     fn change(tables: &mut Tables) {
         tables.alter("owners", |t| {
             t.string("age").change();
         });
     }
-    for url in databases("cascade_rebuild").await {
-        let mut db = Database::open(&url, 1).unwrap();
+    // On a file too, whose connection is closed after the migration rather
+    // than going back to the pool without foreign keys.
+    let file = std::env::temp_dir().join(format!("lynx_app_cascade-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let mut urls = databases("cascade_rebuild").await;
+    urls.push(format!("sqlite://{}", file.display().to_string().replace('\\', "/")));
+    for url in urls {
+        let mut db = Database::open(&url, 2).unwrap();
         let first = migration("2026_12_11_000030_owners", Migration::new(base));
         Migrator::new(db.clone(), &[first]).migrate().await.unwrap();
-        Query::table("owners")
-            .insert(&mut db, vec![("age", 3.into())])
-            .await
-            .unwrap();
-        Query::table("pets")
-            .insert(&mut db, vec![("owner_id", 1.into())])
-            .await
-            .unwrap();
-        let all = [first, migration("2026_12_11_000031_age", Migration::new(change))];
-        let outcome = Migrator::new(db.clone(), &all).migrate().await;
-        match url.starts_with("sqlite") {
-            true => {
-                let error = outcome.unwrap_err().to_string();
-                assert!(error.contains("ON DELETE"), "{error}");
-            }
-            false => {
-                outcome.unwrap();
-            }
+        for age in [3, 4] {
+            Query::table("owners")
+                .insert(&mut db, vec![("age", age.into())])
+                .await
+                .unwrap();
         }
-        // No pet went with the rebuild, or with the refusal.
+        for table in ["pets", "toys"] {
+            Query::table(table)
+                .insert(&mut db, vec![("owner_id", 1.into())])
+                .await
+                .unwrap();
+        }
+        let all = [first, migration("2026_12_11_000031_age", Migration::new(change))];
+        Migrator::new(db.clone(), &all).migrate().await.unwrap();
+
+        // Nothing pointing at the table went with the rebuild.
         assert_eq!(Query::table("pets").count(&mut db).await.unwrap(), 1, "{url}");
+        let toy = Query::table("toys").value(&mut db, "owner_id").await.unwrap();
+        assert_eq!(toy, Some(Value::Int(1)), "{url}");
+        // Foreign keys are checked again, and do what they say.
+        let stray = Query::table("pets")
+            .insert(&mut db, vec![("owner_id", 99.into())])
+            .await;
+        assert!(stray.is_err(), "{url}");
+        Query::table("owners")
+            .filter("id", "=", 1)
+            .delete(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(Query::table("pets").count(&mut db).await.unwrap(), 0, "{url}");
+        let toy = Query::table("toys").value(&mut db, "owner_id").await.unwrap();
+        assert_eq!(toy, Some(Value::Null), "{url}");
     }
+    let _ = std::fs::remove_file(&file);
 }
 
 #[tokio::test]
@@ -865,15 +890,23 @@ async fn a_key_is_added_to_and_dropped_from_a_column_that_is_there() {
         let migrator = Migrator::new(db.clone(), &all);
         let child = || vec![("parent_id", 999.into())];
 
+        // A row that points at nothing stops the key, and the whole migration.
+        Query::table("children").insert(&mut db, child()).await.unwrap();
+        assert!(migrator.migrate().await.is_err(), "{url}");
         if url.starts_with("sqlite:") {
-            let error = migrator.migrate().await.unwrap_err().to_string();
-            assert!(error.contains("SQLite cannot add a foreign key"), "{error}");
-            // Refused as a whole: the column before the key was not added.
-            let row = Query::table("children").insert(&mut db, child()).await;
-            row.unwrap();
             let found = Query::table("children").first(&mut db).await.unwrap().unwrap();
-            assert!(found.get("seen").is_err());
-            continue;
+            assert!(found.get("seen").is_err(), "{url}: the column before the key stayed");
+        }
+        Query::table("children")
+            .filter("parent_id", "=", 999)
+            .delete(&mut db)
+            .await
+            .unwrap();
+        if is_mysql(&url) {
+            // MySQL kept the column added before the key failed.
+            db.execute("ALTER TABLE children DROP COLUMN seen", Vec::new())
+                .await
+                .unwrap();
         }
         migrator.migrate().await.unwrap();
         assert!(

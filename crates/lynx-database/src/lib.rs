@@ -71,6 +71,10 @@ pub(crate) trait Driver: Send + Sync {
     fn insert<'a>(&'a self, sql: &'a str, bindings: Vec<Value>, key: &'a str) -> BoxFuture<'a, Result<i64>>;
     /// Checks the level first: one the database cannot give is refused.
     fn begin(&self, isolation: Option<Isolation>) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>>;
+    /// Only SQLite has foreign keys that a connection can turn off.
+    fn begin_without_foreign_keys(&self) -> BoxFuture<'_, Result<Box<dyn DriverTransaction>>> {
+        Box::pin(async { Err(Error::internal("only SQLite begins a transaction without foreign keys")) })
+    }
     fn migration_lock(&self) -> BoxFuture<'_, Result<Option<Guard>>>;
 }
 
@@ -204,6 +208,21 @@ impl Database {
     /// has only [`Isolation::Serializable`].
     pub async fn begin_with(&self, isolation: Isolation) -> Result<Transaction> {
         self.start(Some(isolation)).await
+    }
+
+    /// A SQLite transaction on a connection with foreign keys off: nothing
+    /// is checked, and no `ON DELETE` or `ON UPDATE` is carried out. For a
+    /// migration that rebuilds a table ([`Rebuild`]), which checks what it
+    /// rebuilt before committing; anything else is unchecked. Afterwards the
+    /// connection checks again, or is closed. Refused on the servers.
+    pub async fn begin_without_foreign_keys(&self) -> Result<Transaction> {
+        Ok(Transaction {
+            inner: self.driver.begin_without_foreign_keys().await?,
+            cipher: self.cipher.clone(),
+            log: None,
+            watch: self.watch.clone(),
+            depth: 0,
+        })
     }
 
     async fn start(&self, isolation: Option<Isolation>) -> Result<Transaction> {

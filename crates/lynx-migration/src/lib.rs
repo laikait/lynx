@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use lynx_core::{BoxFuture, Error, Result};
-use lynx_database::{Capability, Database, Executor, Planned, Query, Sent, Tables, Transaction, Value, supports};
+use lynx_database::{
+    Capability, Database, Dialect, Executor, Planned, Query, Sent, Tables, Transaction, Value, supports,
+};
 
 const TABLE: &str = "migrations";
 
@@ -99,7 +101,7 @@ impl<'a> Migrator<'a> {
         for migration in self.migrations.iter().filter(|m| !ran.contains_key(&m.id())) {
             let mut tables = Tables::default();
             (migration.item.up)(&mut tables);
-            let mut transaction = self.database.begin().await?;
+            let mut transaction = begin(&self.database, &tables).await?;
             apply(&mut transaction, &tables, &migration.id()).await?;
             position += 1;
             Query::table(TABLE)
@@ -149,7 +151,7 @@ impl<'a> Migrator<'a> {
         for (id, down) in plan {
             let mut tables = Tables::default();
             down(&mut tables);
-            let mut transaction = self.database.begin().await?;
+            let mut transaction = begin(&self.database, &tables).await?;
             apply(&mut transaction, &tables, &id).await?;
             Query::table(TABLE)
                 .filter("id", "=", id.as_str())
@@ -187,6 +189,22 @@ impl<'a> Migrator<'a> {
     }
 }
 
+// A SQLite migration that rebuilds a table runs with foreign keys off, so that
+// dropping the table sets off no ON DELETE of the tables pointing at it. Each
+// rebuild is checked before the commit instead.
+async fn begin(database: &Database, tables: &Tables) -> Result<Transaction> {
+    let dialect = database.dialect();
+    let rebuilds = dialect == Dialect::Sqlite
+        && tables
+            .plan(dialect)?
+            .iter()
+            .any(|step| matches!(step, Planned::Rebuild(_)));
+    match rebuilds {
+        true => database.begin_without_foreign_keys().await,
+        false => database.begin().await,
+    }
+}
+
 async fn apply(transaction: &mut Transaction, tables: &Tables, id: &str) -> Result<()> {
     let kept = match transaction.dialect().supports(Capability::TransactionalDdl) {
         true => "and was rolled back",
@@ -201,13 +219,17 @@ async fn apply(transaction: &mut Transaction, tables: &Tables, id: &str) -> Resu
     }
     let failed = |e: Error| Error::internal(format!("migration {id} failed {kept}: {e}"));
     for step in planned {
-        // A SQLite rebuild is written from the table as it is by now.
-        let statements = match step {
-            Planned::Sql(statement) => vec![statement],
-            Planned::Rebuild(rebuild) => rebuild.statements(transaction).await.map_err(failed)?,
-        };
-        for statement in statements {
-            transaction.execute(&statement, Vec::new()).await.map_err(failed)?;
+        match step {
+            Planned::Sql(statement) => {
+                transaction.execute(&statement, Vec::new()).await.map_err(failed)?;
+            }
+            // Written from the table as it is by now, and checked once done.
+            Planned::Rebuild(rebuild) => {
+                for statement in rebuild.statements(transaction).await.map_err(failed)? {
+                    transaction.execute(&statement, Vec::new()).await.map_err(failed)?;
+                }
+                rebuild.check(transaction).await.map_err(failed)?;
+            }
         }
     }
     Ok(())
