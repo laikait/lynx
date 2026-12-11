@@ -3,13 +3,16 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use lynx::{
     Booted, Config, Connections, Engine, Method, Migrator, Query, Request, Response, StatusCode, UserProvider, header,
     totp,
 };
-use module_accounts::{Accounts, TwoFactor};
+use module_accounts::{
+    AUTH_RECOVERY_CODE_USED, AUTH_TWO_FACTOR_DISABLED, AUTH_TWO_FACTOR_ENABLED, AUTH_TWO_FACTOR_FAILED,
+    AUTH_TWO_FACTOR_THROTTLED, Accounts, TwoFactor,
+};
 
 const PASSWORD: &str = "correct horse battery";
 const TYPED: &str = "correct+horse+battery";
@@ -589,4 +592,87 @@ async fn without_a_key_there_is_no_two_factor() {
         .await;
     assert_eq!(begun.status, StatusCode::NOT_FOUND);
     assert!(!two_factor(&booted).available());
+}
+
+static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn listen(m: &mut lynx::ModuleContext) {
+    fn note(what: &'static str) -> impl Fn(&lynx::RequestContext, &lynx::Identity) -> lynx::Result<()> {
+        move |_, identity| {
+            HEARD.lock().unwrap().push(format!("{what}:{}", identity.name));
+            Ok(())
+        }
+    }
+    m.hooks(|h| {
+        h.on(AUTH_TWO_FACTOR_ENABLED, 10, note("enabled"))?;
+        h.on(AUTH_TWO_FACTOR_DISABLED, 10, note("disabled"))?;
+        h.on(AUTH_TWO_FACTOR_FAILED, 10, note("failed"))?;
+        h.on(AUTH_TWO_FACTOR_THROTTLED, 10, note("throttled"))?;
+        h.on(
+            AUTH_RECOVERY_CODE_USED,
+            10,
+            |_, used: &module_accounts::RecoveryCodeUsed| {
+                HEARD
+                    .lock()
+                    .unwrap()
+                    .push(format!("recovery:{}:{}", used.identity.name, used.left));
+                Ok(())
+            },
+        )
+    });
+}
+
+#[tokio::test]
+async fn the_application_hears_of_two_factor_being_switched_on_and_off_and_of_codes() {
+    let mut config = config();
+    config.set("database.connections.default.url", "sqlite::memory:");
+    let templates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../templates");
+    let booted = app::install(Engine::new(config, templates))
+        .module("Extra", listen)
+        .boot()
+        .unwrap();
+    let database = booted.services.get::<Connections>().unwrap().get(None).unwrap();
+    Migrator::new(database, &booted.migrations).migrate().await.unwrap();
+    accounts(&booted).create(ADA, "Ada", PASSWORD).await.unwrap();
+    let id: i64 = UserProvider::by_login(&*accounts(&booted), ADA)
+        .await
+        .unwrap()
+        .unwrap()
+        .identity
+        .id
+        .parse()
+        .unwrap();
+    let ctx = lynx::RequestContext::new();
+    let factor = two_factor(&booted);
+
+    // A wrong code to switch it on is not heard of.
+    let sealed = factor.begin(id).unwrap();
+    let key = Key::new(factor.show(id, &sealed, "ada").unwrap().unwrap().secret);
+    assert!(factor.confirm(&ctx, id, &sealed, "000000").await.unwrap().is_none());
+    let codes = factor.confirm(&ctx, id, &sealed, &key.shown(0)).await.unwrap().unwrap();
+
+    assert!(!factor.challenge(&ctx, id, "123456").await.unwrap());
+    assert!(factor.challenge(&ctx, id, &codes[0]).await.unwrap());
+    assert!(
+        factor.challenge(&ctx, id, &key.shown(1)).await.unwrap(),
+        "an app code is not a recovery"
+    );
+
+    // A right code clears the count; of ten wrong ones the eleventh is not looked at.
+    for _ in 0..10 {
+        assert!(!factor.challenge(&ctx, id, "123456").await.unwrap());
+    }
+    assert!(factor.challenge(&ctx, id, "123456").await.is_err());
+
+    assert!(factor.disable(&ctx, id).await.unwrap());
+    assert!(!factor.disable(&ctx, id).await.unwrap(), "off already: nothing to hear");
+
+    let mut heard = HEARD.lock().unwrap().clone();
+    let throttled = heard.iter().filter(|h| *h == "throttled:Ada").count();
+    heard.retain(|h| h != "failed:Ada");
+    assert_eq!(throttled, 1);
+    assert_eq!(
+        heard,
+        ["enabled:Ada", "recovery:Ada:9", "throttled:Ada", "disabled:Ada"],
+    );
 }

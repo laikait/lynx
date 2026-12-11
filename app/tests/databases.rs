@@ -229,25 +229,32 @@ async fn use_codes_once(booted: &Booted, url: &str) {
         .id
         .parse()
         .unwrap();
+    let ctx = lynx::RequestContext::new();
     let sealed = two_factor.begin(id).unwrap();
     let secret = two_factor.show(id, &sealed, "ada").unwrap().unwrap().secret;
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
     let code = |steps: u64| totp::code(&secret, now + steps * totp::PERIOD).unwrap();
-    let codes = two_factor.confirm(id, &sealed, &code(0)).await.unwrap().unwrap();
+    let codes = two_factor.confirm(&ctx, id, &sealed, &code(0)).await.unwrap().unwrap();
     assert_eq!(codes.len(), 10, "{url}");
     assert!(
-        two_factor.confirm(id, &sealed, &code(1)).await.unwrap().is_none(),
+        two_factor.confirm(&ctx, id, &sealed, &code(1)).await.unwrap().is_none(),
         "on already: {url}"
     );
 
     let next = code(1);
-    let (a, b) = tokio::join!(two_factor.challenge(id, &next), two_factor.challenge(id, &next));
+    let (a, b) = tokio::join!(
+        two_factor.challenge(&ctx, id, &next),
+        two_factor.challenge(&ctx, id, &next)
+    );
     assert!(a.unwrap() != b.unwrap(), "{url}");
-    let (a, b) = tokio::join!(two_factor.challenge(id, &codes[0]), two_factor.challenge(id, &codes[0]));
+    let (a, b) = tokio::join!(
+        two_factor.challenge(&ctx, id, &codes[0]),
+        two_factor.challenge(&ctx, id, &codes[0])
+    );
     assert!(a.unwrap() != b.unwrap(), "{url}");
     assert_eq!(two_factor.codes_left(id).await.unwrap(), 9, "{url}");
     assert!(
-        two_factor.disable(id).await.unwrap() && !two_factor.disable(id).await.unwrap(),
+        two_factor.disable(&ctx, id).await.unwrap() && !two_factor.disable(&ctx, id).await.unwrap(),
         "{url}"
     );
     assert_eq!(two_factor.codes_left(id).await.unwrap(), 0, "{url}");

@@ -519,7 +519,13 @@ async fn two_factor_still_asks_for_its_code_and_a_suspended_account_is_refused()
     let sealed = factor.begin(id).unwrap();
     let secret = factor.show(id, &sealed, "ada").unwrap().unwrap().secret;
     let code = totp::code(&secret, u64::try_from(now()).unwrap()).unwrap();
-    assert!(factor.confirm(id, &sealed, &code).await.unwrap().is_some());
+    assert!(
+        factor
+            .confirm(&lynx::RequestContext::new(), id, &sealed, &code)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     let mut browser = Browser::default();
     let back = sign_in(&booted, &site, &mut browser, "g-1", ADA, true).await;

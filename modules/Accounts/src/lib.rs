@@ -32,7 +32,10 @@ pub use reset::PasswordReset;
 pub use roles::StoredRole;
 pub use social::{AUTH_SOCIAL_USER, SOCIAL_ACCOUNT, SocialDecision, SocialSignIn};
 pub use tokens::ListedToken;
-pub use two_factor::{Enrolment, TwoFactor};
+pub use two_factor::{
+    AUTH_RECOVERY_CODE_USED, AUTH_TWO_FACTOR_DISABLED, AUTH_TWO_FACTOR_ENABLED, AUTH_TWO_FACTOR_FAILED,
+    AUTH_TWO_FACTOR_THROTTLED, Enrolment, RecoveryCodeUsed, TwoFactor,
+};
 pub use verification::{EmailVerification, PendingEmail};
 
 include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
@@ -484,6 +487,7 @@ pub fn module(m: &mut ModuleContext) {
                 b.get::<Accounts>()?,
                 b.get::<Encrypter>()?,
                 b.get::<RateLimiter>()?,
+                b.get::<Hooks>()?,
                 issuer,
             ))
         });

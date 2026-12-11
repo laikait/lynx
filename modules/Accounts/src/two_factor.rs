@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lynx::{
-    Account, Auth, Encrypter, Error, Input, Limit, Query, RateLimiter, Request, Response, Result, Session, Sessions,
-    Urls, UserProvider, Value, Views, header, token_fingerprint, totp,
+    Account, Auth, Encrypter, Error, HookKey, Hooks, Identity, Input, Limit, Query, RateLimiter, Request,
+    RequestContext, Response, Result, Session, Sessions, Urls, UserProvider, Value, Views, header, token_fingerprint,
+    totp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +35,27 @@ const PER_ACCOUNT: Limit = Limit {
     window: Duration::from_secs(15 * 60),
 };
 
+/// Two-factor login was switched on for an account, by a code from its app.
+pub const AUTH_TWO_FACTOR_ENABLED: HookKey<Identity> = HookKey::new("auth.two_factor_enabled");
+/// It was switched off: by the account (which asked for its password and a code)
+/// or by `accounts:two-factor:off`. Not fired for an account that had it off.
+pub const AUTH_TWO_FACTOR_DISABLED: HookKey<Identity> = HookKey::new("auth.two_factor_disabled");
+/// A code was tried for the account and was not right.
+pub const AUTH_TWO_FACTOR_FAILED: HookKey<Identity> = HookKey::new("auth.two_factor_failed");
+/// The account was tried with more codes than it takes in 15 minutes, so that
+/// the code, right or not, was not looked at.
+pub const AUTH_TWO_FACTOR_THROTTLED: HookKey<Identity> = HookKey::new("auth.two_factor_throttled");
+/// A recovery code was used, which is how somebody who lost their phone gets in.
+pub const AUTH_RECOVERY_CODE_USED: HookKey<RecoveryCodeUsed> = HookKey::new("auth.recovery_code_used");
+
+/// What [`AUTH_RECOVERY_CODE_USED`] is told.
+#[derive(Debug, Clone)]
+pub struct RecoveryCodeUsed {
+    pub identity: Identity,
+    /// The recovery codes the account has left.
+    pub left: u64,
+}
+
 /// A secret to be added to an authenticator app.
 pub struct Enrolment {
     /// To type in, where the app cannot scan.
@@ -47,6 +69,7 @@ pub struct TwoFactor {
     accounts: Arc<Accounts>,
     encrypter: Arc<Encrypter>,
     limiter: Arc<RateLimiter>,
+    hooks: Arc<Hooks>,
     issuer: String,
 }
 
@@ -84,13 +107,33 @@ impl TwoFactor {
         accounts: Arc<Accounts>,
         encrypter: Arc<Encrypter>,
         limiter: Arc<RateLimiter>,
+        hooks: Arc<Hooks>,
         issuer: String,
     ) -> Self {
         Self {
             accounts,
             encrypter,
             limiter,
+            hooks,
             issuer,
+        }
+    }
+
+    // Tells the listeners of `key` about the account of that id, if there are
+    // any: the account is only read for them.
+    async fn announce<P: Clone + Send + Sync + 'static>(
+        &self,
+        ctx: &RequestContext,
+        key: HookKey<P>,
+        id: i64,
+        payload: impl FnOnce(Identity) -> P,
+    ) -> Result<()> {
+        if !self.hooks.has(key) {
+            return Ok(());
+        }
+        match self.accounts.by_id(&id.to_string()).await? {
+            Some(account) => self.hooks.fire(key, ctx, &payload(account.identity)).await,
+            None => Ok(()),
         }
     }
 
@@ -132,7 +175,13 @@ impl TwoFactor {
     /// Turns it on when `code` is one the app makes for the sealed secret, and
     /// returns the recovery codes, which cannot be seen again. `None` for a wrong
     /// code, or if it is on already.
-    pub async fn confirm(&self, id: i64, sealed: &str, code: &str) -> Result<Option<Vec<String>>> {
+    pub async fn confirm(
+        &self,
+        ctx: &RequestContext,
+        id: i64,
+        sealed: &str,
+        code: &str,
+    ) -> Result<Option<Vec<String>>> {
         let Some(secret) = self.encrypter.decrypt(sealed, &Self::purpose(id)) else {
             return Ok(None);
         };
@@ -149,7 +198,10 @@ impl TwoFactor {
             Err(Error::Duplicate(_)) => return Ok(None),
             inserted => inserted.map(drop)?,
         }
-        self.new_codes(id).await.map(Some)
+        let codes = self.new_codes(id).await?;
+        self.announce(ctx, AUTH_TWO_FACTOR_ENABLED, id, |identity| identity)
+            .await?;
+        Ok(Some(codes))
     }
 
     /// Replaces the recovery codes, which cannot be seen again.
@@ -176,7 +228,7 @@ impl TwoFactor {
     }
 
     /// Turns it off for the account of that id. `false` if it was off.
-    pub async fn disable(&self, id: i64) -> Result<bool> {
+    pub async fn disable(&self, ctx: &RequestContext, id: i64) -> Result<bool> {
         let mut db = self.accounts.db()?;
         Query::table(CODES)
             .filter("account_id", "=", id)
@@ -186,6 +238,10 @@ impl TwoFactor {
             .filter("account_id", "=", id)
             .delete(&mut db)
             .await?;
+        if off > 0 {
+            self.announce(ctx, AUTH_TWO_FACTOR_DISABLED, id, |identity| identity)
+                .await?;
+        }
         Ok(off > 0)
     }
 
@@ -193,14 +249,32 @@ impl TwoFactor {
     /// left; either is used up. Every code tried is counted against the account,
     /// right ones too, so that guesses sent all at once cannot all be looked at,
     /// and past the limit the answer is `Error::Throttled`.
-    pub async fn challenge(&self, id: i64, code: &str) -> Result<bool> {
+    pub async fn challenge(&self, ctx: &RequestContext, id: i64, code: &str) -> Result<bool> {
         let key = format!("two-factor:{id}");
-        self.limiter.attempt(&key, PER_ACCOUNT).await?;
-        let right = self.app_code(id, code).await? || self.recovery_code(id, code).await?;
-        if right {
-            self.limiter.clear(&key).await?;
+        if let Err(error) = self.limiter.attempt(&key, PER_ACCOUNT).await {
+            if matches!(error, Error::Throttled { .. }) {
+                self.announce(ctx, AUTH_TWO_FACTOR_THROTTLED, id, |identity| identity)
+                    .await?;
+            }
+            return Err(error);
         }
-        Ok(right)
+        let by_app = self.app_code(id, code).await?;
+        let by_recovery = !by_app && self.recovery_code(id, code).await?;
+        if !(by_app || by_recovery) {
+            self.announce(ctx, AUTH_TWO_FACTOR_FAILED, id, |identity| identity)
+                .await?;
+            return Ok(false);
+        }
+        self.limiter.clear(&key).await?;
+        if by_recovery && self.hooks.has(AUTH_RECOVERY_CODE_USED) {
+            let left = self.codes_left(id).await?;
+            self.announce(ctx, AUTH_RECOVERY_CODE_USED, id, |identity| RecoveryCodeUsed {
+                identity,
+                left,
+            })
+            .await?;
+        }
+        Ok(true)
     }
 
     async fn app_code(&self, id: i64, code: &str) -> Result<bool> {
@@ -320,7 +394,7 @@ pub(crate) async fn code(
         return login("Those details are not right.");
     };
     let code = request.input("code").unwrap_or_default();
-    if two_factor.challenge(id_of(&account)?, &code).await? {
+    if two_factor.challenge(&request.ctx, id_of(&account)?, &code).await? {
         session.forget_reserved(PENDING);
         auth.login(&request.ctx, &account).await?;
         return match pending.next.as_deref().filter(|n| is_local(n)) {
@@ -440,7 +514,7 @@ pub(crate) async fn confirm(
         return back(&request, &sessions, &urls, "Start again.").await;
     };
     let code = request.input("code").unwrap_or_default();
-    let Some(codes) = two_factor.confirm(id, &enrolling.sealed, &code).await? else {
+    let Some(codes) = two_factor.confirm(&request.ctx, id, &enrolling.sealed, &code).await? else {
         return back(
             &request,
             &sessions,
@@ -466,12 +540,12 @@ pub(crate) async fn disable(
     };
     let id = id_of(&account)?;
     if !two_factor
-        .challenge(id, &request.input("code").unwrap_or_default())
+        .challenge(&request.ctx, id, &request.input("code").unwrap_or_default())
         .await?
     {
         return back(&request, &sessions, &urls, "That code is not right.").await;
     }
-    two_factor.disable(id).await?;
+    two_factor.disable(&request.ctx, id).await?;
     back(&request, &sessions, &urls, "Two-factor login is off.").await
 }
 
@@ -492,7 +566,7 @@ pub(crate) async fn recovery(
         return back(&request, &sessions, &urls, "Two-factor login is off.").await;
     }
     if !two_factor
-        .challenge(id, &request.input("code").unwrap_or_default())
+        .challenge(&request.ctx, id, &request.input("code").unwrap_or_default())
         .await?
     {
         return back(&request, &sessions, &urls, "That code is not right.").await;
@@ -505,7 +579,7 @@ pub(crate) async fn recovery(
 pub(crate) async fn turn_off(input: Input, two_factor: Arc<TwoFactor>) -> Result<()> {
     let email = input.required("email")?;
     let account = two_factor.accounts.existing(email).await?;
-    match two_factor.disable(id_of(&account)?).await? {
+    match two_factor.disable(&RequestContext::new(), id_of(&account)?).await? {
         true => println!("two-factor login is off for {}", crate::normalised(email)),
         false => println!("it was off for {}", crate::normalised(email)),
     }
