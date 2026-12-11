@@ -13,7 +13,7 @@ use lynx::{
     Booted, Client, Config, Connections, Engine, Fake, Method, Migrator, ModuleContext, Query, Reply, Request,
     Response, StatusCode, UserProvider, header, totp,
 };
-use module_accounts::{Accounts, SOCIAL_ACCOUNT, TwoFactor};
+use module_accounts::{AUTH_SOCIAL_USER, Accounts, SOCIAL_ACCOUNT, TwoFactor};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
@@ -562,6 +562,50 @@ async fn the_application_can_refuse_what_the_rule_allowed() {
     let mut insider = Browser::default();
     let back = sign_in(&booted, &site, &mut insider, "g-2", "me@example.test", true).await;
     assert_eq!(back.status, StatusCode::SEE_OTHER);
+    assert_eq!(accounts(&booted).list().await.unwrap().len(), 1);
+}
+
+static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[tokio::test]
+async fn the_application_hears_who_the_site_says_somebody_is() {
+    fn listen(m: &mut ModuleContext) {
+        m.hooks(|h| {
+            h.on(AUTH_SOCIAL_USER, 10, |_, user: &lynx::SocialUser| {
+                if user.id == "g-blocked" {
+                    return Err(lynx::Error::http(403, "not here"));
+                }
+                SEEN.lock()
+                    .unwrap()
+                    .push(format!("{}:{}:{}", user.provider, user.id, user.verified_email));
+                Ok(())
+            })
+        });
+    }
+    let site = Site::new();
+    let booted = boot_with(&site, &[("auth.social.register", json!(true))], Some(listen)).await;
+    let mut browser = Browser::default();
+    let back = sign_in(&booted, &site, &mut browser, "g-heard", "heard@example.test", true).await;
+    assert_eq!(back.status, StatusCode::SEE_OTHER);
+    assert!(SEEN.lock().unwrap().contains(&"idp:g-heard:true".to_owned()));
+    // Heard even when nobody here is theirs.
+    let mut stranger = Browser::default();
+    let back = sign_in(
+        &booted,
+        &site,
+        &mut stranger,
+        "g-unproved",
+        "unproved@example.test",
+        false,
+    )
+    .await;
+    assert_eq!(back.status, StatusCode::FORBIDDEN);
+    assert!(SEEN.lock().unwrap().contains(&"idp:g-unproved:false".to_owned()));
+    // A listener that fails stops the sign-in before an account is made.
+    let mut blocked = Browser::default();
+    let back = sign_in(&booted, &site, &mut blocked, "g-blocked", "blocked@example.test", true).await;
+    assert_eq!(back.status, StatusCode::FORBIDDEN);
+    assert!(!blocked.signed_in(&booted).await);
     assert_eq!(accounts(&booted).list().await.unwrap().len(), 1);
 }
 

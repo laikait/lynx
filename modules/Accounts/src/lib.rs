@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lynx::{
     Account, Auth, Authorizer, BoxFuture, Cache, Client, Config, Connections, Database, ERROR_RESPONSE, Encrypter,
-    Error, Field, Filters, Identity, Input, Limit, Mailer, ModuleContext, PageRequest, Passwords, Query, Queue,
+    Error, Field, Filters, Hooks, Identity, Input, Limit, Mailer, ModuleContext, PageRequest, Passwords, Query, Queue,
     RateLimiter, Request, RequestContext, Response, Result, Schema, Sessions, Social, StatusCode, Urls, UserProvider,
     Value, Views, header,
 };
@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 pub use reset::PasswordReset;
 pub use roles::StoredRole;
-pub use social::{SOCIAL_ACCOUNT, SocialDecision, SocialSignIn};
+pub use social::{AUTH_SOCIAL_USER, SOCIAL_ACCOUNT, SocialDecision, SocialSignIn};
 pub use tokens::ListedToken;
 pub use two_factor::{Enrolment, TwoFactor};
 pub use verification::{EmailVerification, PendingEmail};
@@ -474,6 +474,7 @@ pub fn module(m: &mut ModuleContext) {
                 b.get::<Social>()?,
                 b.get::<Accounts>()?,
                 b.get::<Filters>()?,
+                b.get::<Hooks>()?,
                 b.get::<Urls>()?,
             ))
         });

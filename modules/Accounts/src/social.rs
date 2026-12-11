@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use lynx::{
-    Account, Auth, Error, Filters, HookKey, Query, Request, RequestContext, Response, Result, Sessions, Social,
+    Account, Auth, Error, Filters, HookKey, Hooks, Query, Request, RequestContext, Response, Result, Sessions, Social,
     SocialUser, Urls, UserProvider, Value,
 };
 
@@ -46,6 +46,11 @@ enum Linked {
     SomebodyElse,
     AnotherOfTheSite,
 }
+
+/// Fired once the other site has said who somebody is there, before anything
+/// here is decided: for a sign-in and for linking a site to an account alike. A
+/// listener that fails stops the sign-in.
+pub const AUTH_SOCIAL_USER: HookKey<SocialUser> = HookKey::new("auth.social_user");
 
 /// Runs once the rule has chosen who somebody is, or that nobody is to be made for
 /// them, so that an application can refuse: a company address only, say.
@@ -231,15 +236,23 @@ pub struct SocialSignIn {
     social: Arc<Social>,
     accounts: Arc<Accounts>,
     filters: Arc<Filters>,
+    hooks: Arc<Hooks>,
     urls: Arc<Urls>,
 }
 
 impl SocialSignIn {
-    pub(crate) fn new(social: Arc<Social>, accounts: Arc<Accounts>, filters: Arc<Filters>, urls: Arc<Urls>) -> Self {
+    pub(crate) fn new(
+        social: Arc<Social>,
+        accounts: Arc<Accounts>,
+        filters: Arc<Filters>,
+        hooks: Arc<Hooks>,
+        urls: Arc<Urls>,
+    ) -> Self {
         Self {
             social,
             accounts,
             filters,
+            hooks,
             urls,
         }
     }
@@ -332,6 +345,7 @@ pub(crate) async fn callback(
         .callback(&provider, &request, &signin.callback(&provider)?)
         .await?;
     let forget = signin.social.forget();
+    signin.hooks.fire(AUTH_SOCIAL_USER, &request.ctx, &arrived.user).await?;
     if let Some(account_id) = arrived.linking {
         // Only the account that began it: whoever is logged in now has to be it.
         let current = auth.identity(&request.ctx).await?;

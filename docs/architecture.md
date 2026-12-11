@@ -636,6 +636,7 @@ client_secret = "..."
 - **Apple** is OpenID Connect at `https://appleid.apple.com`, so its `id_token` is checked as above. It has no fixed secret: give the Services ID as `client_id`, and `team_id`, `key_id` and the `.p8` key from Apple's developer site, as `private_key` (the PEM text) or `private_key_file` (a path, read at boot). Each exchange of a code sends a client secret made for it: a token signed with that key (ES256), from the team, for the Services ID, lasting five minutes. A key that is not a P-256 key stops the boot. The scopes are `name email`, and so Apple sends its answer with a `POST` from its own site (`response_mode=form_post`), which brings neither this site's `Lax` flow cookie nor its session. `POST /auth/<name>/callback` takes that without a CSRF token and sends the browser on to the same address with a `GET`, which brings both; the state is checked there, as for any site. The name Apple posts the first time somebody signs in (never in the token) goes along and names a new account; the address it posts does not, since the token's is signed.
 - **Linking while logged in.** `/account/sites` lists the configured sites, linked or not. Linking one asks for the password again when the account has one, sends the visitor to the site, and on the way back links who they are there to the account that began it, if whoever is logged in then is that account; anybody else gets a 403, and nothing signs in. A site account linked to another account here is not taken from it, and an account links one account per site: unlink first. Unlinking asks for the password too, and the last site of an account without a password stays, since it is the only way in: set one through the page for a forgotten password. A scoped token gets a 403; each change is limited to 10 a minute.
 - **Two-factor still applies**: an account that has it is left waiting for its code, as after a password. A suspended account is refused.
+- **The `auth.social_user` hook** (`AUTH_SOCIAL_USER`, with the `SocialUser`) fires once the site has said who somebody is there and before anything here is decided, for a sign-in and for linking alike: the provider, its id for them, the address and whether the site vouches for it, the name and the avatar. It fires whether or not anybody here turns out to be theirs; a listener that fails stops the sign-in, with its error.
 - **The `social.account` filter** (`SOCIAL_ACCOUNT`, with `SocialDecision`) runs once the rule has chosen, with `is_new()` saying whether an account would be made, and can `refuse()`: a company address only, say.
 
 Differences from LPHP:
@@ -644,7 +645,8 @@ Differences from LPHP:
 - The `social.account` filter can only refuse; in LPHP it can give another account, or one where there was none.
 - `SocialAccounts` is not an interface to implement: the user store is `Accounts`. An application with its own would use `lynx::Social` and decide for itself.
 - Linking by address also needs the address proved here; LPHP's engine does not, its `Accounts` does.
-- The `auth.social_user` hook is not built, and the `social.account` filter is not asked about linking a site from `/account/sites`.
+- The `social.account` filter is not asked about linking a site from `/account/sites`.
+- `auth.social_user` fires in `Accounts`, where the request is, not in the flow: `lynx::Social` used on its own fires nothing.
 
 ### Capabilities and roles
 
@@ -1253,7 +1255,7 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 
 | Area | Missing |
 |---|---|
-| Security | The `auth.social_user` hook. **Not reviewed; not ready for production.** |
+| Security | **Not reviewed; not ready for production.** |
 | Database | SQL Server |
 | HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |

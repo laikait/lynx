@@ -14,6 +14,7 @@ const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
 static RECEIVERS: LazyLock<Fake> = LazyLock::new(|| {
     Fake::new()
         .reply("POST https://hooks.example.com/ok", Reply::new(204))
+        .reply("POST https://hooks.example.com/signed", Reply::new(204))
         .reply("POST https://hooks.example.com/flaky", Reply::new(503))
         .reply("POST https://hooks.example.com/flaky", Reply::new(200))
         .reply("POST https://hooks.example.com/gone", Reply::new(410))
@@ -89,12 +90,12 @@ fn sent_to(path: &str) -> Vec<lynx::Recorded> {
 #[tokio::test]
 async fn a_webhook_is_signed_as_standard_webhooks_and_sent_by_the_worker() {
     let booted = boot(&[]).await;
-    let id = send(&booted, "ok").await;
+    let id = send(&booted, "signed").await;
     assert!(id.starts_with("msg_"), "{id}");
-    assert!(sent_to("ok").is_empty(), "it waits for a worker");
+    assert!(sent_to("signed").is_empty(), "it waits for a worker");
 
     assert_eq!(run(&booted).await, Some(Outcome::Done));
-    let sent = sent_to("ok");
+    let sent = sent_to("signed");
     assert_eq!(sent.len(), 1);
     let request = &sent[0];
     assert_eq!(request.header("webhook-id"), Some(id.as_str()));
