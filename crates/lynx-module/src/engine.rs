@@ -371,6 +371,7 @@ impl Engine {
         builder.singleton(move |b| Ok(client.with_hooks(b.get::<Hooks>()?)));
         builder.instance(lynx_webhook::Webhooks::from_config(&config, cache.clone())?);
         let sending = lynx_webhook::SendSettings::from_config(&config)?;
+        let webhook_tries = sending.tries;
         let log_days = sending.log_days;
         builder.singleton(move |b| Ok(lynx_webhook::WebhookLog::new(b.get::<Connections>()?, log_days)));
         builder.singleton(move |b| {
@@ -613,12 +614,15 @@ impl Engine {
         let mut jobs = vec![Handler::new(ENGINE, |mail: Mail, mailer: Arc<Mailer>| async move {
             mailer.send(&RequestContext::new(), mail).await.map(drop)
         })];
-        jobs.push(Handler::new(
-            ENGINE,
-            |message: lynx_webhook::Outgoing, sender: Arc<lynx_webhook::WebhookSender>| async move {
-                sender.deliver(message).await
-            },
-        ));
+        jobs.push(
+            Handler::new(
+                ENGINE,
+                |message: lynx_webhook::Outgoing, sender: Arc<lynx_webhook::WebhookSender>| async move {
+                    sender.deliver(message).await
+                },
+            )
+            .tries(webhook_tries),
+        );
         jobs.push(Handler::new(
             ENGINE,
             |job: lynx_workflow::RunImport, imports: Arc<lynx_workflow::Imports>| async move {

@@ -22,6 +22,10 @@ static RECEIVERS: LazyLock<Fake> = LazyLock::new(|| {
         .reply("POST https://hooks.example.com/logged", Reply::new(204))
         .reply("POST https://hooks.example.com/turned-away", Reply::new(404))
         .reply("POST https://hooks.example.com/quiet", Reply::new(204))
+        .reply("POST https://hooks.example.com/fan-a", Reply::new(204))
+        .reply("POST https://hooks.example.com/fan-b", Reply::new(204))
+        .reply("POST https://hooks.example.com/again", Reply::new(204))
+        .reply("POST https://hooks.example.com/down", Reply::new(503))
 });
 static REFUSED: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
 
@@ -285,4 +289,110 @@ async fn the_latest_attempts_can_be_listed_and_narrowed() {
     assert_eq!(only.len(), 1);
     assert_eq!(only[0].message_id, refused);
     assert_eq!(log.recent(None, 1).await.unwrap().len(), 1);
+}
+
+// Past its wait.
+async fn make_due(booted: &Booted) {
+    let connections = booted.services.get::<Connections>().unwrap();
+    Query::table("jobs")
+        .filter_null("failed_at")
+        .update(&mut connections.get(None).unwrap(), vec![("available_at", 0.into())])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_event_is_sent_to_each_endpoint_with_a_message_of_its_own() {
+    let booted = boot(&[]).await;
+    let sender = booted.services.get::<WebhookSender>().unwrap();
+    let endpoints = [
+        endpoint("fan-a"),
+        WebhookEndpoint::new("http://hooks.example.com/plain", SECRET),
+        endpoint("fan-b"),
+    ];
+    let sent = sender
+        .send_each(
+            &RequestContext::new(),
+            &endpoints,
+            "invoice.paid",
+            &json!({ "invoice": 7 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.len(), 3);
+    let (a, b) = (sent[0].as_ref().unwrap(), sent[2].as_ref().unwrap());
+    assert_ne!(a, b, "each message has its own id");
+    assert!(
+        sent[1].as_ref().unwrap_err().to_string().contains("https"),
+        "refused in its place"
+    );
+
+    assert_eq!(run(&booted).await, Some(Outcome::Done));
+    assert_eq!(run(&booted).await, Some(Outcome::Done));
+    assert_eq!(run(&booted).await, None, "the refused one was never queued");
+    assert_eq!(sent_to("fan-a")[0].header("webhook-id"), Some(a.as_str()));
+    assert_eq!(sent_to("fan-b")[0].header("webhook-id"), Some(b.as_str()));
+    let log = booted.services.get::<WebhookLog>().unwrap();
+    assert_eq!(log.for_endpoint("fan-a", 10).await.unwrap().len(), 1);
+
+    // What is wrong with the event itself is wrong for all.
+    let error = sender
+        .send_each(&RequestContext::new(), &endpoints, "", &1)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("type"), "{error}");
+}
+
+#[tokio::test]
+async fn a_message_can_be_sent_again_by_hand_under_its_id() {
+    let booted = boot(&[]).await;
+    let sender = booted.services.get::<WebhookSender>().unwrap();
+    let id = send(&booted, "again").await;
+    assert_eq!(run(&booted).await, Some(Outcome::Done));
+
+    let again = sender
+        .send_again(
+            &RequestContext::new(),
+            &endpoint("again"),
+            &id,
+            "invoice.paid",
+            &json!({ "invoice": 7 }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, id);
+    assert_eq!(run(&booted).await, Some(Outcome::Done));
+    let sent = sent_to("again");
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|r| r.header("webhook-id") == Some(id.as_str())));
+    let log = booted.services.get::<WebhookLog>().unwrap();
+    let numbers: Vec<i64> = log.for_message(&id).await.unwrap().iter().map(|a| a.attempt).collect();
+    assert_eq!(numbers, [1, 2], "the log goes on from where it was");
+
+    for bad in ["", "abc", "msg_ x", "msg_../x"] {
+        let error = sender
+            .send_again(&RequestContext::new(), &endpoint("again"), bad, "x", &1)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("msg_"), "{bad}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn webhooks_have_a_number_of_tries_of_their_own() {
+    // The queue's one try would give up at once; the webhook's own are more.
+    let booted = boot(&[("queue.tries", json!(1))]).await;
+    send(&booted, "down").await;
+    for _ in 0..7 {
+        assert_eq!(run(&booted).await, Some(Outcome::Retrying));
+        make_due(&booted).await;
+    }
+    assert_eq!(run(&booted).await, Some(Outcome::GaveUp), "the eighth is the last");
+    assert_eq!(sent_to("down").len(), 8);
+
+    let booted = boot(&[("webhooks.outgoing.tries", json!(2))]).await;
+    send(&booted, "down").await;
+    assert_eq!(run(&booted).await, Some(Outcome::Retrying));
+    make_due(&booted).await;
+    assert_eq!(run(&booted).await, Some(Outcome::GaveUp));
 }

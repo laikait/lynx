@@ -46,10 +46,18 @@ pub struct Handler {
     pub(crate) queue: &'static str,
     pub(crate) module: &'static str,
     pub(crate) kind: TypeId,
+    pub(crate) tries: Option<u32>,
     pub(crate) bind: Binder<String, Result<()>>,
 }
 
 impl Handler {
+    /// How many times this job is tried, in place of `queue.tries`: 1 to 1000.
+    #[must_use]
+    pub fn tries(mut self, tries: u32) -> Self {
+        self.tries = Some(tries.clamp(1, 1000));
+        self
+    }
+
     pub fn new<J: Job, Args>(module: &'static str, handler: impl Inject<J, Result<()>, Args>) -> Self {
         let typed = binder::<J, _, _, _>(handler);
         Self {
@@ -57,6 +65,7 @@ impl Handler {
             queue: J::QUEUE,
             module,
             kind: TypeId::of::<J>(),
+            tries: None,
             bind: Box::new(move |services| {
                 let run = typed(services)?;
                 let from_text: Run = Arc::new(move |data: String| match serde_json::from_str::<J>(&data) {

@@ -29,10 +29,11 @@
 # remember = 86400
 
 # Webhooks this application sends (WebhookSender): through the queue, signed
-# as Standard Webhooks, tried again with the queue's waits and queue.tries.
+# as Standard Webhooks, tried again with the queue's waits.
 [outgoing]
 timeout = 10            # seconds for one attempt
 max_body = 262144       # bytes
+tries = 8               # attempts while the receiver does not answer (queue.tries is for other jobs)
 # allow_http = false    # plain http:// addresses in production
 # allow_private = false # this machine and private networks; development only
 # log = true            # each attempt in webhook_attempts, for WebhookLog

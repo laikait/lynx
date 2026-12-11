@@ -103,6 +103,9 @@ pub struct SendSettings {
     pub log: bool,
     /// How many days attempts are kept; 0 keeps them.
     pub log_days: u32,
+    /// How many times a webhook is tried while the receiver does not answer,
+    /// in place of `queue.tries`.
+    pub tries: u32,
 }
 
 impl SendSettings {
@@ -121,6 +124,7 @@ impl SendSettings {
             allow_private,
             log: config.bool("webhooks.outgoing.log", true),
             log_days: u32::try_from(config.u64("webhooks.outgoing.log_days", 30)).unwrap_or(u32::MAX),
+            tries: u32::try_from(config.u64("webhooks.outgoing.tries", 8).clamp(1, 1000)).unwrap_or(8),
         })
     }
 }
@@ -132,6 +136,10 @@ pub struct WebhookSender {
     client: Client,
     hooks: Arc<Hooks>,
     log: Option<Arc<WebhookLog>>,
+}
+
+fn new_id() -> String {
+    format!("msg_{}", RequestId::new())
 }
 
 fn now() -> u64 {
@@ -179,11 +187,58 @@ impl WebhookSender {
         kind: &str,
         data: &T,
     ) -> Result<String> {
-        self.check(endpoint)?;
+        let body = self.body(kind, data)?;
+        self.queue_one(ctx, endpoint, new_id(), kind, &body).await
+    }
+
+    /// Queues the same event for each of `endpoints`, such as every endpoint
+    /// subscribed to it. Each gets a message of its own, with its own id, tries
+    /// and place in the log, so that one receiver being down does not hold up
+    /// the rest. The answers are in the order of `endpoints`: an endpoint that
+    /// is refused (a bad address, no secret) is an `Err` in its place and the
+    /// others are still queued. The outer `Err` is for what is wrong with the
+    /// event itself: no type, data that is not JSON, a body over `max_body`.
+    pub async fn send_each<T: Serialize>(
+        &self,
+        ctx: &RequestContext,
+        endpoints: &[Endpoint],
+        kind: &str,
+        data: &T,
+    ) -> Result<Vec<Result<String>>> {
+        let body = self.body(kind, data)?;
+        let mut sent = Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            sent.push(self.queue_one(ctx, endpoint, new_id(), kind, &body).await);
+        }
+        Ok(sent)
+    }
+
+    /// Sends a message again by hand, under the id it had: `id` is what
+    /// [`send`](Self::send) returned, and what `webhook:attempts` and
+    /// [`WebhookLog`] show. A receiver that keeps the ids it has seen can tell
+    /// it is the same message; one that never got it takes it now. The caller
+    /// gives the event again (nothing keeps a message's body), and its attempts
+    /// are added to the message's own in the log, which continue the numbering.
+    pub async fn send_again<T: Serialize>(
+        &self,
+        ctx: &RequestContext,
+        endpoint: &Endpoint,
+        id: &str,
+        kind: &str,
+        data: &T,
+    ) -> Result<String> {
+        if !id.starts_with("msg_") || id.len() > 100 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(Error::internal("a webhook id looks like msg_..., as send returned it"));
+        }
+        let body = self.body(kind, data)?;
+        self.queue_one(ctx, endpoint, id.to_owned(), kind, &body).await
+    }
+
+    // The JSON a message carries, made once for every endpoint it goes to.
+    fn body<T: Serialize>(&self, kind: &str, data: &T) -> Result<String> {
         if kind.is_empty() {
             return Err(Error::internal("a webhook needs a type, such as invoice.paid"));
         }
-        let id = format!("msg_{}", RequestId::new());
         let timestamp = jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
         let data = serde_json::to_value(data).map_err(|_| Error::internal("the webhook's data cannot be JSON"))?;
         let body = serde_json::json!({ "type": kind, "timestamp": timestamp, "data": data }).to_string();
@@ -193,11 +248,23 @@ impl WebhookSender {
                 body.len()
             )));
         }
+        Ok(body)
+    }
+
+    async fn queue_one(
+        &self,
+        ctx: &RequestContext,
+        endpoint: &Endpoint,
+        id: String,
+        kind: &str,
+        body: &str,
+    ) -> Result<String> {
+        self.check(endpoint)?;
         let message = Outgoing {
             id: id.clone(),
             url: endpoint.url.clone(),
             secret: endpoint.secret.clone(),
-            body,
+            body: body.to_owned(),
             key: endpoint.key.clone(),
             event: kind.to_owned(),
         };

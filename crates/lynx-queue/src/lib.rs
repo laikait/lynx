@@ -170,6 +170,7 @@ impl QueueSettings {
 
 struct Registered {
     kind: TypeId,
+    tries: Option<u32>,
     module: &'static str,
     run: Run,
 }
@@ -254,8 +255,16 @@ impl Queue {
             }
             let run =
                 (handler.bind)(services).map_err(|e| Error::boot(format!("job {name} (module {module}): {e}")))?;
-            let kind = handler.kind;
-            registered.insert(name, Registered { kind, module, run });
+            let (kind, tries) = (handler.kind, handler.tries);
+            registered.insert(
+                name,
+                Registered {
+                    kind,
+                    tries,
+                    module,
+                    run,
+                },
+            );
         }
         self.handlers
             .set(registered)
@@ -414,6 +423,15 @@ impl Queue {
             .map(Some)
     }
 
+    // The job's own number of tries, else the queue's.
+    fn tries_of(&self, name: &str) -> u32 {
+        self.handlers
+            .get()
+            .and_then(|handlers| handlers.get(name))
+            .and_then(|registered| registered.tries)
+            .unwrap_or(self.settings.tries)
+    }
+
     async fn run_claimed(
         &self,
         mut database: Database,
@@ -424,11 +442,12 @@ impl Queue {
         let ctx = RequestContext::new();
         ctx.insert(correlation.clone());
         let started = u32::try_from(job.attempts).unwrap_or(u32::MAX);
+        let tries = self.tries_of(&job.name);
         let mut told = event(&job.name, queue, Some(job.id), started.saturating_add(1));
 
         // Every attempt was started and none ended: running it again could take
         // down this worker too.
-        let result = if started >= self.settings.tries {
+        let result = if started >= tries {
             Err(format!("it was started {started} times and never finished"))
         } else {
             self.announce(JOB_STARTED, &ctx, &told).await;
@@ -443,7 +462,7 @@ impl Queue {
                 Outcome::Done
             }
             Err(error) => {
-                told.retrying = told.attempt < self.settings.tries;
+                told.retrying = told.attempt < tries;
                 let outcome = if told.retrying {
                     store::release(&mut database, &job, jittered(told.attempt, random()), &error).await?;
                     tracing::warn!(%error, "job failed, will be tried again");
