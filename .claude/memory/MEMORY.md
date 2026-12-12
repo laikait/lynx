@@ -1,0 +1,7 @@
+- [Storage location](storage-location.md) — keep all temp, clone and Rust build storage under E:\ClaudeTemp
+- [Say what next](say-what-next.md) — end each completed task with the next step
+- [Suggest commit message](suggest-commit-message.md) — offer a small commit message when changes are uncommitted
+- [No live LPHP sites](no-live-lphp-sites.md) — no existing users or password hashes to take over
+- [Don't touch the dev DB](no-touch-dev-db.md) — never system/app.db or installed DB servers; smoke tests in scratch
+- [The user commits](user-commits.md) — never stage or commit unprompted
+- [LYNX step workflow](lynx-step-workflow.md) — step-by-step "Not built" work and the check chain
