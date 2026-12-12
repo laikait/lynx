@@ -24,7 +24,7 @@ use lynx_core::{BoxFuture, Cipher, Config, Error, Result};
 pub use conditions::{Conditions, Raw};
 pub use grammar::{Capability, Dialect};
 pub use join::{Aggregate, JoinClause};
-pub use model::{Model, Tracked, delete, find, group_by, index_by, load, reseal, store};
+pub use model::{Model, ModelId, Tracked, delete, find, group_by, index_by, insert_many, load, reseal, store};
 pub use page::{CursorPage, Page};
 pub use query::Query;
 pub use schema::{Column, ForeignAction, ForeignKey, Planned, Rebuild, Table, Tables};

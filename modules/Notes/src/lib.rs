@@ -23,6 +23,7 @@ pub struct Note {
 
 impl Model for Note {
     const TABLE: &'static str = "notes";
+    type Id = i64;
     const COLUMNS: &'static [&'static str] = &["id", "title"];
 
     fn id_mut(&mut self) -> &mut Option<i64> {

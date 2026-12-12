@@ -332,6 +332,33 @@ async fn an_s3_disk_writes_and_reads_with_signed_requests() {
 }
 
 #[tokio::test]
+async fn an_s3_object_is_stored_as_what_it_holds_and_never_as_a_page() {
+    let fake = Fake::new().reply("PUT http://minio.test:9000/files/", Reply::new(200));
+    let disk = s3(&fake, &[]);
+
+    disk.put("notes.txt", "a,b").await.unwrap();
+    disk.put("photo.png", &b"\x89PNG\r\n\x1a\n...."[..]).await.unwrap();
+    // Named for a picture, but a page: it downloads, and runs nothing on the bucket's origin.
+    disk.put("evil.png", "<script>alert(1)</script>").await.unwrap();
+    disk.put("logo.svg", "<svg onload=alert(1)></svg>").await.unwrap();
+
+    let types: Vec<_> = fake
+        .requests()
+        .iter()
+        .map(|sent| sent.header("content-type").unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "text/plain",
+            "image/png",
+            "application/octet-stream",
+            "application/octet-stream"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn an_s3_disk_on_amazon_names_the_bucket_in_the_host_and_keeps_to_its_root() {
     let fake = Fake::new().reply("PUT https://files.s3.eu-west-1.amazonaws.com/", Reply::new(200));
     let disk = Storage::from_config(
@@ -426,4 +453,24 @@ fn only_an_s3_disk_makes_temporary_urls() {
             .unwrap(),
         None
     );
+}
+
+#[tokio::test]
+async fn a_check_leaves_nothing_behind_and_says_where_it_failed() {
+    let folder = Folder::new();
+    let disk = local(&folder);
+    let mut steps = Vec::new();
+    disk.check(|step| steps.push(step.split(' ').next().unwrap().to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(steps, ["write", "read", "size", "list", "delete"]);
+    assert!(disk.list("").await.unwrap().is_empty());
+
+    // A bucket that refuses the write stops at the first step.
+    let fake = Fake::new().reply("PUT http://minio.test:9000/files/", Reply::new(403));
+    let mut steps = Vec::new();
+    let error = s3(&fake, &[]).check(|step| steps.push(step.to_owned())).await;
+    assert!(error.is_err());
+    assert_eq!(steps.len(), 1);
+    assert!(steps[0].starts_with("write lynx-check/"), "{steps:?}");
 }

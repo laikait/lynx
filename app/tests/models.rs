@@ -1,6 +1,8 @@
 //! Models against a real database.
 
-use lynx::{Database, Error, Executor, Model, Query, Tracked, Value, delete, find, group_by, index_by, load, store};
+use lynx::{
+    Database, Error, Executor, Model, Query, Tracked, Value, delete, find, group_by, index_by, insert_many, load, store,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -23,6 +25,7 @@ struct Customer {
 
 impl Model for Customer {
     const TABLE: &'static str = "customers";
+    type Id = i64;
 
     fn id_mut(&mut self) -> &mut Option<i64> {
         &mut self.id
@@ -149,6 +152,7 @@ struct Named {
 
 impl Model for Named {
     const TABLE: &'static str = "customers";
+    type Id = i64;
     const COLUMNS: &'static [&'static str] = &["id", "name"];
 
     fn id_mut(&mut self) -> &mut Option<i64> {
@@ -165,6 +169,7 @@ struct Forgetful {
 
 impl Model for Forgetful {
     const TABLE: &'static str = "customers";
+    type Id = i64;
     const COLUMNS: &'static [&'static str] = &["id"];
 
     fn id_mut(&mut self) -> &mut Option<i64> {
@@ -212,6 +217,7 @@ struct Nested {
 
 impl Model for Nested {
     const TABLE: &'static str = "customers";
+    type Id = i64;
 
     fn id_mut(&mut self) -> &mut Option<i64> {
         &mut self.id
@@ -227,6 +233,7 @@ struct Skipping {
 
 impl Model for Skipping {
     const TABLE: &'static str = "customers";
+    type Id = i64;
 
     fn id_mut(&mut self) -> &mut Option<i64> {
         &mut self.id
@@ -274,6 +281,7 @@ struct Document {
 
 impl Model for Document {
     const TABLE: &'static str = "documents";
+    type Id = i64;
     const VERSION: Option<&'static str> = Some("version");
 
     fn id_mut(&mut self) -> &mut Option<i64> {
@@ -375,4 +383,168 @@ async fn the_version_is_not_for_hand_editing() {
     doc.body = "x".to_owned();
     let error = store(&mut db, &mut doc).await.unwrap_err();
     assert!(error.to_string().contains("version"), "{error}");
+}
+
+// An id the application makes.
+#[derive(Debug, Serialize, Deserialize)]
+struct Tag {
+    id: Option<String>,
+    label: String,
+}
+
+impl Model for Tag {
+    const TABLE: &'static str = "tags";
+    type Id = String;
+
+    fn id_mut(&mut self) -> &mut Option<String> {
+        &mut self.id
+    }
+}
+
+fn tag(id: Option<&str>, label: &str) -> Tag {
+    Tag {
+        id: id.map(str::to_owned),
+        label: label.to_owned(),
+    }
+}
+
+async fn tags() -> Database {
+    let mut db = Database::open("sqlite::memory:", 1).unwrap();
+    db.execute("CREATE TABLE tags (id TEXT PRIMARY KEY, label TEXT)", Vec::new())
+        .await
+        .unwrap();
+    db
+}
+
+#[tokio::test]
+async fn a_model_may_have_an_id_it_brings_itself() {
+    let mut db = tags().await;
+    let mut rust = Tracked::new(tag(Some("rust"), "Rust"));
+    assert!(store(&mut db, &mut rust).await.unwrap());
+    assert_eq!(rust.id.as_deref(), Some("rust"));
+    assert!(!store(&mut db, &mut rust).await.unwrap());
+
+    let mut found = find::<Tag>(&mut db, "rust".to_owned()).await.unwrap().unwrap();
+    assert_eq!(found.label, "Rust");
+    assert!(found.changes().unwrap().is_empty());
+    assert!(find::<Tag>(&mut db, "go".to_owned()).await.unwrap().is_none());
+
+    found.label = "The Rust language".to_owned();
+    assert!(store(&mut db, &mut found).await.unwrap());
+    let row = Query::table("tags").first(&mut db).await.unwrap().unwrap();
+    assert_eq!(row.text("label").unwrap(), "The Rust language");
+
+    // The id of a stored model is not one to change.
+    *found.id_mut() = Some("rust-lang".to_owned());
+    assert!(found.changes().is_err());
+    *found.id_mut() = Some("rust".to_owned());
+
+    // The database cannot choose it for the model, and two rows cannot share one.
+    let nameless = store(&mut db, &mut Tracked::new(tag(None, "Nameless"))).await;
+    assert!(nameless.unwrap_err().to_string().contains("give it one"));
+    assert!(
+        store(&mut db, &mut Tracked::new(tag(Some("rust"), "Again")))
+            .await
+            .is_err()
+    );
+
+    assert!(delete(&mut db, found).await.unwrap());
+    assert!(find::<Tag>(&mut db, "rust".to_owned()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn many_models_are_inserted_at_once_or_not_at_all() {
+    let mut db = database().await;
+    let people: Vec<Customer> = (0..5).map(|_| ada()).collect();
+    assert_eq!(insert_many(&mut db, people).await.unwrap(), 5);
+    assert_eq!(Query::table("customers").count(&mut db).await.unwrap(), 5);
+    assert_eq!(insert_many(&mut db, Vec::<Customer>::new()).await.unwrap(), 0);
+
+    // Some with an id and some without name different columns.
+    let mixed = vec![Customer { id: Some(50), ..ada() }, ada()];
+    assert!(insert_many(&mut db, mixed).await.is_err());
+
+    // Many more than one statement holds.
+    let many: Vec<Customer> = (0..20_000).map(|_| ada()).collect();
+    assert_eq!(insert_many(&mut db, many).await.unwrap(), 20_000);
+    assert_eq!(Query::table("customers").count(&mut db).await.unwrap(), 20_005);
+
+    // One that cannot go in takes the rest with it, in a statement of its own or several.
+    let mut db = tags().await;
+    let clash = vec![tag(Some("a"), "A"), tag(Some("b"), "B"), tag(Some("a"), "Again")];
+    assert!(insert_many(&mut db, clash).await.is_err());
+    assert_eq!(Query::table("tags").count(&mut db).await.unwrap(), 0);
+    let nameless = insert_many(&mut db, vec![tag(None, "Nameless")]).await;
+    assert!(nameless.unwrap_err().to_string().contains("give it one"));
+    let fine = vec![tag(Some("a"), "A"), tag(Some("b"), "B")];
+    assert_eq!(insert_many(&mut db, fine).await.unwrap(), 2);
+    assert!(find::<Tag>(&mut db, "b".to_owned()).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn many_documents_start_at_version_one() {
+    let mut db = documents().await;
+    let new = |title: &str| Document {
+        id: None,
+        title: title.to_owned(),
+        body: String::new(),
+        version: 9,
+    };
+
+    assert_eq!(insert_many(&mut db, vec![new("a"), new("b")]).await.unwrap(), 2);
+
+    let versions: Vec<i64> = Query::table("documents")
+        .get(&mut db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.int("version").unwrap())
+        .collect();
+    assert_eq!(versions, [1, 1]);
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Page {
+    slug: Option<String>,
+    title: String,
+}
+
+impl Model for Page {
+    const TABLE: &'static str = "pages";
+    const KEY: &'static str = "slug";
+    type Id = String;
+
+    fn id_mut(&mut self) -> &mut Option<String> {
+        &mut self.slug
+    }
+}
+
+#[tokio::test]
+async fn the_id_column_may_have_another_name() {
+    let mut db = Database::open("sqlite::memory:", 1).unwrap();
+    db.execute("CREATE TABLE pages (slug TEXT PRIMARY KEY, title TEXT)", Vec::new())
+        .await
+        .unwrap();
+    let page = |slug: &str, title: &str| Page {
+        slug: Some(slug.to_owned()),
+        title: title.to_owned(),
+    };
+
+    store(&mut db, &mut Tracked::new(page("about", "About"))).await.unwrap();
+    assert_eq!(insert_many(&mut db, vec![page("team", "Team")]).await.unwrap(), 1);
+    let mut about = find::<Page>(&mut db, "about".to_owned()).await.unwrap().unwrap();
+    about.title = "About us".to_owned();
+    store(&mut db, &mut about).await.unwrap();
+
+    let titles: Vec<String> = Query::table("pages")
+        .order_by("slug")
+        .get(&mut db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.text("title").unwrap().to_owned())
+        .collect();
+    assert_eq!(titles, ["About us", "Team"]);
+    assert!(delete(&mut db, about).await.unwrap());
+    assert!(find::<Page>(&mut db, "about".to_owned()).await.unwrap().is_none());
 }

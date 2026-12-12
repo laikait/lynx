@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use lynx::{
-    Config, Database, Encrypter, Engine, Executor, Model, Query, Row, Tracked, find, generate_key, load, reseal, store,
+    Config, Database, Encrypter, Engine, Executor, Model, Query, Row, Tracked, find, generate_key, insert_many, load,
+    reseal, store,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,7 @@ struct Customer {
 
 impl Model for Customer {
     const TABLE: &'static str = "customers";
+    type Id = i64;
     const ENCRYPTED: &'static [&'static str] = &["tax_number", "note"];
 
     fn id_mut(&mut self) -> &mut Option<i64> {
@@ -126,6 +128,7 @@ struct Misnamed {
 
 impl Model for Misnamed {
     const TABLE: &'static str = "customers";
+    type Id = i64;
     const ENCRYPTED: &'static [&'static str] = &["taxnumber"];
 
     fn id_mut(&mut self) -> &mut Option<i64> {
@@ -251,4 +254,79 @@ async fn an_insert_inside_a_transaction_stays_part_of_it() {
     transaction.commit().await.unwrap();
     let found = find::<Customer>(&mut db, customer.id.unwrap()).await.unwrap().unwrap();
     assert_eq!(found.tax_number, "GB123");
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Secret {
+    id: Option<String>,
+    value: String,
+}
+
+impl Model for Secret {
+    const TABLE: &'static str = "secrets";
+    type Id = String;
+    const ENCRYPTED: &'static [&'static str] = &["value"];
+
+    fn id_mut(&mut self) -> &mut Option<String> {
+        &mut self.id
+    }
+}
+
+fn secret(id: Option<&str>, value: &str) -> Secret {
+    Secret {
+        id: id.map(str::to_owned),
+        value: value.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn a_token_is_made_for_a_text_id_and_works_with_no_other() {
+    let mut plain = Database::open("sqlite::memory:", 1).unwrap();
+    plain
+        .execute("CREATE TABLE secrets (id TEXT PRIMARY KEY, value TEXT)", Vec::new())
+        .await
+        .unwrap();
+    let encrypter = encrypter(&generate_key().unwrap(), &[]);
+    let mut db = plain.with_cipher(encrypter.clone());
+
+    let mut one = Tracked::new(secret(Some("one"), "alpha"));
+    store(&mut db, &mut one).await.unwrap();
+    let token = Query::table("secrets")
+        .filter("id", "=", "one")
+        .first(&mut db)
+        .await
+        .unwrap()
+        .unwrap()
+        .text("value")
+        .unwrap()
+        .to_owned();
+    assert_eq!(encrypter.decrypt(&token, "secrets.value:one").as_deref(), Some("alpha"));
+    assert_eq!(encrypter.decrypt(&token, "secrets.value:two"), None);
+    assert_eq!(
+        find::<Secret>(&mut db, "one".to_owned()).await.unwrap().unwrap().value,
+        "alpha"
+    );
+
+    // Many at once, each sealed for its own id; one that brings none cannot be.
+    let batch = vec![secret(Some("two"), "beta"), secret(Some("three"), "gamma")];
+    assert_eq!(insert_many(&mut db, batch).await.unwrap(), 2);
+    assert_eq!(
+        find::<Secret>(&mut db, "three".to_owned())
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "gamma"
+    );
+    let mut customers = database().await.with_cipher(encrypter);
+    let without = insert_many(&mut customers, vec![ada().into_inner()]).await;
+    assert!(without.unwrap_err().to_string().contains("bring its id"));
+
+    // A token moved to another row does not decrypt there.
+    Query::table("secrets")
+        .filter("id", "=", "two")
+        .update(&mut db, vec![("value", token.into())])
+        .await
+        .unwrap();
+    assert!(find::<Secret>(&mut db, "two".to_owned()).await.is_err());
 }

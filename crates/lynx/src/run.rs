@@ -672,6 +672,7 @@ fn with_builtins(booted: Booted, base: &Path, logs: &Logs) -> Result<Commands> {
 
     queue_commands(&mut commands)?;
     webhook_commands(&mut commands)?;
+    storage_commands(&mut commands)?;
     crate::system_commands::commands(&mut commands)?;
     crate::update_commands::commands(&mut commands)?;
     crate::deploy_commands::commands(&mut commands)?;
@@ -892,6 +893,76 @@ fn queue_commands(commands: &mut Commands) -> Result<()> {
         .flag("retry-all", None);
 
     Ok(())
+}
+
+fn storage_commands(commands: &mut Commands) -> Result<()> {
+    commands
+        .add(
+            "storage:disks",
+            ENGINE,
+            |_: Input, storage: Arc<lynx_storage::Storage>| async move {
+                let default = storage.default_name().map(str::to_owned);
+                for name in storage.names() {
+                    let disk = storage.disk(&name)?;
+                    let mark = if default.as_deref() == Some(name.as_str()) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let seen = if disk.shared() {
+                        ""
+                    } else {
+                        "  (this process or machine only)"
+                    };
+                    println!("{mark} {name:<16} {}{seen}", disk.describe());
+                }
+                Ok(())
+            },
+        )?
+        .describe("List the storage disks, the default marked with *.");
+
+    commands
+        .add(
+            "storage:list",
+            ENGINE,
+            |input: Input, storage: Arc<lynx_storage::Storage>| async move {
+                let disk = disk_named(&input, &storage)?;
+                let prefix = input.value("prefix").unwrap_or("");
+                let files = disk.list(prefix).await?;
+                for file in &files {
+                    println!("{file}");
+                }
+                println!("{} file(s) on {}", files.len(), disk.describe());
+                Ok(())
+            },
+        )?
+        .describe("List the files of a disk, at most 10,000, below a prefix if given.")
+        .option("disk", None, None)
+        .option("prefix", None, None);
+
+    commands
+        .add(
+            "storage:check",
+            ENGINE,
+            |input: Input, storage: Arc<lynx_storage::Storage>| async move {
+                let disk = disk_named(&input, &storage)?;
+                println!("checking {}", disk.describe());
+                disk.check(|step| println!("  {step}")).await?;
+                println!("the disk works");
+                Ok(())
+            },
+        )?
+        .describe("Write, read, list and delete a small file, to prove a disk's settings and credentials work.")
+        .option("disk", None, None);
+
+    Ok(())
+}
+
+fn disk_named(input: &Input, storage: &lynx_storage::Storage) -> Result<lynx_storage::Disk> {
+    match input.value("disk").filter(|name| !name.is_empty()) {
+        Some(name) => storage.disk(name),
+        None => storage.default_disk(),
+    }
 }
 
 fn webhook_commands(commands: &mut Commands) -> Result<()> {

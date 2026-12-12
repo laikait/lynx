@@ -49,6 +49,9 @@ const URL_SET: &AsciiSet = &CONTROLS
     .add(b'{')
     .add(b'}');
 
+// Where `Disk::check` keeps its file, so that it lists that folder and not the whole disk.
+const CHECK_FOLDER: &str = "lynx-check";
+
 /// Where files really are. A driver is handed paths [`Disk`] has already
 /// checked, so it only has to keep, find and remove.
 pub trait Driver: Send + Sync {
@@ -174,6 +177,50 @@ impl Disk {
 
     pub fn describe(&self) -> String {
         self.driver.describe()
+    }
+
+    /// Writes a small file, reads it back, looks for it in a list and deletes it,
+    /// saying each step before it is taken, so that a failure shows which one:
+    /// a way to prove a disk's settings and credentials. The file is deleted
+    /// whatever went wrong.
+    pub async fn check(&self, mut step: impl FnMut(&str)) -> Result<()> {
+        const CONTENT: &str = "LYNX storage check";
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = format!("{CHECK_FOLDER}/{}-{nanos}.txt", std::process::id());
+        step(&format!("write {path}"));
+        self.put(&path, CONTENT).await?;
+        let result = self.check_written(&path, CONTENT, &mut step).await;
+        if result.is_err() {
+            let _ = self.delete(&path).await;
+        }
+        result?;
+        step("delete");
+        if !self.delete(&path).await? {
+            return Err(Error::internal("the file written was gone before it was deleted"));
+        }
+        if self.exists(&path).await? {
+            return Err(Error::internal("the file is still there after it was deleted"));
+        }
+        Ok(())
+    }
+
+    async fn check_written(&self, path: &str, content: &str, step: &mut impl FnMut(&str)) -> Result<()> {
+        step("read");
+        if self.get_text(path).await?.as_deref() != Some(content) {
+            return Err(Error::internal("what was read is not what was written"));
+        }
+        step("size");
+        if self.size(path).await? != Some(content.len() as u64) {
+            return Err(Error::internal("the size is not that of what was written"));
+        }
+        step("list");
+        if !self.list(CHECK_FOLDER).await?.iter().any(|file| file == path) {
+            return Err(Error::internal("the file written is not in the list"));
+        }
+        Ok(())
     }
 
     /// Whether other instances of the application see what is kept here.
@@ -376,6 +423,11 @@ impl Storage {
 
     pub fn names(&self) -> Vec<String> {
         self.disks.keys().cloned().collect()
+    }
+
+    /// The name of the default disk, if there is one.
+    pub fn default_name(&self) -> Option<&str> {
+        self.default.as_deref()
     }
 }
 

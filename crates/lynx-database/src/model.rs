@@ -22,13 +22,74 @@ use serde::de::DeserializeOwned;
 use crate::write::columns;
 use crate::{Executor, Query, Row, Value};
 
-const ID: &str = "id";
+/// What a model's id can be: an integer the database chooses, or a text (a UUID,
+/// a slug) that the model brings.
+pub trait ModelId: Clone + PartialEq + fmt::Debug + fmt::Display + Send + Sync + 'static {
+    /// Whether the database chooses a new row's id. If not, a model has its id
+    /// before it is stored.
+    const CHOSEN_BY_DATABASE: bool;
 
-/// A struct stored as one row of a table with an integer `id` column. Its
-/// fields, as `serde` names them, are the columns; `#[serde(skip)]` leaves one
-/// out. A row is read straight into the fields, past any constructor.
+    fn value(&self) -> Value;
+
+    /// The id a column holds. `None` for a value of another kind.
+    fn from_value(value: &Value) -> Option<Self>;
+
+    /// The id the database chose, if ids of this kind are chosen by it.
+    fn chosen(id: i64) -> Option<Self>;
+}
+
+impl ModelId for i64 {
+    const CHOSEN_BY_DATABASE: bool = true;
+
+    fn value(&self) -> Value {
+        Value::Int(*self)
+    }
+
+    fn from_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::Int(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn chosen(id: i64) -> Option<Self> {
+        Some(id)
+    }
+}
+
+impl ModelId for String {
+    const CHOSEN_BY_DATABASE: bool = false;
+
+    fn value(&self) -> Value {
+        Value::Text(self.clone())
+    }
+
+    fn from_value(value: &Value) -> Option<Self> {
+        match value {
+            Value::Text(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    fn chosen(_: i64) -> Option<Self> {
+        None
+    }
+}
+
+/// A struct stored as one row of a table with an `id` column, an integer unless
+/// [`Model::Id`] says otherwise. Its fields, as `serde` names them, are the
+/// columns; `#[serde(skip)]` leaves one out. A row is read straight into the
+/// fields, past any constructor.
 pub trait Model: Serialize + DeserializeOwned + Send {
     const TABLE: &'static str;
+
+    /// `i64`, which the database chooses for a new row, or `String`, which the
+    /// model must have before it is stored (a UUID the application makes, a
+    /// slug). A text id is never changed once stored, as an integer one is not.
+    type Id: ModelId;
+
+    /// The column of the id, which is also the field's name.
+    const KEY: &'static str = "id";
 
     /// The columns [`find`] and [`load`] read: every field's, `id` included. A
     /// query that selects columns of its own keeps them.
@@ -49,8 +110,9 @@ pub trait Model: Serialize + DeserializeOwned + Send {
     /// that is inserted starts at 1.
     const VERSION: Option<&'static str> = None;
 
-    /// The field holding `id`: `None` until the model is stored.
-    fn id_mut(&mut self) -> &mut Option<i64>;
+    /// The field holding the id: `None` until the model is stored, if the
+    /// database chooses it.
+    fn id_mut(&mut self) -> &mut Option<Self::Id>;
 
     /// The field of [`Model::VERSION`]. Only [`store`] changes it.
     fn version_mut(&mut self) -> Option<&mut i64> {
@@ -118,7 +180,7 @@ impl<M: Model> Tracked<M> {
     fn difference(&self, now: Vec<(String, Value)>) -> Result<(Vec<(String, Value)>, Vec<(String, Value)>)> {
         let Some(stored) = &self.stored else {
             // No id yet means the database chooses one.
-            let all = now.iter().filter(|(c, v)| c != ID || *v != Value::Null);
+            let all = now.iter().filter(|(c, v)| c != M::KEY || *v != Value::Null);
             return Ok((all.cloned().collect(), now));
         };
         let find =
@@ -136,7 +198,7 @@ impl<M: Model> Tracked<M> {
             .filter(|(c, v)| find(stored, c).as_ref() != Some(v))
             .cloned()
             .collect();
-        if changed.iter().any(|(c, _)| c == ID) {
+        if changed.iter().any(|(c, _)| c == M::KEY) {
             return Err(Error::internal(format!(
                 "the id of a stored {} model was changed",
                 M::TABLE
@@ -154,11 +216,11 @@ impl<M: Model> Tracked<M> {
         })
     }
 
-    fn stored_id(&self) -> Option<i64> {
-        self.stored.as_ref()?.iter().find_map(|(c, v)| match v {
-            Value::Int(id) if c == ID => Some(*id),
-            _ => None,
-        })
+    fn stored_id(&self) -> Option<M::Id> {
+        let stored = self.stored.as_ref()?;
+        stored
+            .iter()
+            .find_map(|(c, v)| (c == M::KEY).then(|| M::Id::from_value(v)).flatten())
     }
 }
 
@@ -186,8 +248,8 @@ impl<M> DerefMut for Tracked<M> {
 }
 
 /// The model with this id.
-pub async fn find<M: Model>(on: &mut dyn Executor, id: i64) -> Result<Option<Tracked<M>>> {
-    let query = Query::table(M::TABLE).filter(ID, "=", id);
+pub async fn find<M: Model>(on: &mut dyn Executor, id: M::Id) -> Result<Option<Tracked<M>>> {
+    let query = Query::table(M::TABLE).key(M::KEY).filter(M::KEY, "=", id.value());
     Ok(load(on, query.limit(1)).await?.into_iter().next())
 }
 
@@ -238,6 +300,12 @@ pub async fn store<M: Model>(on: &mut dyn Executor, tracked: &mut Tracked<M>) ->
     }
     let now = columns(&tracked.model)?;
     check_encrypted::<M>(&now)?;
+    if tracked.is_new() && !M::Id::CHOSEN_BY_DATABASE && tracked.model.id_mut().is_none() {
+        return Err(Error::internal(format!(
+            "a {} model has an id the database does not choose: give it one before it is stored",
+            M::TABLE
+        )));
+    }
     let (mut changed, mut now) = tracked.difference(now)?;
     if changed.is_empty() {
         if tracked.is_new() {
@@ -246,8 +314,8 @@ pub async fn store<M: Model>(on: &mut dyn Executor, tracked: &mut Tracked<M>) ->
         return Ok(false);
     }
     if let Some(id) = tracked.stored_id() {
-        seal::<M>(on, &mut changed, Some(id))?;
-        let mut row = Query::table(M::TABLE).filter(ID, "=", id);
+        seal::<M>(on, &mut changed, Some(id.to_string()))?;
+        let mut row = Query::table(M::TABLE).filter(M::KEY, "=", id.value());
         if let (Some(column), Some(version)) = (M::VERSION, tracked.stored_version()) {
             // Only if nobody has written it since it was read; then it is one more.
             row = row.filter(column, "=", version);
@@ -256,7 +324,7 @@ pub async fn store<M: Model>(on: &mut dyn Executor, tracked: &mut Tracked<M>) ->
             now.retain(|(c, _)| c != column);
             now.push((column.to_owned(), Value::Int(version + 1)));
             if row.update(on, borrowed(&changed)).await? == 0 {
-                return Err(gone_or_stale::<M>(on, id).await?);
+                return Err(gone_or_stale::<M>(on, &id).await?);
             }
             if let Some(field) = tracked.model.version_mut() {
                 *field = version + 1;
@@ -266,9 +334,9 @@ pub async fn store<M: Model>(on: &mut dyn Executor, tracked: &mut Tracked<M>) ->
         }
     } else {
         let id = insert::<M>(on, changed).await?;
+        now.retain(|(c, _)| c != M::KEY);
+        now.push((M::KEY.to_owned(), id.value()));
         *tracked.model.id_mut() = Some(id);
-        now.retain(|(c, _)| c != ID);
-        now.push((ID.to_owned(), Value::Int(id)));
     }
     tracked.stored = Some(now);
     Ok(true)
@@ -289,13 +357,13 @@ pub async fn delete<M: Model>(on: &mut dyn Executor, tracked: Tracked<M>) -> Res
     let id = tracked
         .stored_id()
         .ok_or_else(|| Error::internal("a model that was never stored cannot be deleted"))?;
-    let mut row = Query::table(M::TABLE).filter(ID, "=", id);
+    let mut row = Query::table(M::TABLE).filter(M::KEY, "=", id.value());
     if let (Some(column), Some(version)) = (M::VERSION, tracked.stored_version()) {
         row = row.filter(column, "=", version);
         if row.delete(on).await? > 0 {
             return Ok(true);
         }
-        return match gone_or_stale::<M>(on, id).await? {
+        return match gone_or_stale::<M>(on, &id).await? {
             Error::Stale(message) => Err(Error::Stale(message)),
             _ => Ok(false),
         };
@@ -304,8 +372,11 @@ pub async fn delete<M: Model>(on: &mut dyn Executor, tracked: Tracked<M>) -> Res
 }
 
 // A write that changed no row: the row has gone, or it has another version.
-async fn gone_or_stale<M: Model>(on: &mut dyn Executor, id: i64) -> Result<Error> {
-    let there = Query::table(M::TABLE).filter(ID, "=", id).exists(on).await?;
+async fn gone_or_stale<M: Model>(on: &mut dyn Executor, id: &M::Id) -> Result<Error> {
+    let there = Query::table(M::TABLE)
+        .filter(M::KEY, "=", id.value())
+        .exists(on)
+        .await?;
     Ok(match there {
         true => Error::Stale(format!(
             "a {} row was changed by somebody else since it was read",
@@ -343,20 +414,20 @@ fn check_version<M: Model>(tracked: &mut Tracked<M>) -> Result<()> {
 
 // A token names its row, and the database may choose the id only on insert.
 // Such a row is written first with tokens for no id, which never decrypt, and
-// then again for its id, both in one transaction.
-async fn insert<M: Model>(on: &mut dyn Executor, mut row: Vec<(String, Value)>) -> Result<i64> {
-    let chosen = row.iter().find_map(|(c, v)| match v {
-        Value::Int(id) if c == ID => Some(*id),
-        _ => None,
-    });
+// then again for its id, both in one transaction. A model that brings its id
+// needs neither.
+async fn insert<M: Model>(on: &mut dyn Executor, mut row: Vec<(String, Value)>) -> Result<M::Id> {
+    let chosen = row
+        .iter()
+        .find_map(|(c, v)| (c == M::KEY).then(|| M::Id::from_value(v)).flatten());
     let again: Vec<_> = row
         .iter()
         .filter(|(c, v)| chosen.is_none() && M::ENCRYPTED.contains(&c.as_str()) && *v != Value::Null)
         .cloned()
         .collect();
-    seal::<M>(on, &mut row, chosen)?;
+    seal::<M>(on, &mut row, chosen.as_ref().map(ToString::to_string))?;
     if again.is_empty() {
-        return Query::table(M::TABLE).insert_id(on, borrowed(&row)).await;
+        return insert_row::<M>(on, &row, chosen).await;
     }
     let own = match on.begin_own() {
         Some(begin) => Some(begin.await?),
@@ -370,16 +441,86 @@ async fn insert<M: Model>(on: &mut dyn Executor, mut row: Vec<(String, Value)>) 
     Ok(id)
 }
 
+// The row, and its id: the one it brought, else the one the database chose.
+async fn insert_row<M: Model>(on: &mut dyn Executor, row: &[(String, Value)], brought: Option<M::Id>) -> Result<M::Id> {
+    let query = Query::table(M::TABLE).key(M::KEY);
+    if let Some(id) = brought {
+        query.insert(on, borrowed(row)).await?;
+        return Ok(id);
+    }
+    let id = query.insert_id(on, borrowed(row)).await?;
+    M::Id::chosen(id).ok_or_else(|| {
+        Error::internal(format!(
+            "the id of a {} model is not one the database chooses",
+            M::TABLE
+        ))
+    })
+}
+
 async fn insert_then_seal<M: Model>(
     on: &mut dyn Executor,
     row: Vec<(String, Value)>,
     mut again: Vec<(String, Value)>,
-) -> Result<i64> {
-    let id = Query::table(M::TABLE).insert_id(on, borrowed(&row)).await?;
-    seal::<M>(on, &mut again, Some(id))?;
-    let inserted = Query::table(M::TABLE).filter(ID, "=", id);
+) -> Result<M::Id> {
+    let id = insert_row::<M>(on, &row, None).await?;
+    seal::<M>(on, &mut again, Some(id.to_string()))?;
+    let inserted = Query::table(M::TABLE).filter(M::KEY, "=", id.value());
     inserted.update(on, borrowed(&again)).await?;
     Ok(id)
+}
+
+/// Inserts new models, as many to a statement as fit, and says how many rows
+/// were written. For an import, not for a person signing up: nothing comes back,
+/// so there are no ids and the models are not tracked; [`find`] or [`load`] what
+/// is needed afterwards. They are written in a transaction of their own, unless
+/// `on` is one, so all go in or none do.
+///
+/// Every model is new, and either all bring their id or none does. A model with
+/// encrypted fields must bring its id, as the encryption names it. A model with
+/// a [`Model::VERSION`] starts at 1.
+pub async fn insert_many<M: Model>(on: &mut dyn Executor, models: Vec<M>) -> Result<u64> {
+    let mut rows = Vec::with_capacity(models.len());
+    for mut model in models {
+        if M::VERSION.is_some() {
+            let field = model.version_mut().ok_or_else(|| {
+                Error::internal(format!(
+                    "the model {} names a version and gives no version_mut",
+                    M::TABLE
+                ))
+            })?;
+            *field = 1;
+        }
+        let mut row = columns(&model)?;
+        check_encrypted::<M>(&row)?;
+        let brought = model.id_mut().clone();
+        if brought.is_none() && !M::Id::CHOSEN_BY_DATABASE {
+            return Err(Error::internal(format!(
+                "a {} model has an id the database does not choose: give it one before it is stored",
+                M::TABLE
+            )));
+        }
+        if brought.is_none() && row.iter().any(|(c, _)| M::ENCRYPTED.contains(&c.as_str())) {
+            return Err(Error::internal(format!(
+                "a {} model has encrypted fields and so must bring its id: a token is made for it",
+                M::TABLE
+            )));
+        }
+        row.retain(|(c, v)| c != M::KEY || *v != Value::Null);
+        seal::<M>(on, &mut row, brought.map(|id| id.to_string()))?;
+        rows.push(row);
+    }
+    let query = Query::table(M::TABLE).key(M::KEY);
+    let batch = || rows.iter().map(|row| borrowed(row)).collect::<Vec<_>>();
+    let own = match on.begin_own() {
+        Some(begin) => Some(begin.await?),
+        None => None,
+    };
+    let Some(mut transaction) = own else {
+        return query.insert_many(on, batch()).await;
+    };
+    let written = query.insert_many(&mut transaction, batch()).await?;
+    transaction.commit().await?;
+    Ok(written)
 }
 
 fn borrowed(row: &[(String, Value)]) -> Vec<(&str, Value)> {
@@ -390,14 +531,14 @@ fn borrowed(row: &[(String, Value)]) -> Vec<(&str, Value)> {
 fn check_encrypted<M: Model>(columns: &[(String, Value)]) -> Result<()> {
     for name in M::ENCRYPTED {
         let value = columns.iter().find(|(c, _)| c == name).map(|(_, v)| v);
-        if *name == ID || !matches!(value, Some(Value::Text(_) | Value::Null)) {
+        if *name == M::KEY || !matches!(value, Some(Value::Text(_) | Value::Null)) {
             return Err(unfit::<M>(name, "is not a text field of the model"));
         }
     }
     Ok(())
 }
 
-fn seal<M: Model>(on: &dyn Executor, changed: &mut [(String, Value)], id: Option<i64>) -> Result<()> {
+fn seal<M: Model>(on: &dyn Executor, changed: &mut [(String, Value)], id: Option<String>) -> Result<()> {
     for (column, value) in changed {
         if let Value::Text(text) = value
             && M::ENCRYPTED.contains(&column.as_str())
@@ -405,7 +546,7 @@ fn seal<M: Model>(on: &dyn Executor, changed: &mut [(String, Value)], id: Option
             let cipher = on
                 .cipher()
                 .ok_or_else(|| unfit::<M>(column, "has no cipher to encrypt it"))?;
-            *text = cipher.seal(text, &purpose::<M>(column, id))?;
+            *text = cipher.seal(text, &purpose::<M>(column, id.as_deref()))?;
         }
     }
     Ok(())
@@ -417,7 +558,11 @@ fn open<M: Model>(on: &dyn Executor, row: &mut Row) -> Result<()> {
     if M::ENCRYPTED.is_empty() {
         return Ok(());
     }
-    let id = row.int(ID)?;
+    let at = row.columns.iter().position(|c| c == M::KEY);
+    let id = at
+        .and_then(|at| M::Id::from_value(&row.values[at]))
+        .ok_or_else(|| Error::internal(format!("the id of a {} model was not read", M::TABLE)))?
+        .to_string();
     for name in M::ENCRYPTED {
         let at = row.columns.iter().position(|c| c == name);
         let at = at.ok_or_else(|| unfit::<M>(name, "was not read"))?;
@@ -427,7 +572,7 @@ fn open<M: Model>(on: &dyn Executor, row: &mut Row) -> Result<()> {
                 let cipher = on
                     .cipher()
                     .ok_or_else(|| unfit::<M>(name, "has no cipher to decrypt it"))?;
-                let value = cipher.open(token, &purpose::<M>(name, Some(id)));
+                let value = cipher.open(token, &purpose::<M>(name, Some(&id)));
                 row.values[at] = Value::Text(value.ok_or_else(|| unfit::<M>(name, "does not decrypt"))?);
             }
             _ => return Err(unfit::<M>(name, "does not decrypt")),
@@ -437,9 +582,8 @@ fn open<M: Model>(on: &dyn Executor, row: &mut Row) -> Result<()> {
 }
 
 // A token is good in the one column of the one row it was made for.
-fn purpose<M: Model>(column: &str, id: Option<i64>) -> String {
-    let id = id.map_or_else(String::new, |id| id.to_string());
-    format!("{}.{column}:{id}", M::TABLE)
+fn purpose<M: Model>(column: &str, id: Option<&str>) -> String {
+    format!("{}.{column}:{}", M::TABLE, id.unwrap_or_default())
 }
 
 // Names the column and never the value.

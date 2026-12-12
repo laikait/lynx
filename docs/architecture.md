@@ -848,12 +848,16 @@ As in LPHP, a model is not an active record: it has no `save` or `delete` of its
 
 **Optimistic locking.** Two people open the same record and both save: the second would silently undo the first. A model with `const VERSION: Option<&str> = Some("version")` (and `version_mut` giving the field) has an integer column that counts writes. A new row starts at 1. `store` and `delete` change the row only if it still has the version the model was loaded with, and `store` raises it by one, in the model as well as in the row. If somebody got there first the answer is `Error::Stale`, which a request turns into a **409** ("Somebody else changed this. Reload it and try again."); a row that has gone is still a 404. Nothing changed means nothing written and no new version. The version is not edited by hand: a changed one is an error. One database round trip more is spent only when the write found no row, to tell the two cases apart. It covers models, not rows written with `Query`. Hidden form fields can carry the version to the next request: load the row, set the fields the form sent, and give the version it was shown by comparing it before `store`.
 
+**Ids.** `type Id` is `i64`, which the database chooses for a new row, or `String`, which the model brings: a UUID the application makes, a slug. A model with a text id must have it before `store`, which is the insert (the model is new until it is stored, whatever its id), and an id that is already taken is the database's unique violation. `find(db, "rust".to_owned())` takes the type. An id never changes once stored. The column is `id`, or what `const KEY` says, which is also the field's name. Encrypted fields of a text-id model are sealed for `<table>.<column>:<id>`, as an integer's are, and in one insert, since the id is known. Other types (`u64`, `Uuid`) are not ids: write the text.
+
+**Many at once.** `insert_many(db, models)` inserts new models in as few statements as fit (a multi-row `INSERT`, split by the parameters a statement takes), in a transaction of its own unless `db` is one, and says how many rows were written. It is for imports: nothing comes back, so there are no ids (the database does not give those of a multi-row insert on every server) and no tracked models. All of the models bring an id or none does; a model with encrypted fields must bring it, as the token is made for it; a model with a version starts it at 1. LPHP's `insertMany` takes rows, not models, and encrypts them the same way.
+
 Differences from LPHP:
 
 - **No identity map.** Each load is its own copy. Two copies that change one column overwrite each other, and there is no version check.
 - **No relation declarations or `related()`.** A repository loads related rows with `filter_in`, matches them with `index_by` or `group_by`, and returns a type that holds both, so a relation nobody loaded does not compile.
 - **Models can be serialised**, because that is how their columns are read. What goes into a response is the handler's choice, not something the type prevents.
-- Ids are integers, and the column is `id`.
+- A model's id is an integer or text, as LPHP's `int|string`, but its type is the model's own, not whatever the database returns. `KEY` names the column, as LPHP's `key()` does; a composite key cannot be expressed, in LPHP either.
 - A row fills the fields directly, past any constructor; LPHP builds a model through its constructor.
 - `skip_serializing_if` on a field that then disappears is an error, not a silent lost change.
 - Encrypted fields are listed in `Model::ENCRYPTED`, not marked with an attribute.
@@ -1110,8 +1114,11 @@ secret = "..."
 - A mistake in the settings (no bucket, no key, an endpoint that is not `http://` or `https://` and a host) stops the boot; nothing is sent until a file is asked for.
 - `delete` asks first whether the file is there, since S3 answers a delete the same either way: two requests, so the answer can be stale if another instance writes or deletes the file between them.
 - `list` pages through the bucket 1,000 keys at a time, up to the same 10,000. A key that is not a path a disk takes (a `folder/` made in a console) is left out.
-- `put` sends the whole file in one request, so 5 GiB at most, the S3 limit; `max_bytes` (256 MiB unless set) is the real one. Files are written as `application/octet-stream`.
+- `put` sends the whole file in one request, so 5 GiB at most, the S3 limit; `max_bytes` (256 MiB unless set) is the real one.
+- **Content types are worked out from what a file holds**, not from its name, as LPHP does: PNG, JPEG, GIF, WebP, PDF, MP3, MP4 and plain text keep theirs, and everything else is stored as `application/octet-stream`, which browsers download. The bucket serves an object under the type it was stored with, to whoever has its address, on the bucket's own origin, so an upload of HTML or SVG must not be a page there, whatever it is called. Plain text means UTF-8 with no control characters but tab and line breaks, and not beginning with `<`. LPHP asks `finfo`, which knows many more types; LYNX looks at the first bytes only, so a type it does not know downloads. There is no way to choose a type per file.
 - `disk.temporary_url(path, Duration::from_secs(300))` is a presigned address that fetches a private file without credentials until the time is up (at most 7 days). Anyone who has it can use it. On `local` and `memory` it is `None`.
+
+**Commands.** `storage:disks` lists the disks, the default marked, and whether other instances see them. `storage:list [--disk <name>] [--prefix <folder>]` lists a disk's files, at most 10,000. `storage:check [--disk <name>]` writes a small file to `lynx-check/`, reads it back, looks at its size, finds it in a list and deletes it, saying each step first, and exits 1 at the first that fails: the way to prove an S3 bucket's name, region and credentials before relying on them. On a local disk it leaves the empty folder `lynx-check/`. LPHP has no storage commands.
 
 A disk with `url` set can say where a browser fetches a file from (`disk.url(path)`). **This application does not serve a disk.** Without a `url`, files are private and only code reads them; serve them through a route that decides who may have which, or let a web server or CDN serve a folder.
 
@@ -1278,10 +1285,9 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | HTTP client | Pooling and HTTP/2 (left out on purpose), a body read piece by piece in code, HTTPS and SOCKS proxies; pages that show a subscriber a webhook's attempts |
 | Queue | A memory limit on systems other than Linux |
 | Scheduler | A `redis` lock store |
-| Storage | Streaming a file in or out (so S3 multipart uploads past 5 GiB), signed temporary URLs for a local disk (routes have `SignedUrls`), content types on S3, `storage:*` commands, serving a disk |
+| Storage | Streaming a file in or out (so S3 multipart uploads past 5 GiB), signed temporary URLs for a local disk (routes have `SignedUrls`), serving a disk |
 | Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |
 | Observability | Profiling (statements, hooks and time per request); shipping logs to another service, `syslog` |
-| Models | Non-integer ids, version checks, batch store |
 | Validation | Describing a schema, query strings, files |
 | System | Limit filters; disk space on Windows |
 | Updates | Signed releases and bundles (only a checksum from the same place); deploying without stopping the services; undoing migrations with a deploy |

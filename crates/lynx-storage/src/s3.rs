@@ -163,6 +163,7 @@ impl S3Driver {
         query: &[(String, String)],
         body: Bytes,
     ) -> Result<lynx_client::Response> {
+        let content_type = media_type(&body);
         let hash = if body.is_empty() {
             EMPTY_HASH.to_owned()
         } else {
@@ -183,7 +184,7 @@ impl S3Driver {
             request = request.header(name, value);
         }
         if !body.is_empty() {
-            request = request.body(body, Some("application/octet-stream"));
+            request = request.body(body, Some(content_type));
         }
         request.send().await
     }
@@ -522,9 +523,76 @@ fn unescape(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// The `Content-Type` an object is stored with, and so served with, worked out
+/// from what the file holds and not from what anybody called it. Only a type a
+/// browser shows without running anything is kept: images, a PDF, plain text,
+/// MP3 and MP4. Everything else, HTML, SVG, XML and script included, is stored
+/// as `application/octet-stream`, which browsers download: the bucket serves an
+/// object under the type it was stored with, to whoever has its address, on the
+/// bucket's origin.
+fn media_type(body: &[u8]) -> &'static str {
+    const DOWNLOAD: &str = "application/octet-stream";
+    let starts = |prefix: &[u8]| body.starts_with(prefix);
+    if starts(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if starts(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if starts(b"GIF87a") || starts(b"GIF89a") {
+        "image/gif"
+    } else if body.len() >= 12 && starts(b"RIFF") && &body[8..12] == b"WEBP" {
+        "image/webp"
+    } else if starts(b"%PDF-") {
+        "application/pdf"
+    } else if starts(b"ID3") || (body.len() >= 2 && body[0] == 0xFF && body[1] & 0xE0 == 0xE0) {
+        "audio/mpeg"
+    } else if body.len() >= 8 && &body[4..8] == b"ftyp" {
+        "video/mp4"
+    } else if plain_text(body) {
+        "text/plain"
+    } else {
+        DOWNLOAD
+    }
+}
+
+// Text that is not markup: valid UTF-8 with no control characters but the
+// ordinary ones, and not beginning with `<`, as HTML, SVG and XML do.
+fn plain_text(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let ordinary = |c: char| !c.is_control() || matches!(c, '\t' | '\n' | '\r');
+    !text.is_empty() && text.chars().all(ordinary) && !text.trim_start().starts_with('<')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_a_browser_shows_without_running_anything_keeps_its_type() {
+        let cases: [(&[u8], &str); 12] = [
+            (b"\x89PNG\r\n\x1a\nrest", "image/png"),
+            (&[0xFF, 0xD8, 0xFF, 0xE0], "image/jpeg"),
+            (b"GIF89a....", "image/gif"),
+            (b"RIFF\x00\x00\x00\x00WEBPVP8 ", "image/webp"),
+            (b"%PDF-1.7", "application/pdf"),
+            (b"ID3\x04", "audio/mpeg"),
+            (b"\x00\x00\x00\x18ftypmp42", "video/mp4"),
+            (b"just words\nand more", "text/plain"),
+            (b"<html><script>alert(1)</script>", "application/octet-stream"),
+            (
+                b"  <svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+                "application/octet-stream",
+            ),
+            (b"\x00\x01\x02 binary", "application/octet-stream"),
+            (b"", "application/octet-stream"),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(media_type(body), expected, "{:?}", String::from_utf8_lossy(body));
+        }
+        // A file named .png that holds a page is a page.
+        assert_eq!(media_type(b"<!doctype html><title>x"), "application/octet-stream");
+    }
 
     // The examples of Amazon's "Signature Calculations for the Authorization
     // Header" and "Query String Authentication" pages.

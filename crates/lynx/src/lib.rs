@@ -23,8 +23,8 @@ pub use lynx_core::{
 };
 pub use lynx_database::{
     Aggregate, Capability, Conditions, Connections, CursorPage, Database, Dialect, Executor, ForeignAction, ForeignKey,
-    Isolation, JoinClause, Model, Page, Query, Raw, Row, Table, Tables, Tracked, Transaction, TransactionOptions,
-    Value, delete, find, group_by, index_by, load, reseal, store, supports,
+    Isolation, JoinClause, Model, ModelId, Page, Query, Raw, Row, Table, Tables, Tracked, Transaction,
+    TransactionOptions, Value, delete, find, group_by, index_by, insert_many, load, reseal, store, supports,
 };
 pub use lynx_feature::{FEATURE_ACTIVE, Feature, Features, Flag, Flags};
 pub use lynx_http::{
