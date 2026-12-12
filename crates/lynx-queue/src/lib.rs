@@ -1,13 +1,16 @@
 //! Work put off until later. `queue.store` decides where it waits, not the code
 //! that pushes it: `sync` (the default) runs a job there and then, `database`
-//! keeps it in the `jobs` table until `queue:work` takes it.
+//! keeps it in the `jobs` table until `queue:work` takes it, `file` in one file
+//! on this machine, and `memory` in this process.
 
 mod job;
+mod local;
 mod store;
 
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -20,6 +23,7 @@ pub use job::{Handler, Job};
 pub use store::{CORRELATION_MIGRATION, CORRELATION_MIGRATION_NAME, Count, Failed, MIGRATION, MIGRATION_NAME};
 
 use job::Run;
+use local::Local;
 use store::Claimed;
 
 /// After a job was pushed.
@@ -66,7 +70,7 @@ async fn carrying<T>(correlation: Option<CorrelationId>, work: impl Future<Outpu
 pub struct JobEvent {
     pub name: String,
     pub queue: String,
-    /// The row in `jobs`. None under `sync`.
+    /// The row in `jobs`, or the job's number in the file or memory. None under `sync`.
     pub id: Option<i64>,
     /// 0 when queued, then 1 for the first run.
     pub attempt: u32,
@@ -139,25 +143,53 @@ pub fn resident_memory() -> Option<u64> {
 /// What `config/queue.toml` says.
 #[derive(Debug, Clone)]
 pub struct QueueSettings {
-    deferred: bool,
+    store: Where,
     connection: Option<String>,
     tries: u32,
     timeout: Duration,
 }
 
+/// Where jobs wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Where {
+    Sync,
+    Database,
+    Memory,
+    File(PathBuf),
+}
+
+// A relative path is below the storage folder, as the log's is.
+fn file_in(path: &str, folder: Option<&Path>) -> Result<PathBuf> {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return Ok(path.join("jobs.json"));
+    }
+    let folder =
+        folder.ok_or_else(|| Error::boot("queue.file.path is relative, and this application has no storage folder"))?;
+    if path.components().any(|part| !matches!(part, Component::Normal(_))) {
+        return Err(Error::boot(
+            "queue.file.path is relative, so it cannot hold . or ..: write a path from the storage folder, or an absolute one",
+        ));
+    }
+    Ok(folder.join(path).join("jobs.json"))
+}
+
 impl QueueSettings {
-    pub fn from_config(config: &Config) -> Result<Self> {
-        let deferred = match config.str("queue.store").unwrap_or("sync") {
-            "sync" => false,
-            "database" => true,
+    /// `folder` is what a relative `queue.file.path` is below (`storage/`).
+    pub fn from_config(config: &Config, folder: Option<&Path>) -> Result<Self> {
+        let store = match config.str("queue.store").unwrap_or("sync") {
+            "sync" => Where::Sync,
+            "database" => Where::Database,
+            "memory" => Where::Memory,
+            "file" => Where::File(file_in(config.str("queue.file.path").unwrap_or("queue"), folder)?),
             other => {
                 return Err(Error::boot(format!(
-                    "queue.store is \"{other}\": it can be sync or database"
+                    "queue.store is \"{other}\": it can be sync, database, memory or file"
                 )));
             }
         };
         Ok(Self {
-            deferred,
+            store,
             connection: config
                 .str("queue.connection")
                 .filter(|c| !c.is_empty())
@@ -182,6 +214,8 @@ pub struct Queue {
     hooks: Arc<Hooks>,
     // Without an application key the data is stored as it is.
     cipher: Option<Arc<dyn Cipher>>,
+    // Where `memory` and `file` keep their jobs.
+    local: Option<Local>,
     handlers: OnceLock<HashMap<&'static str, Registered>>,
 }
 
@@ -212,6 +246,13 @@ fn random() -> u64 {
     }
 }
 
+// How a worker ends a job it took.
+enum End<'a> {
+    Done,
+    Again(Duration, &'a str),
+    GiveUp(&'a str),
+}
+
 fn event(name: &str, queue: &str, id: Option<i64>, attempt: u32) -> JobEvent {
     JobEvent {
         name: name.to_owned(),
@@ -230,11 +271,17 @@ impl Queue {
         hooks: Arc<Hooks>,
         cipher: Option<Arc<dyn Cipher>>,
     ) -> Self {
+        let local = match &settings.store {
+            Where::Memory => Some(Local::memory()),
+            Where::File(path) => Some(Local::file(path.clone())),
+            Where::Sync | Where::Database => None,
+        };
         Self {
             settings,
             connections,
             hooks,
             cipher,
+            local,
             handlers: OnceLock::new(),
         }
     }
@@ -273,13 +320,27 @@ impl Queue {
 
     /// Whether a pushed job waits for a worker. False under `sync`.
     pub fn deferred(&self) -> bool {
-        self.settings.deferred
+        self.settings.store != Where::Sync
     }
 
-    pub fn describe(&self) -> &'static str {
-        match self.settings.deferred {
-            true => "database (jobs wait for queue:work)",
-            false => "sync (jobs run immediately, where they are pushed)",
+    /// Whether [`Queue::push_in`] works: only the `database` store has a
+    /// transaction for a job to be a part of.
+    pub fn transactional(&self) -> bool {
+        self.settings.store == Where::Database
+    }
+
+    /// Whether the jobs are in this process alone, so that no other process,
+    /// `queue:work` included, could ever see one.
+    pub fn in_this_process(&self) -> bool {
+        self.settings.store == Where::Memory
+    }
+
+    pub fn describe(&self) -> String {
+        match &self.settings.store {
+            Where::Sync => "sync (jobs run immediately, where they are pushed)".to_owned(),
+            Where::Database => "database (jobs wait for queue:work)".to_owned(),
+            Where::Memory => "memory (jobs wait in this process, and no other can work them)".to_owned(),
+            Where::File(path) => format!("file {} (jobs wait for queue:work, on this machine)", path.display()),
         }
     }
 
@@ -318,7 +379,7 @@ impl Queue {
         let registered = self.accepted(job)?;
         let data = serde_json::to_string(job)
             .map_err(|_| Error::internal(format!("the job \"{}\" cannot be written", J::NAME)))?;
-        if !self.settings.deferred {
+        if !self.deferred() {
             return self.run_here(ctx, J::NAME, J::QUEUE, registered, data).await;
         }
         let data = match &self.cipher {
@@ -327,7 +388,15 @@ impl Queue {
         };
         let correlation = correlation(ctx);
         let correlation = correlation.as_ref().map(CorrelationId::as_str);
-        let id = store::insert(&mut self.database()?, J::QUEUE, J::NAME, data, delay, correlation).await?;
+        let id = match &self.local {
+            None => store::insert(&mut self.database()?, J::QUEUE, J::NAME, data, delay, correlation).await?,
+            Some(local) => {
+                let correlation = correlation.map(str::to_owned);
+                local
+                    .change(move |jobs| jobs.insert(J::QUEUE.to_owned(), J::NAME.to_owned(), data, delay, correlation))
+                    .await?
+            }
+        };
         self.announce(JOB_QUEUED, ctx, &event(J::NAME, J::QUEUE, Some(id), 0))
             .await;
         Ok(())
@@ -354,9 +423,9 @@ impl Queue {
         job: &J,
     ) -> Result<()> {
         self.accepted(job)?;
-        if !self.settings.deferred {
+        if !self.transactional() {
             return Err(Error::internal(
-                "a job pushed inside a transaction needs queue.store = \"database\": under sync it would run before the commit",
+                "a job pushed inside a transaction needs queue.store = \"database\": the other stores have no transaction for it to be a part of",
             ));
         }
         let data = serde_json::to_string(job)
@@ -405,9 +474,15 @@ impl Queue {
 
     /// Takes the next due job of a queue and runs it. `None` if there is none.
     pub async fn run_next(&self, queue: &str) -> Result<Option<Outcome>> {
-        let mut database = self.database()?;
         let hold = self.settings.timeout + GRACE;
-        let Some(job) = store::claim(&mut database, queue, hold).await? else {
+        let claimed = match &self.local {
+            None => store::claim(&mut self.database()?, queue, hold).await?,
+            Some(local) => {
+                let (queue, token) = (queue.to_owned(), store::reservation()?);
+                local.change(move |jobs| jobs.claim(&queue, hold, token)).await?
+            }
+        };
+        let Some(job) = claimed else {
             return Ok(None);
         };
         // A job queued by nothing traced starts a chain of its own.
@@ -417,7 +492,7 @@ impl Queue {
             .and_then(CorrelationId::parse)
             .unwrap_or_default();
         let span = tracing::info_span!("job", job = %job.name, job_id = job.id, correlation_id = %correlation);
-        self.run_claimed(database, queue, job, correlation)
+        self.run_claimed(queue, job, correlation)
             .instrument(span)
             .await
             .map(Some)
@@ -432,13 +507,7 @@ impl Queue {
             .unwrap_or(self.settings.tries)
     }
 
-    async fn run_claimed(
-        &self,
-        mut database: Database,
-        queue: &str,
-        job: Claimed,
-        correlation: CorrelationId,
-    ) -> Result<Outcome> {
+    async fn run_claimed(&self, queue: &str, job: Claimed, correlation: CorrelationId) -> Result<Outcome> {
         let ctx = RequestContext::new();
         ctx.insert(correlation.clone());
         let started = u32::try_from(job.attempts).unwrap_or(u32::MAX);
@@ -456,7 +525,7 @@ impl Queue {
 
         let outcome = match result {
             Ok(()) => {
-                store::delete(&mut database, &job).await?;
+                self.end(&job, End::Done).await?;
                 self.announce(JOB_FINISHED, &ctx, &told).await;
                 tracing::info!("job done");
                 Outcome::Done
@@ -464,11 +533,12 @@ impl Queue {
             Err(error) => {
                 told.retrying = told.attempt < tries;
                 let outcome = if told.retrying {
-                    store::release(&mut database, &job, jittered(told.attempt, random()), &error).await?;
+                    self.end(&job, End::Again(jittered(told.attempt, random()), &error))
+                        .await?;
                     tracing::warn!(%error, "job failed, will be tried again");
                     Outcome::Retrying
                 } else {
-                    store::fail(&mut database, &job, &error).await?;
+                    self.end(&job, End::GiveUp(&error)).await?;
                     tracing::error!(%error, "job given up on");
                     Outcome::GaveUp
                 };
@@ -478,6 +548,37 @@ impl Queue {
             }
         };
         Ok(outcome)
+    }
+
+    // What a worker does with a job it took, wherever the jobs are.
+    async fn end(&self, job: &Claimed, end: End<'_>) -> Result<()> {
+        let Some(local) = &self.local else {
+            let mut database = self.database()?;
+            return match end {
+                End::Done => store::delete(&mut database, job).await,
+                End::Again(delay, error) => store::release(&mut database, job, delay, error).await,
+                End::GiveUp(error) => store::fail(&mut database, job, error).await,
+            };
+        };
+        let held = Claimed {
+            id: job.id,
+            name: String::new(),
+            payload: String::new(),
+            attempts: job.attempts,
+            correlation_id: None,
+            reservation: job.reservation.clone(),
+        };
+        match end {
+            End::Done => local.change(move |jobs| jobs.delete(&held)).await,
+            End::Again(delay, error) => {
+                let error = error.to_owned();
+                local.change(move |jobs| jobs.release(&held, delay, &error)).await
+            }
+            End::GiveUp(error) => {
+                let error = error.to_owned();
+                local.change(move |jobs| jobs.fail(&held, &error)).await
+            }
+        }
     }
 
     // As a task of its own, so that a panic ends the job and not the worker, and
@@ -512,7 +613,7 @@ impl Queue {
     /// Runs jobs one at a time until `stop` resolves, or `options` say enough.
     /// A job that is running when `stop` resolves is finished first.
     pub async fn work(&self, options: &WorkOptions, stop: impl Future<Output = ()>) -> Result<Worked> {
-        if !self.settings.deferred {
+        if !self.deferred() {
             return Err(Error::internal(
                 "queue.store is sync: jobs run where they are pushed, and none wait for a worker",
             ));
@@ -557,23 +658,35 @@ impl Queue {
 
     /// How many jobs each queue holds. A queue with none is not listed.
     pub async fn counts(&self) -> Result<Vec<Count>> {
-        store::counts(&mut self.database()?).await
+        match &self.local {
+            None => store::counts(&mut self.database()?).await,
+            Some(local) => local.look(|jobs| jobs.counts()).await,
+        }
     }
 
     /// The latest jobs given up on, newest first.
     pub async fn failed(&self, limit: u64) -> Result<Vec<Failed>> {
-        store::failed(&mut self.database()?, limit).await
+        match &self.local {
+            None => store::failed(&mut self.database()?, limit).await,
+            Some(local) => local.look(move |jobs| jobs.failed(limit)).await,
+        }
     }
 
     /// Queues a failed job again with its attempts reset, or with `None` every
     /// one. Returns how many.
     pub async fn retry(&self, id: Option<i64>) -> Result<u64> {
-        store::retry(&mut self.database()?, id).await
+        match &self.local {
+            None => store::retry(&mut self.database()?, id).await,
+            Some(local) => local.change(move |jobs| jobs.retry(id)).await,
+        }
     }
 
     /// Deletes a failed job.
     pub async fn forget(&self, id: i64) -> Result<bool> {
-        store::forget(&mut self.database()?, id).await
+        match &self.local {
+            None => store::forget(&mut self.database()?, id).await,
+            Some(local) => local.change(move |jobs| jobs.forget(id)).await,
+        }
     }
 }
 

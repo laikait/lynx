@@ -5,16 +5,19 @@
 //! nothing called is simply missed.
 
 mod cron;
+mod file;
 mod store;
 
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use lynx_core::{
-    Binder, Bound, BoxFuture, Config, Error, HookKey, Hooks, Inject, RequestContext, Result, Services, binder,
+    Binder, Bound, BoxFuture, Config, Error, HookKey, Hooks, Inject, RequestContext, Result, Services, SharedFile,
+    binder,
 };
 use lynx_database::{Connections, Database};
 use lynx_queue::{Job, Queue};
@@ -310,20 +313,49 @@ impl<'a> ScheduleCollector<'a> {
 pub struct ScheduleSettings {
     timezone: String,
     connection: Option<String>,
+    // Where the locks are kept, if in a file and not in the database.
+    file: Option<PathBuf>,
 }
 
 impl ScheduleSettings {
-    pub fn from_config(config: &Config) -> Result<Self> {
+    /// `folder` is what a relative `scheduler.file.path` is below (`storage/`).
+    pub fn from_config(config: &Config, folder: Option<&Path>) -> Result<Self> {
         let text = |key: &str| config.str(key).filter(|v| !v.is_empty());
         let timezone = text("scheduler.timezone")
             .or_else(|| text("app.timezone"))
             .unwrap_or("UTC");
         zone(timezone).map_err(|e| Error::boot(format!("scheduler.timezone: {e}")))?;
+        let file = match text("scheduler.store").unwrap_or("database") {
+            "database" => None,
+            "file" => Some(lock_file(text("scheduler.file.path").unwrap_or("scheduler"), folder)?),
+            other => {
+                return Err(Error::boot(format!(
+                    "scheduler.store is \"{other}\": it can be database or file"
+                )));
+            }
+        };
         Ok(Self {
             timezone: timezone.to_owned(),
             connection: text("scheduler.connection").map(str::to_owned),
+            file,
         })
     }
+}
+
+// A relative path is below the storage folder, as the log's is.
+fn lock_file(path: &str, folder: Option<&Path>) -> Result<PathBuf> {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return Ok(path.join("locks.json"));
+    }
+    let folder = folder
+        .ok_or_else(|| Error::boot("scheduler.file.path is relative, and this application has no storage folder"))?;
+    if path.components().any(|part| !matches!(part, Component::Normal(_))) {
+        return Err(Error::boot(
+            "scheduler.file.path is relative, so it cannot hold . or ..: write a path from the storage folder, or an absolute one",
+        ));
+    }
+    Ok(folder.join(path).join("locks.json"))
 }
 
 fn zone(name: &str) -> Result<TimeZone, String> {
@@ -419,6 +451,8 @@ pub struct Scheduler {
     connections: Arc<Connections>,
     queue: Arc<Queue>,
     hooks: Arc<Hooks>,
+    // Where the locks are, if in a file and not in the database.
+    locks: Option<SharedFile>,
     entries: OnceLock<Vec<Entry>>,
 }
 
@@ -430,6 +464,7 @@ impl Scheduler {
         hooks: Arc<Hooks>,
     ) -> Self {
         Self {
+            locks: settings.file.clone().map(SharedFile::new),
             settings,
             connections,
             queue,
@@ -583,7 +618,6 @@ impl Scheduler {
         ctx: &RequestContext,
         started: &ScheduleRun,
     ) -> Result<Ended> {
-        let mut database = self.database()?;
         let now = timestamp(SystemTime::now())?.as_second();
         let want = Want {
             task: &entry.task.id,
@@ -591,7 +625,7 @@ impl Scheduler {
             minute,
             lock: entry.lock,
         };
-        let owner = match store::claim(&mut database, &want).await? {
+        let owner = match self.take(&want).await? {
             Claim::Taken(owner) => owner,
             Claim::AlreadyRan => return Ok(Ended::skipped("it was already run for this minute")),
             Claim::Running(until) => {
@@ -603,9 +637,24 @@ impl Scheduler {
         self.announce(SCHEDULE_STARTED, ctx, started).await;
         let ended = self.execute(entry, commands, ctx.clone()).await;
         if let Some(owner) = owner {
-            store::release(&mut database, &entry.task.id, &owner).await?;
+            self.give_back(&entry.task.id, &owner).await?;
         }
         Ok(ended)
+    }
+
+    // The locks are in the database, or in a file if `scheduler.store` says.
+    async fn take(&self, want: &Want<'_>) -> Result<Claim> {
+        match &self.locks {
+            Some(file) => file::claim(file, want, store::owner()?).await,
+            None => store::claim(&mut self.database()?, want).await,
+        }
+    }
+
+    async fn give_back(&self, task: &str, owner: &str) -> Result<()> {
+        match &self.locks {
+            Some(file) => file::release(file, task, owner).await,
+            None => store::release(&mut self.database()?, task, owner).await,
+        }
     }
 
     // As a task of its own, so that a panic ends this schedule and not the run,
@@ -659,14 +708,20 @@ impl Scheduler {
     /// The ids of the tasks locked now.
     pub async fn running(&self) -> Result<Vec<String>> {
         let now = timestamp(SystemTime::now())?.as_second();
-        store::held(&mut self.database()?, now).await
+        match &self.locks {
+            Some(file) => file::held(file, now).await,
+            None => store::held(&mut self.database()?, now).await,
+        }
     }
 
     /// Takes away a task's lock, as after a machine died in the middle of it.
     /// Whether there was one.
     pub async fn unlock(&self, id: &str) -> Result<bool> {
         let id = &self.find(id)?.task.id;
-        store::unlock(&mut self.database()?, id).await
+        match &self.locks {
+            Some(file) => file::unlock(file, id).await,
+            None => store::unlock(&mut self.database()?, id).await,
+        }
     }
 }
 

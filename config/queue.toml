@@ -1,8 +1,12 @@
 # Where work put off until later waits. "sync" runs it at once, where it is
 # pushed, and needs nothing else. "database" keeps it in the jobs table until
-# a worker takes it: run `migrate`, then keep `queue:work` running.
-# QUEUE_STORE overrides this.
+# a worker takes it: run `migrate`, then keep `queue:work` running. "file" keeps
+# it in one file for workers on this machine, and "memory" in this process, for
+# tests. QUEUE_STORE overrides this.
 store = "sync"
+
+# For "file". The folder of jobs.json, below storage/ unless it is absolute.
+# file.path = "queue"
 
 # For "database". How often a job is tried before it is given up on, and how many
 # seconds one try may take.

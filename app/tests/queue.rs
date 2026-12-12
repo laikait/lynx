@@ -300,7 +300,7 @@ fn two_jobs_of_one_name_or_an_unknown_store_stop_the_boot() {
     assert!(problem.contains("probe.say"), "{problem}");
 
     let mut config = Config::default();
-    config.set("queue.store", "memory");
+    config.set("queue.store", "redis");
     assert!(Engine::new(config, "no-such-directory").boot().is_err());
 }
 
@@ -364,4 +364,126 @@ async fn under_sync_a_job_cannot_wait_for_a_commit_and_is_refused() {
         .unwrap_err();
     assert!(error.to_string().contains("queue.store"), "{error}");
     assert!(said(&booted).is_empty());
+}
+
+// Booted as another process of the same machine would be, with `queue.store` as
+// given and a storage folder to keep a file in.
+async fn boot_beside(store: &str, folder: &std::path::Path, tries: u64) -> Booted {
+    let mut config = Config::default();
+    config.set("database.connections.default.url", "sqlite::memory:");
+    config.set("queue.store", store);
+    config.set("queue.tries", tries);
+    Engine::new(config, "no-such-directory")
+        .storage(folder)
+        .module("Probe", probe)
+        .boot()
+        .unwrap()
+}
+
+fn until_empty() -> WorkOptions {
+    WorkOptions {
+        until_empty: true,
+        ..WorkOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn in_memory_a_worker_of_the_same_process_takes_what_was_pushed() {
+    let booted = boot_beside("memory", std::path::Path::new("unused"), 1).await;
+    let (queue, ctx) = (queue(&booted), RequestContext::new());
+    assert!(queue.deferred() && queue.in_this_process() && !queue.transactional());
+
+    queue.push(&ctx, &Say("now".to_owned())).await.unwrap();
+    queue
+        .later(&ctx, Duration::from_secs(3600), &Say("tomorrow".to_owned()))
+        .await
+        .unwrap();
+    queue.push(&ctx, &Trouble::Error).await.unwrap();
+    let counts = queue.counts().await.unwrap();
+    let held: Vec<_> = counts.iter().map(|c| (c.queue.as_str(), c.waiting)).collect();
+    assert_eq!(held, [("default", 2), ("risky", 1)]);
+    assert!(said(&booted).is_empty(), "nothing runs where it is pushed");
+
+    let worked = queue.work(&until_empty(), std::future::pending()).await.unwrap();
+    assert_eq!((worked.done, said(&booted)), (1, vec!["now".to_owned()]));
+
+    // One try, so the first failure is the last: it is kept until tried again or forgotten.
+    assert_eq!(queue.run_next("risky").await.unwrap(), Some(Outcome::GaveUp));
+    let failed = queue.failed(10).await.unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].error.as_deref(), Some("it did not work"));
+    assert_eq!(queue.retry(None).await.unwrap(), 1);
+    assert_eq!(queue.run_next("risky").await.unwrap(), Some(Outcome::GaveUp));
+    assert!(queue.forget(failed[0].id).await.unwrap());
+    assert!(queue.failed(10).await.unwrap().is_empty());
+
+    // A job inside a transaction needs a table to be a part of.
+    let mut tx = database(&booted).begin().await.unwrap();
+    let error = queue
+        .push_in(&ctx, &mut tx, &Say("early".to_owned()))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("transaction"), "{error}");
+}
+
+#[tokio::test]
+async fn in_a_file_every_process_of_the_machine_shares_the_jobs() {
+    let folder = std::path::PathBuf::from(format!("E:/ClaudeTemp/lynx/tmp/queue-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+
+    let web = boot_beside("file", &folder, 3).await;
+    let worker = boot_beside("file", &folder, 3).await;
+    let (web_queue, worker_queue, ctx) = (queue(&web), queue(&worker), RequestContext::new());
+    assert!(web_queue.describe().contains("jobs.json"));
+
+    for word in ["one", "two"] {
+        web_queue.push(&ctx, &Say(word.to_owned())).await.unwrap();
+    }
+    web_queue.push(&ctx, &Trouble::Error).await.unwrap();
+    assert!(folder.join("queue/jobs.json").is_file());
+    assert!(!folder.join("queue/jobs.lock").exists(), "its lock is given back");
+
+    // What the web process pushed, the worker runs, and the web process sees it done.
+    let worked = worker_queue.work(&until_empty(), std::future::pending()).await.unwrap();
+    assert_eq!(
+        (worked.done, said(&worker)),
+        (2, vec!["one".to_owned(), "two".to_owned()])
+    );
+    assert!(said(&web).is_empty());
+    let counts = web_queue.counts().await.unwrap();
+    assert_eq!(counts.len(), 1);
+    assert_eq!((counts[0].queue.as_str(), counts[0].waiting), ("risky", 1));
+
+    // Two workers at once never run a job twice.
+    for n in 0..20 {
+        web_queue.push(&ctx, &Say(format!("n{n}"))).await.unwrap();
+    }
+    let (a, b) = (web_queue.clone(), worker_queue.clone());
+    let (one, two) = tokio::join!(
+        async move { a.work(&until_empty(), std::future::pending()).await.unwrap() },
+        async move { b.work(&until_empty(), std::future::pending()).await.unwrap() },
+    );
+    assert_eq!(one.done + two.done, 20);
+    let mut ran = said(&web);
+    ran.extend(said(&worker).into_iter().filter(|w| w.starts_with('n')));
+    ran.sort();
+    ran.dedup();
+    assert_eq!(ran.len(), 20, "{ran:?}");
+    assert_eq!(said(&web).len() + said(&worker).len() - 2, 20, "none ran twice");
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_relative_file_cannot_climb_out_of_the_storage_folder() {
+    let mut config = Config::default();
+    config.set("queue.store", "file");
+    config.set("queue.file.path", "../elsewhere");
+    let engine = Engine::new(config, "no-such-directory").storage("storage");
+    assert!(engine.boot().err().unwrap().to_string().contains("queue.file.path"));
+
+    let mut config = Config::default();
+    config.set("queue.store", "file");
+    let error = Engine::new(config, "no-such-directory").boot().err().unwrap();
+    assert!(error.to_string().contains("storage folder"), "{error}");
 }

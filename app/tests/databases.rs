@@ -1925,6 +1925,34 @@ async fn the_cache_in_the_database_is_one_cache_for_everyone() {
         assert!(cache.lock("brief", 1).unwrap().acquire().await.unwrap(), "{url}");
         assert!(!brief.release().await.unwrap(), "{url}");
 
+        // Of many that miss at once, one makes the value.
+        let made = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let (cache, made) = (cache.clone(), made.clone());
+            tasks.push(tokio::spawn(async move {
+                cache
+                    .remember("crowded", || async {
+                        made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        Ok(9)
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), 9, "{url}");
+        }
+        assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1, "{url}");
+
+        // A tag takes away what carries it.
+        let tagged = cache.tags(&["posts", "blog"]).unwrap();
+        tagged.set("p1", &1).await.unwrap();
+        assert_eq!(tagged.get::<i32>("p1").await.unwrap(), Some(1), "{url}");
+        cache.flush_tag("blog").await.unwrap();
+        assert_eq!(tagged.get::<i32>("p1").await.unwrap(), None, "{url}");
+
         // Counters: each of many at once is counted once.
         let counters = cache.counters();
         let mut tasks = Vec::new();

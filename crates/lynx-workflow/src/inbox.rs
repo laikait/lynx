@@ -63,7 +63,7 @@ impl Inbox {
         if !tx.insert_unique(TABLE, row).await? {
             return Ok(false);
         }
-        if self.queue.deferred() {
+        if self.queue.transactional() {
             self.queue.push_in(ctx, &mut tx, job).await?;
             tx.commit().await?;
             return Ok(true);

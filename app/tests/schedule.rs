@@ -109,16 +109,24 @@ fn slow(m: &mut ModuleContext) {
 }
 
 async fn boot(extra: fn(&mut ModuleContext), settings: &[(&str, &str)]) -> Booted {
+    boot_in(extra, settings, None).await
+}
+
+async fn boot_in(
+    extra: fn(&mut ModuleContext),
+    settings: &[(&str, &str)],
+    storage: Option<&std::path::Path>,
+) -> Booted {
     let mut config = Config::default();
     config.set("database.connections.default.url", "sqlite::memory:");
     for (key, value) in settings {
         config.set(key, *value);
     }
-    let booted = Engine::new(config, "no-such-directory")
-        .module("Probe", probe)
-        .module("Extra", extra)
-        .boot()
-        .unwrap();
+    let mut engine = Engine::new(config, "no-such-directory");
+    if let Some(folder) = storage {
+        engine = engine.storage(folder);
+    }
+    let booted = engine.module("Probe", probe).module("Extra", extra).boot().unwrap();
     let database = booted.services.get::<Connections>().unwrap().get(None).unwrap();
     Migrator::new(database, &booted.migrations).migrate().await.unwrap();
     booted
@@ -520,4 +528,73 @@ async fn what_a_command_printed_is_kept_with_its_run() {
     );
     assert_eq!(broken.message, "broken exited 1");
     assert!(call.output.is_empty());
+}
+
+#[tokio::test]
+async fn locks_in_a_file_are_shared_by_every_runner_of_the_machine() {
+    let folder = std::path::PathBuf::from(format!("E:/ClaudeTemp/lynx/tmp/schedule-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let settings = [("scheduler.store", "file")];
+    // Two processes, each with its own database in memory and nothing shared but the file.
+    let (early, late) = (
+        boot_in(nothing, &settings, Some(&folder)).await,
+        boot_in(nothing, &settings, Some(&folder)).await,
+    );
+    // A minute is taken by one runner only.
+    let ran = scheduler(&early).run(monday(), &commands(&early)).await.unwrap();
+    assert!(ran.iter().any(|run| run.outcome == Some(Ran)), "{ran:?}");
+    let again = scheduler(&late)
+        .run(monday() + Duration::from_secs(40), &commands(&late))
+        .await
+        .unwrap();
+    assert!(again.iter().all(|run| run.outcome == Some(Skipped)), "{again:?}");
+
+    let first = boot_in(slow, &settings, Some(&folder)).await;
+    let second = boot_in(slow, &settings, Some(&folder)).await;
+    let (one, two) = (scheduler(&first), scheduler(&second));
+    let (commands_one, commands_two) = (commands(&first), commands(&second));
+
+    // A task one is running is locked for the other.
+    seen(&first).take();
+    let running = {
+        let (one, commands) = (one.clone(), commands_one.clone());
+        tokio::spawn(async move {
+            one.run_one("slow.alone", monday(), true, &commands)
+                .await
+                .unwrap()
+                .unwrap()
+        })
+    };
+    started(&first, "alone").await;
+    assert_eq!(two.running().await.unwrap(), ["slow.alone"]);
+    let refused = two
+        .run_one("slow.alone", monday(), true, &commands_two)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refused.outcome, Some(Skipped));
+    assert!(refused.message.contains("still running"), "{}", refused.message);
+
+    // Taken away by hand, it is free; the first, ending, finds the lock is not its own.
+    assert!(two.unlock("slow.alone").await.unwrap());
+    assert!(!two.unlock("slow.alone").await.unwrap());
+    assert!(one.running().await.unwrap().is_empty());
+    seen(&first).door.add_permits(1);
+    assert_eq!(running.await.unwrap().outcome, Some(Ran));
+    assert!(folder.join("scheduler/locks.json").is_file());
+    assert!(!folder.join("scheduler/locks.lock").exists());
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn a_lock_file_needs_a_place_below_the_storage_folder_and_a_known_store() {
+    let mut config = Config::default();
+    config.set("scheduler.store", "file");
+    let error = Engine::new(config, "no-such-directory").boot().err().unwrap();
+    assert!(error.to_string().contains("storage folder"), "{error}");
+
+    let mut config = Config::default();
+    config.set("scheduler.store", "redis");
+    assert!(Engine::new(config, "no-such-directory").boot().is_err());
 }

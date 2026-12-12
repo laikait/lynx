@@ -9,6 +9,7 @@ mod hooks;
 mod inject;
 mod services;
 mod serving;
+mod shared_file;
 mod trace;
 
 pub use cipher::Cipher;
@@ -21,4 +22,5 @@ pub use hooks::{Filters, HookKey, Hooks, MAX_DEPTH};
 pub use inject::{Binder, Bound, Inject, binder};
 pub use services::{ServiceBuilder, Services};
 pub use serving::{in_web_request, serving};
+pub use shared_file::SharedFile;
 pub use trace::{CorrelationId, RequestId};

@@ -4,5 +4,11 @@
 # The clock their times are read on, such as "Asia/Dhaka".
 timezone = "UTC"
 
+# Where the locks are kept that stop a task running twice. "database" is the
+# schedule_locks table, which every machine shares. "file" is one file, for
+# runners on one machine only.
+# store = "database"
 # The database connection that holds the schedule locks, if not the default one.
 # connection = "default"
+# For "file". The folder of locks.json, below storage/ unless it is absolute.
+# file.path = "scheduler"

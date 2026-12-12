@@ -12,7 +12,7 @@ pub use lynx_auth::{
     AUTH_FAILED, AUTH_LOGIN, AUTH_LOGOUT, AUTH_THROTTLED, AUTHORIZATION_DECISION, Account, Auth, Authorizer, Decision,
     Identity, Passwords, TokenProvider, UserProvider, generate_token, token_fingerprint, totp,
 };
-pub use lynx_cache::{Cache, CacheSettings, DatabaseStore, Lock, MemoryStore, NullStore, Store};
+pub use lynx_cache::{Cache, CacheSettings, DatabaseStore, Lock, MemoryStore, NullStore, Store, Tagged};
 pub use lynx_client::{
     Client, ClientSent, CookieJar, Fake, HTTP_SENT, Multipart, Pending, Recorded, Reply, Response as ClientResponse,
 };

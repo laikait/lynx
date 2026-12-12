@@ -805,6 +805,11 @@ fn queue_commands(commands: &mut Commands) -> Result<()> {
                 max_memory: number(&input, "memory")?.saturating_mul(1024 * 1024),
                 ..WorkOptions::default()
             };
+            if queue.in_this_process() {
+                return Err(Error::internal(
+                    "queue.store is memory: jobs wait in the process that pushed them, so this one has none to work. Use file or database",
+                ));
+            }
             // Before the first job: a stop sent during it must be seen.
             let stop = stop_requested();
             println!("working the queue \"{}\"", options.queue);

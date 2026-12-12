@@ -25,6 +25,14 @@ const LOCK_PREFIX: &str = "lock.";
 const RATE_PREFIX: &str = "rate:";
 // How often `Lock::block` looks again.
 const POLL: Duration = Duration::from_millis(50);
+// How long one caller computes a missing value while others wait for it, and so
+// how long they wait before computing it themselves.
+const COMPUTING: u64 = 30;
+// A tagged value that is given no time of its own: flushing a tag leaves its
+// values behind, unreachable, and a time is what takes them away.
+const TAGGED_TTL: u64 = 86_400;
+const MAX_TAGS: usize = 8;
+const MAX_TAGGED_KEY: usize = 100;
 
 /// What `config/cache.toml` says.
 #[derive(Debug, Clone)]
@@ -231,8 +239,9 @@ impl Cache {
     }
 
     /// The value, or what `compute` makes, which is then kept for the default
-    /// time. Several callers that miss together each compute: take a [`Lock`]
-    /// where that is too much.
+    /// time. Callers that miss together do not all compute: one does, in this
+    /// process or in another that shares the store, and the rest wait for what
+    /// it makes (up to 30 seconds, then they make it themselves).
     pub async fn remember<T, F, Fut>(&self, key: &str, compute: F) -> Result<T>
     where
         T: Serialize + DeserializeOwned,
@@ -261,9 +270,108 @@ impl Cache {
         if let Some(found) = self.get(key).await? {
             return Ok(found);
         }
-        let made = compute().await?;
-        self.put(key, &made, ttl).await?;
+        // Nothing is kept, so there is nothing to wait for.
+        if !self.store.remembers() {
+            return compute().await;
+        }
+        let lock = self.computing(key)?;
+        let deadline = Instant::now() + Duration::from_secs(COMPUTING);
+        while !lock.acquire().await? {
+            tokio::time::sleep(POLL).await;
+            if let Some(found) = self.get(key).await? {
+                return Ok(found);
+            }
+            if Instant::now() >= deadline {
+                // Whoever has it is taking long, or died: not worth waiting for.
+                let made = compute().await?;
+                self.put(key, &made, ttl).await?;
+                return Ok(made);
+            }
+        }
+        // Somebody may have finished between the miss and the lock.
+        let made = match self.get(key).await {
+            Ok(Some(found)) => Ok(found),
+            Ok(None) => match compute().await {
+                Ok(made) => self.put(key, &made, ttl).await.map(|()| made),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        let freed = lock.release().await;
+        let made = made?;
+        freed?;
         Ok(made)
+    }
+
+    // The lock of whoever is making the value of `key`. Named for a hash of the
+    // key, so that a long key does not make a name too long.
+    fn computing(&self, key: &str) -> Result<Lock> {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(self.qualify(key)?.as_bytes());
+        let name: String = hash.iter().take(12).map(|b| format!("{b:02x}")).collect();
+        self.lock(&format!("remember.{name}"), COMPUTING)
+    }
+
+    /// A view of the cache in which what is kept carries `tags` (1 to 8 of them,
+    /// named as a key is, without `:`), so that [`Cache::flush_tag`] can take
+    /// away everything that carries one without knowing its keys.
+    ///
+    /// What is kept under some tags is found only under the same tags: a value
+    /// kept with `["users", "team-7"]` is not seen through `["users"]`. A value
+    /// is kept for a day unless the cache has a time of its own or a call gives
+    /// one, since a flushed value is left unreachable, not deleted, and only
+    /// its time takes it away.
+    pub fn tags(&self, tags: &[&str]) -> Result<Tagged> {
+        if tags.is_empty() || tags.len() > MAX_TAGS {
+            return Err(Error::internal(format!("a tagged cache takes 1 to {MAX_TAGS} tags")));
+        }
+        let mut names = Vec::with_capacity(tags.len());
+        for tag in tags {
+            let valid = !tag.is_empty()
+                && tag.len() <= 64
+                && tag
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            if !valid {
+                return Err(invalid_key(tag, "a tag is letters, digits and . _ - only, up to 64"));
+            }
+            names.push((*tag).to_owned());
+        }
+        names.sort();
+        names.dedup();
+        Ok(Tagged {
+            cache: self.clone(),
+            tags: names,
+        })
+    }
+
+    /// Takes away everything kept with `tag`, together with other tags or not.
+    pub async fn flush_tag(&self, tag: &str) -> Result<()> {
+        self.flush_tags(&[tag]).await
+    }
+
+    /// Takes away everything kept with any of `tags`.
+    pub async fn flush_tags(&self, tags: &[&str]) -> Result<()> {
+        for tag in tags {
+            // Validates the name.
+            self.tags(&[tag])?;
+            // A new version: what was kept under the old one is not found again.
+            self.store
+                .put(&self.qualify(&format!("tag.{tag}"))?, &new_version()?, None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    // The version of a tag, made when it is first asked for. Of several asking
+    // at once the store keeps one, which all of them then read.
+    async fn tag_version(&self, tag: &str) -> Result<String> {
+        let key = self.qualify(&format!("tag.{tag}"))?;
+        if let Some(version) = self.store.get(&key).await? {
+            return Ok(version);
+        }
+        self.store.add(&key, &new_version()?, None).await?;
+        Ok(self.store.get(&key).await?.unwrap_or_default())
     }
 
     /// A lock named `name` that frees itself after `seconds` if nobody
@@ -287,6 +395,90 @@ impl Cache {
 
     pub fn describe(&self) -> String {
         self.store.describe()
+    }
+}
+
+fn new_version() -> Result<String> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(Error::internal)?;
+    Ok(random.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The cache with tags, from [`Cache::tags`]: what is kept through it can be
+/// taken away by the tag.
+pub struct Tagged {
+    cache: Cache,
+    tags: Vec<String>,
+}
+
+impl Tagged {
+    // Where `key` is kept: named for the tags and their versions, so that a
+    // flushed tag makes it a different place.
+    async fn place(&self, key: &str) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        if key.len() > MAX_TAGGED_KEY {
+            return Err(invalid_key(key, "it is too long for a tagged value"));
+        }
+        let mut hash = Sha256::new();
+        for tag in &self.tags {
+            hash.update(tag.as_bytes());
+            hash.update(b"=");
+            hash.update(self.cache.tag_version(tag).await?.as_bytes());
+            hash.update(b";");
+        }
+        let name: String = hash.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect();
+        Ok(format!("tagged.{name}.{key}"))
+    }
+
+    fn ttl(&self) -> u64 {
+        self.cache.ttl.unwrap_or(TAGGED_TTL)
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        self.cache.get(&self.place(key).await?).await
+    }
+
+    pub async fn has(&self, key: &str) -> Result<bool> {
+        self.cache.has(&self.place(key).await?).await
+    }
+
+    /// Keeps the value for the cache's default time, or a day.
+    pub async fn set<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        self.set_for(key, value, self.ttl()).await
+    }
+
+    pub async fn set_for<T: Serialize>(&self, key: &str, value: &T, seconds: u64) -> Result<()> {
+        self.cache.set_for(&self.place(key).await?, value, seconds).await
+    }
+
+    pub async fn delete(&self, key: &str) -> Result<bool> {
+        self.cache.delete(&self.place(key).await?).await
+    }
+
+    /// [`Cache::remember`] for a tagged value, with the same wait for whoever
+    /// is making it.
+    pub async fn remember<T, F, Fut>(&self, key: &str, compute: F) -> Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        self.remember_for(key, self.ttl(), compute).await
+    }
+
+    pub async fn remember_for<T, F, Fut>(&self, key: &str, seconds: u64, compute: F) -> Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        self.cache.remember_for(&self.place(key).await?, seconds, compute).await
+    }
+
+    /// Takes away everything kept with any of these tags.
+    pub async fn flush(&self) -> Result<()> {
+        let tags: Vec<&str> = self.tags.iter().map(String::as_str).collect();
+        self.cache.flush_tags(&tags).await
     }
 }
 
@@ -436,6 +628,96 @@ mod tests {
             .remember::<i32, _, _>("f", || async { Err(Error::internal("no")) })
             .await;
         assert!(failed.is_err() && !cache.has("f").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn callers_that_miss_together_make_the_value_once() {
+        let cache = memory();
+        let made = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let (cache, made) = (cache.clone(), made.clone());
+            tasks.push(tokio::spawn(async move {
+                cache
+                    .remember("slow", || async {
+                        made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Ok(42)
+                    })
+                    .await
+                    .unwrap()
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), 42);
+        }
+        assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The lock is gone, and a failure frees it for the next.
+        assert!(
+            cache
+                .remember::<i32, _, _>("bad", || async { Err(Error::internal("no")) })
+                .await
+                .is_err()
+        );
+        assert_eq!(cache.remember("bad", || async { Ok(1) }).await.unwrap(), 1);
+        // A key too long for a lock name still works.
+        let long = "k".repeat(128);
+        assert_eq!(cache.remember(&long, || async { Ok(2) }).await.unwrap(), 2);
+        // Nothing is waited for where nothing is kept.
+        let null = Cache::new(Arc::new(NullStore));
+        assert_eq!(null.remember("k", || async { Ok(3) }).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_tag_takes_away_everything_that_carries_it() {
+        let cache = memory();
+        let users = cache.tags(&["users"]).unwrap();
+        let both = cache.tags(&["users", "team-7"]).unwrap();
+        let teams = cache.tags(&["team-7"]).unwrap();
+        users.set("a", &1).await.unwrap();
+        both.set("a", &2).await.unwrap();
+        teams.set("a", &3).await.unwrap();
+        cache.set("a", &4).await.unwrap();
+        // Found under the tags it was kept with, and only those.
+        assert_eq!(users.get::<i32>("a").await.unwrap(), Some(1));
+        assert_eq!(both.get::<i32>("a").await.unwrap(), Some(2));
+        assert_eq!(
+            cache.tags(&["team-7", "users"]).unwrap().get::<i32>("a").await.unwrap(),
+            Some(2)
+        );
+
+        cache.flush_tag("users").await.unwrap();
+        assert_eq!(users.get::<i32>("a").await.unwrap(), None);
+        assert_eq!(both.get::<i32>("a").await.unwrap(), None);
+        assert_eq!(teams.get::<i32>("a").await.unwrap(), Some(3));
+        assert_eq!(cache.get::<i32>("a").await.unwrap(), Some(4));
+
+        // Made again after it, and flushed through the view.
+        assert_eq!(users.remember("a", || async { Ok(5) }).await.unwrap(), 5);
+        users.flush().await.unwrap();
+        assert!(!users.has("a").await.unwrap());
+        assert!(users.delete("a").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn tags_and_their_keys_are_checked() {
+        let cache = memory();
+        assert!(cache.tags(&[]).is_err());
+        assert!(cache.tags(&["a", "b", "c", "d", "e", "f", "g", "h", "i"]).is_err());
+        for bad in ["", "a:b", "has space", &"t".repeat(65)] {
+            assert!(cache.tags(&[bad]).is_err(), "{bad}");
+            assert!(cache.flush_tag(bad).await.is_err(), "{bad}");
+        }
+        let tagged = cache.tags(&["a"]).unwrap();
+        assert!(tagged.set(&"k".repeat(101), &1).await.is_err());
+        // A tag names a place in the namespace it was asked in.
+        let users = cache.namespace("users").unwrap();
+        let inside = users.tags(&["a"]).unwrap();
+        tagged.set("k", &1).await.unwrap();
+        inside.set("k", &2).await.unwrap();
+        users.clear().await.unwrap();
+        assert_eq!(tagged.get::<i32>("k").await.unwrap(), Some(1));
+        assert_eq!(inside.get::<i32>("k").await.unwrap(), None);
     }
 
     #[tokio::test]

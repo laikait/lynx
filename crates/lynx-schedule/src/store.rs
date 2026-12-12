@@ -62,7 +62,7 @@ async fn ensure(database: &mut Database, task: &str) -> Result<()> {
     }
 }
 
-fn owner() -> Result<String> {
+pub(crate) fn owner() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(Error::internal)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())

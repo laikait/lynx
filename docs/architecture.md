@@ -912,9 +912,16 @@ Differences from LPHP:
 
 Values kept for a while, and locks, in the `lynx-cache` crate. `config/cache.toml` (or `CACHE_STORE`) says where: `memory` (the default, this process only), `database` (the `cache` table, seen by every instance; run `migrate`), or `null` (nothing is kept). `cache.ttl` is how long a value lasts when stored with no time of its own, `cache.capacity` the most entries of `memory`.
 
-The `Cache` service is handed to handlers like any other. `get::<T>(key)` returns `None` for a miss, and `Some(None)` for a stored `null` if asked for an `Option`; `set`, `set_for(key, value, seconds)`, `has`, `delete`, `clear`, `remember(key, || async { .. })` and `remember_for`. Values are anything `serde` can write, kept as JSON. `namespace("users")` is a part of the cache that `clear` empties alone. A key is up to 128 of letters, digits and `. : _ -`.
+The `Cache` service is handed to handlers like any other. `get::<T>(key)` returns `None` for a miss, and `Some(None)` for a stored `null` if asked for an `Option`; `set`, `set_for(key, value, seconds)`, `has`, `delete`, `clear`, `remember(key, || async { .. })` and `remember_for`, which do not all compute when many miss together (below). Values are anything `serde` can write, kept as JSON. `namespace("users")` is a part of the cache that `clear` empties alone. A key is up to 128 of letters, digits and `. : _ -`.
 
 `cache.lock(name, seconds)` gives a `Lock`: `acquire()` takes it if free, `block(wait)` waits, `release()` frees it only if it is still this lock's, and `run(wait, work)` takes it, runs the work and frees it, whatever the work returns. A lock frees itself after its seconds, so work that dies does not hold it for ever; work that outlasts it may run twice at once. It is not released when dropped. On the `database` store, taking is one insert, so of many at once one gets it; on `null` nobody does.
+
+**One makes the value.** Callers of `remember` that miss together do not all compute: the first takes a lock on the key (`remember.` and a hash of it, in the store, so another instance sharing a `database` store waits too), and the rest poll for what it makes. They wait up to 30 seconds, which is also how long the lock lasts, then compute it themselves, so work that dies or runs long delays the others without stopping them. If the work fails it is the failing caller's error alone, and the lock is freed for the next. It costs a miss one insert and one delete in the `database` store; the `null` store keeps nothing, so nothing waits.
+
+**Tags.** `cache.tags(&["posts", "blog"])` is a view whose `get`, `set`, `set_for`, `has`, `delete`, `remember` and `remember_for` work as the cache's, and `cache.flush_tag("blog")` (or `flush_tags`, or `flush()` on the view) takes away everything kept with that tag, whatever its other tags. A tag is 1 to 64 of letters, digits and `. _ -`; a view takes 1 to 8, and a key through one at most 100.
+- A value is found under the tags it was kept with and no others: kept with `posts` and `blog`, it is not seen through `posts` alone. Order does not matter.
+- Flushing gives the tag a new version, which names where values are kept, so what carried it is not found again; it is not deleted. A tagged value therefore always has a time: the cache's `ttl`, else a day, or the one a call gives, and that time takes it away (`cache:prune` on the `database` store; the `memory` store drops the oldest at its capacity).
+- A tag belongs to the namespace it was asked in, and `clear` on that namespace takes its tags too.
 
 `cache:status`, `cache:clear` and `cache:prune` (delete expired rows: schedule it with `s.command("cache:prune", &[])`) are commands. `database` values are encrypted whenever there is a key, bound to their row, so a value copied to another row does not open. Without a key they are plain text: do not cache secrets then. If the key changes, old values read as misses.
 
@@ -926,7 +933,8 @@ Differences from LPHP:
 - Values are JSON, not PHP serialisation, so a value is a type that `serde` can write: no closures or resources to refuse.
 - `clear` on a namespace leaves namespaces inside it. A store's failure is an error, where LPHP's database store answers a miss or `false`.
 - A key's namespace is what comes before its first `:`, so a key with a `:` and no namespace sits in the namespace before it.
-- Not built: tags, `increment` and `decrement` as values, a stampede guard in `remember`, and a cache of rendered pages or routes.
+- LPHP has neither tags nor a guard in `remember`: its closure runs for every caller that misses. Both are LYNX's own.
+- Not built: `increment` and `decrement` as values (a store has no atomic step for a value, only for rate counters, and one that read and wrote would lose counts), and a cache of rendered pages or routes.
 
 ### HTTP client
 
@@ -1179,8 +1187,10 @@ Pass an id and read the row when the job runs: it may have changed. Pushing a jo
 
 - `sync`, the default: the job runs inside `push`, and its error is the caller's. Nothing else is needed. A delay is ignored.
 - `database`: it waits in the `jobs` table, which `migrate` makes, until a worker takes it. `connection` names another database connection for the table.
+- `file`: it waits in one file, `jobs.json` in `queue.file.path` (`queue` by default, below `storage/` unless absolute), for workers on this machine. A change takes a lock file beside it, writes the new contents next to it and moves them over, so a reader sees the jobs before or after a change, never half; a lock whose holder died is taken over after 30 s. Every change rewrites the whole file, so it is for hundreds of jobs and not millions, and two machines must not share it over a network disk. Retries, backoff, failed jobs and the commands work as with `database`, and `migrate` still makes the table, which nothing then uses.
+- `memory`: it waits in this process and is gone when it ends. It is for tests, and for work a command pushes and then drains itself with `queue.work(..)`; a web request that pushes here loses the job. `queue:work` in another process would find nothing, so it refuses, and `queue:status` there says where jobs wait.
 
-**Outbox.** `queue.push_in(&ctx, &mut tx, &job)` (and `later_in` with a delay) writes the job as a row of the caller's transaction: it is queued if the transaction commits and never existed if it rolls back or is dropped. An order and its confirmation mail are saved together or not at all. The transaction must be on the queue's connection. Under `sync` nothing can wait for a commit, so it is refused; it needs `store = "database"`. `job.queued` is not announced, because the job is not queued until the commit.
+**Outbox.** `queue.push_in(&ctx, &mut tx, &job)` (and `later_in` with a delay) writes the job as a row of the caller's transaction: it is queued if the transaction commits and never existed if it rolls back or is dropped. An order and its confirmation mail are saved together or not at all. The transaction must be on the queue's connection. Under `sync` nothing can wait for a commit, and a file or memory has no transaction, so it is refused; it needs `store = "database"` (`queue.transactional()` says whether that is so). `job.queued` is not announced, because the job is not queued until the commit.
 
 **Workers.** `queue:work` takes one job at a time from one queue (`--queue`, `default` unless said) until it is interrupted or sent `SIGTERM`, finishing the job in hand first. Run more processes to do more at once. `--max-jobs`, `--max-time` (seconds) and `--until-empty` bound a run, and it exits 1 if it gave up on a job. `--memory` (MB) stops it between jobs once its resident memory passes the limit, for systemd to start it again; it reads `VmRSS` in `/proc/self/status`, so on a system without it a limit is refused rather than ignored. Any number of workers, on any number of machines, may share the table: a job is claimed by one `UPDATE` that only succeeds if it is still as it was read.
 
@@ -1197,7 +1207,7 @@ Pass an id and read the row when the job runs: it may have changed. Pushing a jo
 Differences from LPHP:
 
 - A job is declared with `m.job(..)`, where LPHP finds the class by its name.
-- There are two stores, not four: no `file` or `memory`.
+- There are the same four stores. LPHP's `file` store is a directory with a file for each job, listed in the order they are due; LYNX's is one file that is read and written whole, which is simpler to make safe and slower with many jobs. Like LPHP's, it is for one machine.
 - `timeout` stops the job, where LPHP's only limits the claim.
 - The data is encrypted, where LPHP signs it.
 - The queue is a property of the job's type, not an argument of `push`.
@@ -1223,7 +1233,7 @@ A **command** runs as this program again, in a process of its own with the same 
 
 **Conditions.** `.when(|ctx, primary: Arc<Primary>| async move { Ok(primary.is_me()) })` takes the context and any services, and is asked each time the task is due, before its lock and with `--force` too. Only `Ok(true)` runs the task; `Ok(false)` skips it, and an error or panic is a failure.
 
-**Not twice.** A task is locked while it runs and skipped if it is still locked, unless `.allow_overlapping()`. The lock lapses after an hour (`.lock_for(..)`) in case whoever held it died; `schedule:unlock --id <id>` removes it at once. Each scheduled minute is also taken by one runner only, so several machines may call `schedule:run`. Locks are in the `schedule_locks` table, which `migrate` makes.
+**Not twice.** A task is locked while it runs and skipped if it is still locked, unless `.allow_overlapping()`. The lock lapses after an hour (`.lock_for(..)`) in case whoever held it died; `schedule:unlock --id <id>` removes it at once. Each scheduled minute is also taken by one runner only, so several machines may call `schedule:run`. Locks are in the `schedule_locks` table, which `migrate` makes, or, with `scheduler.store = "file"`, in `locks.json` in `scheduler.file.path` (`scheduler`, below `storage/`), for runners on one machine: it is a file that every change takes a lock on and rewrites, as the queue's `file` store is, and the table is then not used.
 
 **Commands.** `schedule:list` shows each task and when it is next due. `schedule:run` exits 1 if a task failed; the others still run, after a panic too. `--id <id>` runs only that one, if due, and `--force` with it runs it whatever the time, still not beside itself. `--dry-run` says what would run and runs nothing; it does not ask conditions, which may do work, and marks the tasks that have one. `schedule:list` marks them `(when)`.
 
@@ -1233,7 +1243,7 @@ A **command** runs as this program again, in a process of its own with the same 
 
 Differences from LPHP:
 
-- The only lock store is the database.
+- The lock stores are the database and a file, not Redis. A file is for one machine; several machines need the database.
 - A command runs in a process of its own, not in the scheduler's.
 - A scheduled job is a value, so it may carry data, and its queue is its type's (no `onQueue`).
 - `schedule:list` shows the cron expression, not a sentence.
@@ -1266,8 +1276,8 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Mail | `sendmail`, transports for provider APIs, inline images |
 | HTTP client | Pooling and HTTP/2 (left out on purpose), a body read piece by piece in code, HTTPS and SOCKS proxies; pages that show a subscriber a webhook's attempts |
-| Queue | `file` and `memory` stores; a memory limit on systems other than Linux |
-| Scheduler | `file` and `redis` lock stores |
+| Queue | A memory limit on systems other than Linux |
+| Scheduler | A `redis` lock store |
 | Storage | Streaming a file in or out (so S3 multipart uploads past 5 GiB), signed temporary URLs for a local disk (routes have `SignedUrls`), content types on S3, `storage:*` commands, serving a disk |
 | Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |
 | Observability | Profiling (statements, hooks and time per request); shipping logs to another service, `syslog` |

@@ -525,7 +525,7 @@ impl Transfers {
 
     async fn enqueue(&self, ctx: &RequestContext, id: &str, mut tx: Transaction) -> Result<()> {
         let job = RunTransfer { id: id.to_owned() };
-        if self.queue.deferred() {
+        if self.queue.transactional() {
             // Queued with the transfer's row, or not at all.
             self.queue.push_in(ctx, &mut tx, &job).await?;
             tx.commit().await

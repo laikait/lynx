@@ -87,12 +87,12 @@ pub(crate) fn now() -> i64 {
 }
 
 // Seconds from now, a part of one counted as a whole.
-fn after(delay: Duration) -> i64 {
+pub(crate) fn after(delay: Duration) -> i64 {
     let seconds = delay.as_secs() + u64::from(delay.subsec_nanos() > 0);
     now().saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX))
 }
 
-fn reservation() -> Result<String> {
+pub(crate) fn reservation() -> Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(Error::internal)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -174,8 +174,13 @@ pub(crate) async fn delete(database: &mut Database, job: &Claimed) -> Result<()>
     held(job).delete(database).await.map(drop)
 }
 
+/// As much of an error as is kept.
+pub(crate) fn shortened(error: &str) -> String {
+    error.chars().take(LONGEST_ERROR).collect()
+}
+
 fn kept(error: &str) -> Value {
-    error.chars().take(LONGEST_ERROR).collect::<String>().into()
+    shortened(error).into()
 }
 
 pub(crate) async fn release(database: &mut Database, job: &Claimed, delay: Duration, error: &str) -> Result<()> {

@@ -277,9 +277,9 @@ impl Engine {
         let sealer = encrypter.is_configured().then(|| encrypter.clone() as Arc<dyn Cipher>);
         let sealed = sealer.clone();
         builder.instance(Connections::from_config(&config).with_cipher(encrypter));
-        let queue = QueueSettings::from_config(&config)?;
+        let queue = QueueSettings::from_config(&config, storage.as_deref())?;
         builder.singleton(move |b| Ok(Queue::new(queue, b.get::<Connections>()?, b.get::<Hooks>()?, sealer)));
-        let schedule = ScheduleSettings::from_config(&config)?;
+        let schedule = ScheduleSettings::from_config(&config, storage.as_deref())?;
         builder.singleton(move |b| {
             let (connections, queue) = (b.get::<Connections>()?, b.get::<Queue>()?);
             Ok(Scheduler::new(schedule, connections, queue, b.get::<Hooks>()?))
