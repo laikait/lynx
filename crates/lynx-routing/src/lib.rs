@@ -76,6 +76,9 @@ pub struct Route<H> {
     /// The largest request body this route takes, in bytes, instead of
     /// `http.max_body_bytes`; past it, a 413.
     pub max_body: Option<usize>,
+    /// Off unless the route asks: the body is read piece by piece by the handler
+    /// (`Request::take_stream`) and never held whole; `max_body` is its limit.
+    pub stream_body: bool,
     /// What the API description says about the route; without it the route is left out.
     pub openapi: Option<lynx_openapi::Operation>,
     constraints: HashMap<String, String>,
@@ -97,6 +100,7 @@ impl<H> Route<H> {
             can: Vec::new(),
             rate_limit: None,
             max_body: None,
+            stream_body: false,
             openapi: None,
             constraints: HashMap::new(),
         }
@@ -118,6 +122,7 @@ impl<H> Route<H> {
             can: self.can,
             rate_limit: self.rate_limit,
             max_body: self.max_body,
+            stream_body: self.stream_body,
             openapi: self.openapi,
             constraints: self.constraints,
         })
@@ -180,6 +185,21 @@ impl<H> Route<H> {
     /// runs. Every request in progress counts against `http.max_buffered_bytes`.
     pub fn max_body(&mut self, bytes: usize) -> &mut Self {
         self.max_body = Some(bytes);
+        self
+    }
+
+    /// The handler reads the body a piece at a time (`Request::take_stream`)
+    /// instead of having it held whole, for a body too large for memory: a
+    /// backup, a video. `max_bytes` is the most it may be, instead of
+    /// `http.max_body_bytes`; past it, a 413. Nothing is counted against
+    /// `http.max_buffered_bytes`. `request.body` stays empty, so no form,
+    /// JSON or upload is read from it and the CSRF token has to come in a
+    /// header (or the route be `without_csrf` and `auth`). The whole request may
+    /// take `http.stream_timeout`, and a body that stops arriving for
+    /// `http.stream_idle_timeout` is a 408.
+    pub fn stream_body(&mut self, max_bytes: usize) -> &mut Self {
+        self.max_body = Some(max_bytes);
+        self.stream_body = true;
         self
     }
 

@@ -114,6 +114,23 @@ impl TrustedProxies {
                 .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"))
     }
 
+    /// The host the visitor asked the proxy for, from `X-Forwarded-Host`. The
+    /// last entry is the nearest proxy's. `None` from anybody else, and for a
+    /// value that is not a host name with an optional port.
+    pub fn host(&self, peer: IpAddr, headers: &HeaderMap) -> Option<String> {
+        if !self.contains(peer.to_canonical()) {
+            return None;
+        }
+        let value = headers.get_all("x-forwarded-host").iter().next_back()?.to_str().ok()?;
+        let host = value.rsplit(',').next()?.trim();
+        let valid = !host.is_empty()
+            && host.len() <= 255
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+        valid.then(|| host.to_ascii_lowercase())
+    }
+
     /// The client behind `peer`. Each proxy appends the address it heard from, so
     /// the header is read from the right, up to the first address that is not a
     /// trusted proxy. What is left of that was written by the client.
@@ -190,6 +207,28 @@ mod tests {
         );
         assert_eq!(client(&trusted, "10.0.0.1", &["10.0.0.3, 10.0.0.2"]), "10.0.0.3");
         assert_eq!(client(&trusted, "10.0.0.1", &[]), "10.0.0.1");
+    }
+
+    #[test]
+    fn the_forwarded_host_is_believed_only_from_a_trusted_proxy() {
+        let trusted = proxies(&["10.0.0.0/8"]).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-host", "Shop.Example.com".parse().unwrap());
+        assert_eq!(
+            trusted.host("10.0.0.1".parse().unwrap(), &headers).as_deref(),
+            Some("shop.example.com")
+        );
+        assert_eq!(trusted.host("198.51.100.1".parse().unwrap(), &headers), None);
+        // The nearest proxy's entry is the last.
+        headers.insert("x-forwarded-host", "evil.test, shop.example.com:8443".parse().unwrap());
+        assert_eq!(
+            trusted.host("10.0.0.1".parse().unwrap(), &headers).as_deref(),
+            Some("shop.example.com:8443")
+        );
+        for bad in ["", "a b", "a/b", "x@y", "a_b"] {
+            headers.insert("x-forwarded-host", bad.parse().unwrap());
+            assert_eq!(trusted.host("10.0.0.1".parse().unwrap(), &headers), None, "{bad}");
+        }
     }
 
     #[test]

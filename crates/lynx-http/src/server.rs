@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -16,6 +16,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::pipeline::Ids;
 use crate::pipeline::document;
+use crate::stream::{Out, RequestStream};
 use crate::timed::Timed;
 use crate::{HttpApp, Request, Response};
 use http::StatusCode;
@@ -32,6 +33,11 @@ pub struct ServerOptions {
     /// Covers reading the body and running the handler. A handler that exceeds
     /// it is dropped, which rolls back its open transaction.
     pub request_timeout: Duration,
+    /// For a route that reads its body piece by piece (`stream_body`): all the
+    /// time the request may take, body included.
+    pub stream_timeout: Duration,
+    /// For such a body: how long it may go without a piece arriving; past it, a 408.
+    pub stream_idle_timeout: Duration,
     /// For a response the client is slow to read: how long it has once the
     /// server has had to wait for it, besides what `min_write_rate` gives.
     pub write_timeout: Duration,
@@ -48,6 +54,8 @@ impl Default for ServerOptions {
             max_connections: 10_000,
             header_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
+            stream_timeout: Duration::from_secs(3600),
+            stream_idle_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
             min_write_rate: 8 * 1024,
             shutdown_timeout: Duration::from_secs(10),
@@ -122,7 +130,7 @@ async fn respond(
     budget: Arc<Semaphore>,
     peer: IpAddr,
     request: hyper::Request<Incoming>,
-) -> Result<hyper::Response<Full<Bytes>>, Infallible> {
+) -> Result<hyper::Response<Out>, Infallible> {
     let (parts, body) = request.into_parts();
     let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     let Ok(mut request) = Request::new(parts.method, target) else {
@@ -133,9 +141,22 @@ async fn respond(
     request.headers = parts.headers;
     // Known before the body is read, so that every answer carries it.
     let ids = app.identify(&request);
+    let (limit, streamed) = app.body_rule(&request, options.max_body_bytes);
     let work = async {
+        if streamed {
+            // Refused at once when it says it is too large, before it is read.
+            let declared = request
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            if declared.is_some_and(|length| length > limit as u64) {
+                return app.protected(document(413, "Payload Too Large", request.wants_json()), &ids);
+            }
+            request.stream = Some(RequestStream::new(body, limit, options.stream_idle_timeout));
+            return app.handle(request).await;
+        }
         // `_held` counts the body against the budget until the request is over.
-        let limit = app.body_limit(&request, options.max_body_bytes);
         let (bytes, _held) = match buffer(body, limit, &budget).await {
             Ok(buffered) => buffered,
             Err(status) => {
@@ -146,12 +167,15 @@ async fn respond(
         request.body = bytes;
         app.handle(request).await
     };
-    let response = tokio::time::timeout(options.request_timeout, work)
-        .await
-        .unwrap_or_else(|_| {
-            tracing::warn!(request_id = %ids.request, correlation_id = %ids.correlation, "request timed out");
-            app.protected(document(503, "Service Unavailable", false), &ids)
-        });
+    let timeout = if streamed {
+        options.stream_timeout
+    } else {
+        options.request_timeout
+    };
+    let response = tokio::time::timeout(timeout, work).await.unwrap_or_else(|_| {
+        tracing::warn!(request_id = %ids.request, correlation_id = %ids.correlation, "request timed out");
+        app.protected(document(503, "Service Unavailable", false), &ids)
+    });
     Ok(into_hyper(response))
 }
 
@@ -223,8 +247,18 @@ impl Pieces {
     }
 }
 
-fn into_hyper(response: Response) -> hyper::Response<Full<Bytes>> {
-    let mut out = hyper::Response::new(Full::new(response.body));
+fn into_hyper(response: Response) -> hyper::Response<Out> {
+    let body = match response.stream {
+        Some(streamed) => Out::stream(
+            streamed.length,
+            streamed
+                .source
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
+        None => Out::whole(response.body),
+    };
+    let mut out = hyper::Response::new(body);
     *out.status_mut() = response.status;
     *out.headers_mut() = response.headers;
     out

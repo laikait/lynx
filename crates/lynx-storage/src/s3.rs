@@ -5,14 +5,14 @@
 
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use hmac::{Hmac, Mac};
 use lynx_client::Client;
 use lynx_core::{BoxFuture, Error, Result};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use sha2::{Digest, Sha256};
 
-use crate::{Driver, MAX_LISTED, clean};
+use crate::{Driver, MAX_LISTED, Sink, Source, clean};
 
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -42,8 +42,13 @@ pub struct S3Settings {
 }
 
 /// Files in an S3 bucket. Seen by every instance of the application.
+#[derive(Clone)]
 pub struct S3Driver {
     client: Client,
+    max_bytes: u64,
+    // How much one request reads, and the smallest part of an upload: settable for tests.
+    piece: u64,
+    part_min: usize,
     settings: S3Settings,
     // scheme://authority, and the path of the bucket on it ("" or "/bucket").
     origin: String,
@@ -110,6 +115,9 @@ impl S3Driver {
             .map_err(|_| invalid("the endpoint is not an address"))?;
         Ok(Self {
             client: client.no_redirects(),
+            max_bytes: crate::DEFAULT_MAX_BYTES,
+            piece: READ_PIECE,
+            part_min: PART_MIN,
             settings,
             origin,
             authority,
@@ -119,6 +127,7 @@ impl S3Driver {
 
     /// The largest answer read, so the largest file `get` returns.
     pub fn with_max_bytes(mut self, bytes: u64) -> Self {
+        self.max_bytes = bytes;
         self.client = self.client.max_body(usize::try_from(bytes).unwrap_or(usize::MAX));
         self
     }
@@ -126,6 +135,13 @@ impl S3Driver {
     /// How long one request may take, an upload or download included.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.client = self.client.timeout(timeout);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sizes(mut self, piece: u64, part_min: usize) -> Self {
+        self.piece = piece;
+        self.part_min = part_min;
         self
     }
 
@@ -164,6 +180,19 @@ impl S3Driver {
         body: Bytes,
     ) -> Result<lynx_client::Response> {
         let content_type = media_type(&body);
+        self.send_with(method, path, query, body, content_type, &[]).await
+    }
+
+    // `extra` are headers sent and signed besides the usual ones, names in lowercase.
+    async fn send_with(
+        &self,
+        method: http::Method,
+        path: &str,
+        query: &[(String, String)],
+        body: Bytes,
+        content_type: &'static str,
+        extra: &[(&str, &str)],
+    ) -> Result<lynx_client::Response> {
         let hash = if body.is_empty() {
             EMPTY_HASH.to_owned()
         } else {
@@ -172,7 +201,7 @@ impl S3Driver {
         let now = jiff::Timestamp::now().as_second();
         let signed = self
             .signer()
-            .headers(method.as_str(), &self.authority, path, query, &[], &hash, now);
+            .headers(method.as_str(), &self.authority, path, query, extra, &hash, now);
         let query = canonical_query(query);
         let url = if query.is_empty() {
             format!("{}{path}", self.origin)
@@ -180,7 +209,11 @@ impl S3Driver {
             format!("{}{path}?{query}", self.origin)
         };
         let mut request = self.client.request(method, &url);
-        for (name, value) in &signed {
+        for (name, value) in signed
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .chain(extra.iter().copied())
+        {
             request = request.header(name, value);
         }
         if !body.is_empty() {
@@ -352,8 +385,351 @@ impl Driver for S3Driver {
         true
     }
 
+    fn streams(&self) -> bool {
+        true
+    }
+
+    fn open<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<Box<dyn Source>>>> {
+        Box::pin(async move {
+            let response = self
+                .send(http::Method::HEAD, &self.object_path(path), &[], Bytes::new())
+                .await?;
+            if response.status().as_u16() == 404 {
+                return Ok(None);
+            }
+            if !response.successful() {
+                return Err(self.refused("a question about a file", &response));
+            }
+            let size = response
+                .header("content-length")
+                .and_then(|length| length.trim().parse().ok())
+                .ok_or_else(|| Error::internal("the S3 bucket did not say how large the file is"))?;
+            let source: Box<dyn Source> = Box::new(ObjectSource {
+                driver: self.clone(),
+                path: path.to_owned(),
+                size,
+                etag: response.header("etag").map(str::to_owned),
+                offset: 0,
+                end: size,
+            });
+            Ok(Some(source))
+        })
+    }
+
+    fn create<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Box<dyn Sink>>> {
+        Box::pin(async move {
+            let sink: Box<dyn Sink> = Box::new(ObjectSink {
+                driver: self.clone(),
+                path: path.to_owned(),
+                buffer: BytesMut::new(),
+                upload: None,
+                parts: Vec::new(),
+                finished: false,
+            });
+            Ok(sink)
+        })
+    }
+
     fn temporary_url(&self, path: &str, lifetime: Duration) -> Result<Option<String>> {
         Ok(Some(self.presigned_get(path, lifetime)))
+    }
+}
+
+/// How much of an object one request reads, at most.
+const READ_PIECE: u64 = 8 * 1024 * 1024;
+/// S3 refuses a part below this, except the last.
+const PART_MIN: usize = 8 * 1024 * 1024;
+/// S3 takes at most this many parts in one upload.
+const MAX_PARTS: usize = 10_000;
+
+// An object read with one ranged request after another. Each asks for the
+// version first seen (`If-Match` its ETag), so a file replaced meanwhile is an
+// error and not a mixture of two.
+struct ObjectSource {
+    driver: S3Driver,
+    path: String,
+    size: u64,
+    etag: Option<String>,
+    offset: u64,
+    // Where reading stops: the size, or the end of a range.
+    end: u64,
+}
+
+impl Source for ObjectSource {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>> {
+        Box::pin(async move {
+            if self.offset >= self.end {
+                return Ok(None);
+            }
+            let piece = self
+                .driver
+                .piece
+                .min(self.end - self.offset)
+                .min(self.driver.max_bytes.max(1));
+            let range = format!("bytes={}-{}", self.offset, self.offset + piece - 1);
+            let mut extra = vec![("range", range.as_str())];
+            if let Some(etag) = &self.etag {
+                extra.push(("if-match", etag.as_str()));
+            }
+            let response = self
+                .driver
+                .send_with(
+                    http::Method::GET,
+                    &self.driver.object_path(&self.path),
+                    &[],
+                    Bytes::new(),
+                    "application/octet-stream",
+                    &extra,
+                )
+                .await?;
+            match response.status().as_u16() {
+                404 | 412 => {
+                    return Err(Error::internal(
+                        "storage: the file was replaced or deleted while it was read",
+                    ));
+                }
+                206 => {}
+                _ if !response.successful() => return Err(self.driver.refused("a read", &response)),
+                // A service that ignores the range sends it all, which is only what was asked for at the start.
+                _ if self.offset == 0 && self.size == piece => {}
+                _ => return Err(Error::internal("the S3 bucket does not answer a request for a range")),
+            }
+            let body = response.bytes().clone();
+            if body.len() as u64 != piece {
+                return Err(Error::internal(
+                    "the S3 bucket sent a different piece than was asked for",
+                ));
+            }
+            self.offset += piece;
+            Ok(Some(body))
+        })
+    }
+
+    fn range(&mut self, start: u64, end: u64) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.offset = start;
+            self.end = end;
+            Ok(())
+        })
+    }
+}
+
+// An object written as a multipart upload, started when more than one part has
+// been given: a file that fits in one part is a plain `put`. Part sizes grow as
+// the upload does, so that the 10,000 parts S3 allows hold about 430 GiB.
+struct ObjectSink {
+    driver: S3Driver,
+    path: String,
+    buffer: BytesMut,
+    upload: Option<String>,
+    // The ETag of each part, in order.
+    parts: Vec<String>,
+    finished: bool,
+}
+
+impl ObjectSink {
+    fn part_size(&self) -> usize {
+        self.driver.part_min * (1 + self.parts.len() / 1000)
+    }
+
+    fn query(&self, extra: &[(&str, String)]) -> Vec<(String, String)> {
+        let mut query: Vec<(String, String)> = extra.iter().map(|(n, v)| ((*n).to_owned(), v.clone())).collect();
+        if let Some(upload) = &self.upload {
+            query.push(("uploadId".to_owned(), upload.clone()));
+        }
+        query
+    }
+
+    async fn start(&mut self) -> Result<()> {
+        let content_type = media_type(&self.buffer);
+        let response = self
+            .driver
+            .send_with(
+                http::Method::POST,
+                &self.driver.object_path(&self.path),
+                &[("uploads".to_owned(), String::new())],
+                Bytes::new(),
+                content_type,
+                &[("content-type", content_type)],
+            )
+            .await?;
+        if !response.successful() {
+            return Err(self.driver.refused("the start of an upload", &response));
+        }
+        let body = response.text();
+        let id = tag(&body, "UploadId")
+            .map(unescape)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Error::internal("the S3 bucket did not give an upload id"))?;
+        self.upload = Some(id);
+        Ok(())
+    }
+
+    async fn send_part(&mut self, size: usize) -> Result<()> {
+        if self.parts.len() >= MAX_PARTS {
+            return Err(Error::internal(
+                "storage: a file is at most 10,000 parts in S3; it is too large",
+            ));
+        }
+        if self.upload.is_none() {
+            self.start().await?;
+        }
+        let part = self.buffer.split_to(size).freeze();
+        let query = self.query(&[("partNumber", (self.parts.len() + 1).to_string())]);
+        let response = self
+            .driver
+            .send_with(
+                http::Method::PUT,
+                &self.driver.object_path(&self.path),
+                &query,
+                part,
+                "application/octet-stream",
+                &[],
+            )
+            .await?;
+        if !response.successful() {
+            return Err(self.driver.refused("a part of an upload", &response));
+        }
+        let etag = response
+            .header("etag")
+            .map(str::to_owned)
+            .ok_or_else(|| Error::internal("the S3 bucket did not give the ETag of a part"))?;
+        self.parts.push(etag);
+        Ok(())
+    }
+
+    async fn cancel(&mut self) -> Result<()> {
+        let Some(upload) = self.upload.take() else {
+            return Ok(());
+        };
+        let response = self
+            .driver
+            .send(
+                http::Method::DELETE,
+                &self.driver.object_path(&self.path),
+                &[("uploadId".to_owned(), upload)],
+                Bytes::new(),
+            )
+            .await?;
+        // 404: it is gone already.
+        if response.successful() || response.status().as_u16() == 404 {
+            Ok(())
+        } else {
+            Err(self.driver.refused("the end of an upload", &response))
+        }
+    }
+}
+
+impl Sink for ObjectSink {
+    fn write(&mut self, chunk: Bytes) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.buffer.extend_from_slice(&chunk);
+            // Keep back at least one byte, so that the last part is never empty.
+            while self.buffer.len() > self.part_size() {
+                let size = self.part_size();
+                self.send_part(size).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn finish(mut self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        Box::pin(async move {
+            if self.upload.is_none() {
+                // One part or less: an ordinary write.
+                let content = std::mem::take(&mut self.buffer).freeze();
+                self.driver.put(&self.path.clone(), content).await?;
+                self.finished = true;
+                return Ok(());
+            }
+            let result = async {
+                let rest = self.buffer.len();
+                if rest > 0 {
+                    self.send_part(rest).await?;
+                }
+                let mut xml = String::from("<CompleteMultipartUpload>");
+                for (number, etag) in self.parts.iter().enumerate() {
+                    xml.push_str(&format!(
+                        "<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>",
+                        number + 1,
+                        etag.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;")
+                    ));
+                }
+                xml.push_str("</CompleteMultipartUpload>");
+                let query = self.query(&[]);
+                let response = self
+                    .driver
+                    .send_with(
+                        http::Method::POST,
+                        &self.driver.object_path(&self.path),
+                        &query,
+                        Bytes::from(xml),
+                        "application/xml",
+                        &[],
+                    )
+                    .await?;
+                if !response.successful() {
+                    return Err(self.driver.refused("the end of an upload", &response));
+                }
+                // S3 may answer 200 and then say, in the body, that it failed.
+                let body = response.text();
+                if tag(&body, "Code").is_some() || body.contains("<Error>") {
+                    return Err(self.driver.refused("the end of an upload", &response));
+                }
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    self.upload = None;
+                    self.finished = true;
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = self.cancel().await;
+                    self.finished = true;
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    fn abort(mut self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        Box::pin(async move {
+            self.finished = true;
+            self.cancel().await
+        })
+    }
+}
+
+impl Drop for ObjectSink {
+    // A writer dropped without `finish` or `abort` ends its upload in the
+    // background: parts left in a bucket are kept, and billed, until someone does.
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let Some(upload) = self.upload.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (driver, path) = (self.driver.clone(), self.path.clone());
+        runtime.spawn(async move {
+            let _ = driver
+                .send(
+                    http::Method::DELETE,
+                    &driver.object_path(&path),
+                    &[("uploadId".to_owned(), upload)],
+                    Bytes::new(),
+                )
+                .await;
+        });
     }
 }
 
@@ -530,7 +906,7 @@ fn unescape(text: &str) -> String {
 /// as `application/octet-stream`, which browsers download: the bucket serves an
 /// object under the type it was stored with, to whoever has its address, on the
 /// bucket's origin.
-fn media_type(body: &[u8]) -> &'static str {
+pub fn media_type(body: &[u8]) -> &'static str {
     const DOWNLOAD: &str = "application/octet-stream";
     let starts = |prefix: &[u8]| body.starts_with(prefix);
     if starts(b"\x89PNG\r\n\x1a\n") {

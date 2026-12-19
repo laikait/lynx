@@ -1,12 +1,12 @@
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use lynx_core::{BoxFuture, Error, Result};
 
-use crate::{DEFAULT_MAX_BYTES, Driver, MAX_LISTED, clean};
+use crate::{CHUNK, DEFAULT_MAX_BYTES, Driver, MAX_LISTED, Sink, Source, clean};
 
 static PARTS: AtomicU64 = AtomicU64::new(0);
 
@@ -78,6 +78,131 @@ impl LocalDriver {
     }
 }
 
+// A file open for reading: the same file to the end, even if a new one is moved
+// over its name meanwhile.
+struct FileSource {
+    file: Option<fs::File>,
+    size: u64,
+    left: u64,
+}
+
+impl Source for FileSource {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>>> {
+        Box::pin(async move {
+            if self.left == 0 {
+                return Ok(None);
+            }
+            let mut file = self
+                .file
+                .take()
+                .ok_or_else(|| Error::internal("storage: the file could not be read on"))?;
+            let want = usize::try_from(self.left).map_or(CHUNK, |left| left.min(CHUNK));
+            let (file, read) = blocking(move || {
+                let mut piece = vec![0; want];
+                let mut have = 0;
+                while have < want {
+                    match file.read(&mut piece[have..]) {
+                        Ok(0) => break,
+                        Ok(n) => have += n,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => return Err(failed("could not read the file", &error)),
+                    }
+                }
+                piece.truncate(have);
+                Ok((file, piece))
+            })
+            .await?;
+            if read.len() != want {
+                return Err(Error::internal("storage: the file got shorter while it was read"));
+            }
+            self.left -= want as u64;
+            self.file = Some(file);
+            Ok(Some(Bytes::from(read)))
+        })
+    }
+
+    fn range(&mut self, start: u64, end: u64) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut file = self
+                .file
+                .take()
+                .ok_or_else(|| Error::internal("storage: the file could not be read on"))?;
+            let file = blocking(move || {
+                file.seek(io::SeekFrom::Start(start))
+                    .map(|_| file)
+                    .map_err(|e| failed("could not read the file", &e))
+            })
+            .await?;
+            self.left = end - start;
+            self.file = Some(file);
+            Ok(())
+        })
+    }
+}
+
+// A file being written beside its place. It is moved there by `finish`, and
+// removed if the sink goes away before.
+struct FileSink {
+    file: Option<fs::File>,
+    partial: PathBuf,
+    target: PathBuf,
+    done: bool,
+}
+
+impl Sink for FileSink {
+    fn write(&mut self, chunk: Bytes) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let mut file = self
+                .file
+                .take()
+                .ok_or_else(|| Error::internal("storage: the file could not be written on"))?;
+            let file = blocking(move || {
+                file.write_all(&chunk)
+                    .map(|()| file)
+                    .map_err(|e| failed("could not write the file", &e))
+            })
+            .await?;
+            self.file = Some(file);
+            Ok(())
+        })
+    }
+
+    fn finish(mut self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        Box::pin(async move {
+            let file = self
+                .file
+                .take()
+                .ok_or_else(|| Error::internal("storage: the file could not be written on"))?;
+            let (partial, target) = (self.partial.clone(), self.target.clone());
+            blocking(move || {
+                file.sync_all()
+                    .and_then(|()| fs::rename(&partial, &target))
+                    .map_err(|e| failed("could not write the file", &e))
+            })
+            .await?;
+            self.done = true;
+            Ok(())
+        })
+    }
+
+    fn abort(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl Drop for FileSink {
+    fn drop(&mut self) {
+        if !self.done {
+            self.file = None;
+            let _ = fs::remove_file(&self.partial);
+        }
+    }
+}
+
 fn canonical(path: &Path) -> io::Result<Option<PathBuf>> {
     match fs::canonicalize(path) {
         Ok(found) => Ok(Some(found)),
@@ -95,6 +220,61 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + '
 }
 
 impl Driver for LocalDriver {
+    fn local(&self) -> bool {
+        true
+    }
+
+    fn streams(&self) -> bool {
+        true
+    }
+
+    fn open<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<Box<dyn Source>>>> {
+        Box::pin(async move {
+            let found = self.existing(path).map_err(|e| failed("could not read the file", &e))?;
+            blocking(move || {
+                let Some(found) = found else { return Ok(None) };
+                let file = fs::File::open(&found).map_err(|e| failed("could not read the file", &e))?;
+                let meta = file.metadata().map_err(|e| failed("could not read the file", &e))?;
+                if !meta.is_file() {
+                    return Ok(None);
+                }
+                let source: Box<dyn Source> = Box::new(FileSource {
+                    file: Some(file),
+                    size: meta.len(),
+                    left: meta.len(),
+                });
+                Ok(Some(source))
+            })
+            .await
+        })
+    }
+
+    fn create<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Box<dyn Sink>>> {
+        Box::pin(async move {
+            let (folder, name) = self.parent(path).map_err(|e| failed("could not make the folder", &e))?;
+            blocking(move || {
+                let target = folder.join(&name);
+                if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(Error::internal("storage: a folder is where the file should be"));
+                }
+                let partial = folder.join(format!(
+                    ".upload.{}.{}.part",
+                    std::process::id(),
+                    PARTS.fetch_add(1, Ordering::Relaxed)
+                ));
+                let file = fs::File::create_new(&partial).map_err(|e| failed("could not write the file", &e))?;
+                let sink: Box<dyn Sink> = Box::new(FileSink {
+                    file: Some(file),
+                    partial,
+                    target,
+                    done: false,
+                });
+                Ok(sink)
+            })
+            .await
+        })
+    }
+
     fn describe(&self) -> String {
         format!("folder {}", self.root.display())
     }

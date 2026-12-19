@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::stream::{BodyStream, RequestStream};
 use crate::upload::{self, Part};
 use crate::{Cookie, Cookies, UploadedFile};
 
@@ -44,6 +45,7 @@ pub struct Request {
     pub peer: Option<IpAddr>,
     pub ctx: RequestContext,
     pub(crate) params: Vec<(String, String)>,
+    pub(crate) stream: Option<RequestStream>,
 }
 
 impl Request {
@@ -66,7 +68,16 @@ impl Request {
             peer: None,
             ctx: RequestContext::new(),
             params: Vec::new(),
+            stream: None,
         })
+    }
+
+    /// The body, to read a piece at a time, on a route that asked for it with
+    /// `stream_body`. `None` on any other route (its body is `request.body`),
+    /// and the second time. On such a route `body` is empty, so no form field,
+    /// JSON or upload is read from it, and a CSRF token has to come in a header.
+    pub fn take_stream(&mut self) -> Option<RequestStream> {
+        self.stream.take()
     }
 
     pub fn param(&self, name: &str) -> Option<&str> {
@@ -206,10 +217,18 @@ impl Request {
     }
 }
 
+pub(crate) struct Streamed {
+    pub(crate) length: u64,
+    pub(crate) source: std::sync::Mutex<Box<dyn BodyStream>>,
+}
+
 pub struct Response {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+    // In a mutex only so that a response is `Sync`, as a held `&Response` has to be.
+    // Boxed so that a response stays small: it is often an `Err`.
+    pub(crate) stream: Option<Box<Streamed>>,
 }
 
 impl Response {
@@ -218,7 +237,26 @@ impl Response {
             status,
             headers: HeaderMap::new(),
             body: body.into(),
+            stream: None,
         }
+    }
+
+    /// A body of `length` bytes sent as `stream` gives them, never all held
+    /// at once: a file, say. `Content-Length` is `length`, and a stream that
+    /// ends short or runs long breaks the connection. A route that is
+    /// `idempotent` must not return one: its answer cannot be kept.
+    pub fn streamed(status: StatusCode, length: u64, stream: Box<dyn BodyStream>) -> Self {
+        let mut response = Self::new(status, Bytes::new());
+        response.stream = Some(Box::new(Streamed {
+            length,
+            source: std::sync::Mutex::new(stream),
+        }));
+        response
+    }
+
+    /// The length of the body a streamed response will send.
+    pub fn is_streamed(&self) -> bool {
+        self.stream.is_some()
     }
 
     pub fn text(body: impl Into<Bytes>) -> Self {

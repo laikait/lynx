@@ -65,6 +65,14 @@ pub struct RequestInfo {
 #[derive(Debug, Clone)]
 pub struct BasePath(pub String);
 
+/// The host a visitor asked a trusted proxy for (`X-Forwarded-Host`), in the
+/// request context only when a proxy in `http.trusted_proxies` sent one. It is
+/// what a same-origin check compares `Origin` with, in place of the `Host` the
+/// proxy used to reach this server. Addresses written into pages or mail still
+/// come from `app.url`.
+#[derive(Debug, Clone)]
+pub struct ForwardedHost(pub String);
+
 // The path without the base, if it begins with it as a whole name.
 fn inside(base: &str, path: &str) -> Option<String> {
     let rest = path.strip_prefix(base)?;
@@ -231,22 +239,29 @@ impl HttpApp {
     /// `default`. Asked before the body is read, so the route is found as
     /// `handle` will find it.
     pub fn body_limit(&self, request: &Request, default: usize) -> usize {
+        self.body_rule(request, default).0
+    }
+
+    /// [`HttpApp::body_limit`], and whether the route reads its body piece by
+    /// piece (`stream_body`) instead of having it held whole.
+    pub fn body_rule(&self, request: &Request, default: usize) -> (usize, bool) {
         let inner = (!self.base_path.is_empty())
             .then(|| inside(&self.base_path, &request.path))
             .flatten();
         let path = inner.as_deref().unwrap_or(&request.path);
         match self.router.find(request.method.as_str(), path) {
-            Match::Found { route, .. } => route.max_body.unwrap_or(default),
-            _ => default,
+            Match::Found { route, .. } => (route.max_body.unwrap_or(default), route.stream_body),
+            _ => (default, false),
         }
     }
 
-    /// The largest body any request may have, for sizing what is held for
-    /// bodies in progress.
+    /// The largest body any request may have held in memory, for sizing what is
+    /// kept for bodies in progress. A body read piece by piece is not held.
     pub fn largest_body(&self, default: usize) -> usize {
         self.router
             .routes()
             .iter()
+            .filter(|route| !route.stream_body)
             .filter_map(|route| route.max_body)
             .fold(default, usize::max)
     }
@@ -278,6 +293,9 @@ impl HttpApp {
         if let Some(peer) = request.peer {
             ctx.set_client_ip(self.proxies.client(peer, &request.headers));
             secure = self.proxies.https(peer, &request.headers);
+            if let Some(host) = self.proxies.host(peer, &request.headers) {
+                ctx.insert(ForwardedHost(host));
+            }
         }
         let head = request.method == Method::HEAD;
         if let Some(files) = &self.files
@@ -338,11 +356,20 @@ impl HttpApp {
         if head {
             // A 304 has no body to give the length of.
             if response.status != StatusCode::NOT_MODIFIED {
-                response
-                    .headers
-                    .insert(http::header::CONTENT_LENGTH, response.body.len().into());
+                let length = response
+                    .stream
+                    .as_ref()
+                    .map_or(response.body.len() as u64, |streamed| streamed.length);
+                response.headers.insert(http::header::CONTENT_LENGTH, length.into());
             }
             response.body = Default::default();
+            response.stream = None;
+        } else if let Some(streamed) = &response.stream
+            && response.status != StatusCode::NOT_MODIFIED
+        {
+            response
+                .headers
+                .insert(http::header::CONTENT_LENGTH, streamed.length.into());
         }
         response
     }

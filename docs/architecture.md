@@ -890,7 +890,7 @@ LPHP's `per_login` limit lets anybody shut an owner out: about 20 addresses fill
 
 A limiter holds at most 100,000 counters. When full it forgets the expired ones, then a tenth of the rest: those that have used least of their limit first, then those closest to expiring. The login throttle has a limiter of its own, so route limits and module code cannot push its counters out, and the `RateLimiter` service cannot reach them. This raises the price of a flood rather than ending it: roughly 13,000 client networks making failed logins can still fill the login limiter with used-up counters.
 
-The client address is `ctx.client_ip()`. `X-Forwarded-For` is believed only from `http.trusted_proxies` (addresses or CIDR blocks), read from the right as LPHP reads it.
+The client address is `ctx.client_ip()`. `X-Forwarded-For` is believed only from `http.trusted_proxies` (addresses or CIDR blocks), read from the right as LPHP reads it. `X-Forwarded-Host` is believed from the same proxies, the last entry (the nearest proxy's) of a value that is a host name with an optional port, and only the CSRF `Origin` check uses it: when it is there, `Origin` must name that host and not the `Host` the proxy used to reach this server. Addresses written into pages and mail come from `app.url` and never from a host a request names. A proxy that passes the visitor's `Host` through (`proxy_set_header Host $host`) needs no such header.
 
 Differences from LPHP:
 
@@ -906,6 +906,22 @@ Differences from LPHP:
 A request body may be `http.max_body_bytes` (1 MiB), and the bodies of all requests in progress together `http.max_buffered_bytes` (128 MiB); past the first the answer is a 413, past the second a 503. Bytes are counted as they arrive, so a body that is only claimed in `Content-Length` takes nothing.
 
 A route takes its own limit with `.max_body(20 * 1024 * 1024)`: more for an upload, less for a route that takes a few fields. The route is found before the body is read, as the pipeline will find it, so a body over the route's limit is refused before it is held. A route that raises the limit also raises what is held for bodies in progress, to the largest limit of any route if that is more than `max_buffered_bytes`. `route:list` shows `(body up to …)`, and `security:check` warns about a route that raises the limit and requires nobody. A module that replaces another's route may not raise or remove its limit, as it may not drop a login requirement.
+
+### Streamed bodies
+
+For a body too large for memory, the request and the response can both go piece by piece.
+
+**A request** is read that way on a route made with `.stream_body(max_bytes)`: the handler calls `request.take_stream()` and reads `RequestStream::next()` until `None`, or hands it to `store_stream(&disk, path, stream)`, which writes it to a disk as it arrives and returns the byte count (see Storage, Streaming).
+
+- `max_bytes` is the route's limit and is counted as the pieces arrive; a body that says it is longer in `Content-Length` is a 413 before any of it is read, and one that outgrows it is a 413 when it does. Nothing is counted against `http.max_buffered_bytes`, and a streamed route does not raise what is held for other bodies.
+- `request.body` is empty, so no form, JSON or upload is read from it (`request.input`, `request.data`, `request.files` find nothing) and **a CSRF token must come in a header**, or the route is `without_csrf` and `auth`. The checks that look at headers, the login and the rate limit run before the handler as for any route.
+- Two time limits, since `http.request_timeout` (30 s) is for a body held whole: `http.stream_timeout` (3600 s) for the whole request, and `http.stream_idle_timeout` (30 s) for how long the body may go without a piece, after which it is a 408. The handler is dropped at the first, which ends a write and leaves no file.
+- A handler that answers without reading the body leaves hyper to read and drop what remains, or close the connection if that is a lot.
+- A streamed route may not be `idempotent`: the body would have to be kept to be compared, and the boot stops.
+
+**A response** is streamed with `Response::streamed(status, length, stream)`, where `stream` is a `BodyStream` giving the pieces. `Content-Length` is `length`, and a stream that ends short or runs long breaks the connection, so a client never takes a wrong body for a whole one; an error from the stream does the same. `HEAD` gets the length and no body, and the security headers, request ids and response filters apply as to any response. A filter or hook that reads `response.body` finds it empty. There is no compression. `Reader::range(start, end)` limits a read to part of a file (a seek on a local disk, a ranged request on S3), which is what a route needs to answer a `Range` request with a 206.
+
+The `storage.file` route (signed addresses for a local disk) sends its file this way, so a file of any size is served without being read into memory; its type is worked out from the first piece.
 
 Differences from LPHP:
 
@@ -1084,7 +1100,7 @@ Differences from LPHP:
 | `memory` | This process, up to `capacity` bytes in all. For tests. |
 | `s3` | An S3 bucket: Amazon's, or any service that speaks its API (MinIO, Cloudflare R2, Backblaze B2, Spaces, Wasabi). Seen by every instance. |
 
-A `Disk` has `put`, `get`, `get_text`, `exists`, `size`, `delete`, `list(prefix)`, `copy`, `url` and `temporary_url`. Paths are checked before any driver sees them: relative, `/` between plain names, no `.` or `..`, no name beginning with a dot, no `\ : < > " | ? *` or control character, no name Windows keeps for a device (`con`, `nul`, ...), at most 1024 bytes and 255 to a name. Anything else is an error, not a different file. So a path made from what a user sent cannot leave the disk, though it is still better to make names yourself, as `store_on` does.
+A `Disk` has `put`, `get`, `get_text`, `exists`, `size`, `delete`, `list(prefix)`, `copy`, `reader`, `writer`, `url` and `temporary_url`. Paths are checked before any driver sees them: relative, `/` between plain names, no `.` or `..`, no name beginning with a dot, no `\ : < > " | ? *` or control character, no name Windows keeps for a device (`con`, `nul`, ...), at most 1024 bytes and 255 to a name. Anything else is an error, not a different file. So a path made from what a user sent cannot leave the disk, though it is still better to make names yourself, as `store_on` does.
 
 On a `local` disk:
 
@@ -1114,11 +1130,33 @@ secret = "..."
 - A mistake in the settings (no bucket, no key, an endpoint that is not `http://` or `https://` and a host) stops the boot; nothing is sent until a file is asked for.
 - `delete` asks first whether the file is there, since S3 answers a delete the same either way: two requests, so the answer can be stale if another instance writes or deletes the file between them.
 - `list` pages through the bucket 1,000 keys at a time, up to the same 10,000. A key that is not a path a disk takes (a `folder/` made in a console) is left out.
-- `put` sends the whole file in one request, so 5 GiB at most, the S3 limit; `max_bytes` (256 MiB unless set) is the real one.
+- `put` sends the whole file in one request, so 5 GiB at most, the S3 limit; `max_bytes` (256 MiB unless set) is the real one. `writer` has no such limit (see Streaming).
 - **Content types are worked out from what a file holds**, not from its name, as LPHP does: PNG, JPEG, GIF, WebP, PDF, MP3, MP4 and plain text keep theirs, and everything else is stored as `application/octet-stream`, which browsers download. The bucket serves an object under the type it was stored with, to whoever has its address, on the bucket's own origin, so an upload of HTML or SVG must not be a page there, whatever it is called. Plain text means UTF-8 with no control characters but tab and line breaks, and not beginning with `<`. LPHP asks `finfo`, which knows many more types; LYNX looks at the first bytes only, so a type it does not know downloads. There is no way to choose a type per file.
-- `disk.temporary_url(path, Duration::from_secs(300))` is a presigned address that fetches a private file without credentials until the time is up (at most 7 days). Anyone who has it can use it. On `local` and `memory` it is `None`.
+- `disk.temporary_url(path, Duration::from_secs(300))` is a presigned address that fetches a private file without credentials until the time is up (at most 7 days). Anyone who has it can use it. On `memory` it is `None`; on `local` see below.
 
 **Commands.** `storage:disks` lists the disks, the default marked, and whether other instances see them. `storage:list [--disk <name>] [--prefix <folder>]` lists a disk's files, at most 10,000. `storage:check [--disk <name>]` writes a small file to `lynx-check/`, reads it back, looks at its size, finds it in a list and deletes it, saying each step first, and exits 1 at the first that fails: the way to prove an S3 bucket's name, region and credentials before relying on them. On a local disk it leaves the empty folder `lynx-check/`. LPHP has no storage commands.
+
+**Signed addresses for a `local` disk.** Set `storage.temporary_path = "/files"` (needs `security.key`; off when empty) and the engine serves `GET /files/{disk}?path=<file>`, a route named `storage.file` that requires a valid signature, like any `.signed()` route: a changed or missing signature is a 403 and an expired one a 410. `disk.temporary_url(path, lifetime)` on a local disk then returns such an address, under `app.base_path`, for one second to 7 days. The route serves only files of the disk named in the address, only with the signature, and answers 404 alike for a missing disk, a missing file and a path no disk takes. The type is worked out from the file's bytes as on S3, so only images, PDF, audio, video and plain text are shown and everything else is sent as an attachment, always with `nosniff` and a CSP that allows nothing, and `private, no-store`. The file is sent as a streamed response, never held whole, and `Accept-Ranges: bytes` is sent with it. A single `Range` (`a-b`, `a-`, `-n`) is answered with a 206 and `Content-Range`, one that starts past the end with a 416 and `Content-Range: bytes */size`; another unit, several ranges, a malformed one, or a request with `If-Range` (the file has no validator) gets the whole file, as RFC 9110 allows. Memory disks have no such address. LPHP has no equivalent.
+
+**Streaming.** `get` and `put` hold a whole file in memory and stop at `max_bytes`. For anything larger:
+
+```rust
+let mut writer = disk.writer("backups/2026.tar").await?;
+while let Some(piece) = source.next_piece().await? {
+    writer.write(piece).await?;
+}
+writer.finish().await?;                      // only now is there a file at the path
+
+let mut reader = disk.reader("backups/2026.tar").await?.unwrap();
+while let Some(piece) = reader.next().await? { /* at most 1 MiB, 8 MiB from S3 */ }
+```
+
+- **`max_bytes` does not apply**, the disk's room does. `copy` streams too, so a file of any size copies without being held in memory.
+- **A writer leaves nothing until `finish`**, then replaces what was at the path in one step. Aborted (`abort()`) or dropped, it leaves the disk as it was: a folder removes its partial file; S3 cancels the upload (on drop, in the background, so a failure there is not reported; `abort()` reports it).
+- **A reader keeps the file it opened.** On a folder that is the same file to the end even if a new one is moved over the name. On S3 each range asks for the version first seen (`If-Match` its ETag), and a file replaced or deleted meanwhile is an error, never a mixture. A file that got shorter is an error too.
+- **S3 writes** gather 8 MiB, then send a multipart upload; a file that fits in one part is one ordinary `put`. Parts grow by 8 MiB every 1,000, so the 10,000 S3 allows hold about 430 GiB; a larger file is refused. The type is worked out from the first part, as for `put`. The end of an upload that S3 answers with 200 and an error in the body is an error. Parts of an upload that was never ended (the process died) stay in the bucket until a lifecycle rule for incomplete uploads removes them; set one.
+- **A `memory` disk does not stream**: a writer gathers the pieces in memory, up to `max_bytes`, and a reader reads from the file held there.
+- The HTTP layer streams on request: see Streamed bodies. `storage.file` sends its file that way.
 
 A disk with `url` set can say where a browser fetches a file from (`disk.url(path)`). **This application does not serve a disk.** Without a `url`, files are private and only code reads them; serve them through a route that decides who may have which, or let a web server or CDN serve a folder.
 
@@ -1278,14 +1316,14 @@ On Windows a name reaches its file in any case of letters, as the filesystem doe
 |---|---|
 | Security | **Not reviewed; not ready for production.** |
 | Database | SQL Server |
-| HTTP | TLS, `X-Forwarded-Host`, `X-Forwarded-Prefix` (the base path is a setting), bodies streamed to or from disk, byte ranges |
+| HTTP | TLS, `X-Forwarded-Prefix` (the base path is a setting, deliberately), byte ranges on routes other than `storage.file`, several ranges in one request, compression, a streamed body in a form or JSON (only whole bodies are parsed) |
 | Templates | Themes selected by route. Slot data for the same partial is loaded again on every page; nothing caches it |
 | Modules | Optional dependencies, config schemas, `>=` and `\|\|` constraints |
 | Mail | `sendmail`, transports for provider APIs, inline images |
 | HTTP client | Pooling and HTTP/2 (left out on purpose), a body read piece by piece in code, HTTPS and SOCKS proxies; pages that show a subscriber a webhook's attempts |
 | Queue | A memory limit on systems other than Linux |
 | Scheduler | A `redis` lock store |
-| Storage | Streaming a file in or out (so S3 multipart uploads past 5 GiB), signed temporary URLs for a local disk (routes have `SignedUrls`), serving a disk |
+| Storage | Serving a whole disk (only signed addresses are served); parts of an abandoned S3 upload are left to a lifecycle rule |
 | Translations | MaxMind or another country source, language subdirectories, locale-formatted numbers and dates, translations in a database, right-to-left |
 | Observability | Profiling (statements, hooks and time per request); shipping logs to another service, `syslog` |
 | Validation | Describing a schema, query strings, files |

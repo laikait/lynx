@@ -474,3 +474,335 @@ async fn a_check_leaves_nothing_behind_and_says_where_it_failed() {
     assert_eq!(steps.len(), 1);
     assert!(steps[0].starts_with("write lynx-check/"), "{steps:?}");
 }
+
+#[test]
+fn a_local_disk_makes_temporary_urls_only_when_something_serves_them() {
+    let folder = Folder::new();
+    let day = std::time::Duration::from_secs(86_400);
+    assert_eq!(local(&folder).temporary_url("a.txt", day).unwrap(), None);
+
+    let storage = Storage::of([
+        ("docs".to_owned(), local(&folder)),
+        ("scratch".to_owned(), Disk::memory()),
+    ])
+    .with_local_links(|disk, path, lifetime| Ok(format!("/files/{disk}?path={path}&for={}", lifetime.as_secs())));
+    let url = storage.disk("docs").unwrap().temporary_url("a/b.txt", day).unwrap();
+    assert_eq!(url.as_deref(), Some("/files/docs?path=a/b.txt&for=86400"));
+    // Memory is not a folder: nothing could serve it to another process.
+    assert_eq!(storage.disk("scratch").unwrap().temporary_url("a", day).unwrap(), None);
+    // Paths and lifetimes are checked before the address is made.
+    let docs = storage.disk("docs").unwrap();
+    assert!(docs.temporary_url("../a", day).is_err());
+    assert!(docs.temporary_url("a", std::time::Duration::ZERO).is_err());
+}
+
+async fn read_all(disk: &Disk, path: &str) -> Option<Vec<u8>> {
+    let mut reader = disk.reader(path).await.unwrap()?;
+    let mut all = Vec::new();
+    while let Some(piece) = reader.next().await.unwrap() {
+        all.extend_from_slice(&piece);
+    }
+    assert_eq!(all.len() as u64, reader.size());
+    Some(all)
+}
+
+#[tokio::test]
+async fn a_folder_streams_a_file_larger_than_what_a_disk_reads_at_once() {
+    let folder = Folder::new();
+    let disk = Disk::new(Arc::new(LocalDriver::new(&folder.0).unwrap().with_max_bytes(1024)));
+    // 2.5 pieces, and over max_bytes, which only limits get and put.
+    let content: Vec<u8> = (0..(CHUNK * 5 / 2)).map(|i| (i % 251) as u8).collect();
+    let mut writer = disk.writer("big/data.bin").await.unwrap();
+    for part in content.chunks(300_000) {
+        writer.write(part.to_vec()).await.unwrap();
+    }
+    assert_eq!(writer.written(), content.len() as u64);
+    // Nothing is at the path until finish.
+    assert!(!disk.exists("big/data.bin").await.unwrap());
+    assert_eq!(writer.finish().await.unwrap(), content.len() as u64);
+    assert_eq!(disk.size("big/data.bin").await.unwrap(), Some(content.len() as u64));
+    assert!(disk.get("big/data.bin").await.is_err());
+
+    let mut reader = disk.reader("big/data.bin").await.unwrap().unwrap();
+    assert_eq!(reader.size(), content.len() as u64);
+    let mut sizes = Vec::new();
+    let mut all = Vec::new();
+    while let Some(piece) = reader.next().await.unwrap() {
+        sizes.push(piece.len());
+        all.extend_from_slice(&piece);
+    }
+    assert_eq!(sizes, [CHUNK, CHUNK, CHUNK / 2]);
+    assert!(all == content);
+
+    assert!(disk.copy("big/data.bin", "copy/data.bin").await.unwrap());
+    assert!(read_all(&disk, "copy/data.bin").await.unwrap() == content);
+    assert!(!disk.copy("missing", "x").await.unwrap());
+    assert!(disk.reader("missing").await.unwrap().is_none());
+    assert!(disk.reader("../x").await.is_err());
+    assert!(disk.writer("a/../x").await.is_err());
+}
+
+#[tokio::test]
+async fn a_writer_that_is_aborted_or_dropped_leaves_the_disk_as_it_was() {
+    let folder = Folder::new();
+    let disk = local(&folder);
+    disk.put("keep.txt", "old").await.unwrap();
+
+    let mut writer = disk.writer("keep.txt").await.unwrap();
+    writer.write("new, and longer").await.unwrap();
+    assert_eq!(disk.get_text("keep.txt").await.unwrap().as_deref(), Some("old"));
+    writer.abort().await.unwrap();
+    assert_eq!(disk.get_text("keep.txt").await.unwrap().as_deref(), Some("old"));
+
+    let mut writer = disk.writer("other.txt").await.unwrap();
+    writer.write("half").await.unwrap();
+    drop(writer);
+    assert_eq!(disk.list("").await.unwrap(), ["keep.txt"]);
+    // No partial file is left in the folder either.
+    let leftovers = std::fs::read_dir(&folder.0).unwrap().count();
+    assert_eq!(leftovers, 1);
+
+    // A finished writer replaces the old file whole.
+    let mut writer = disk.writer("keep.txt").await.unwrap();
+    writer.write("new").await.unwrap();
+    writer.finish().await.unwrap();
+    assert_eq!(disk.get_text("keep.txt").await.unwrap().as_deref(), Some("new"));
+    // An empty file is a file with no pieces.
+    disk.writer("empty").await.unwrap().finish().await.unwrap();
+    assert_eq!(read_all(&disk, "empty").await.unwrap(), b"");
+}
+
+#[tokio::test]
+async fn a_reader_keeps_the_file_it_opened() {
+    let folder = Folder::new();
+    let disk = local(&folder);
+    disk.put("a.txt", "first").await.unwrap();
+    let mut reader = disk.reader("a.txt").await.unwrap().unwrap();
+    disk.put("a.txt", "second, and longer").await.unwrap();
+    assert_eq!(&reader.next().await.unwrap().unwrap()[..], b"first");
+    assert!(reader.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_memory_disk_streams_through_memory_up_to_its_limit() {
+    let disk = Disk::memory().with_max_bytes(10);
+    let mut writer = disk.writer("a").await.unwrap();
+    writer.write("01234").await.unwrap();
+    writer.write("56789").await.unwrap();
+    assert!(writer.write("x").await.is_err());
+    let mut writer = disk.writer("a").await.unwrap();
+    writer.write("01234").await.unwrap();
+    writer.write("56789").await.unwrap();
+    writer.finish().await.unwrap();
+    assert_eq!(read_all(&disk, "a").await.unwrap(), b"0123456789");
+    assert!(disk.copy("a", "b").await.unwrap());
+    assert_eq!(disk.get_text("b").await.unwrap().as_deref(), Some("0123456789"));
+}
+
+fn s3_pieces(fake: &Fake) -> Disk {
+    let driver = S3Driver::new(
+        &Client::new().faked(fake),
+        S3Settings {
+            bucket: "files".into(),
+            region: "us-east-1".into(),
+            endpoint: "http://minio.test:9000".into(),
+            access_key: "AKID".into(),
+            secret_key: "secret".into(),
+            path_style: true,
+            ..S3Settings::default()
+        },
+    )
+    .unwrap()
+    .with_sizes(4, 4);
+    Disk::new(Arc::new(driver))
+}
+
+#[tokio::test]
+async fn an_s3_disk_reads_a_file_in_ranges_of_the_version_it_found() {
+    let fake = Fake::new()
+        .reply(
+            "HEAD http://minio.test:9000/files/big.bin",
+            Reply::new(200).header("content-length", "10").header("etag", "\"v1\""),
+        )
+        .reply("GET http://minio.test:9000/files/big.bin", Reply::new(206).body("0123"))
+        .reply("GET http://minio.test:9000/files/big.bin", Reply::new(206).body("4567"))
+        .reply("GET http://minio.test:9000/files/big.bin", Reply::new(206).body("89"))
+        .reply("HEAD http://minio.test:9000/files/missing", Reply::new(404));
+    let disk = s3_pieces(&fake);
+    assert_eq!(read_all(&disk, "big.bin").await.unwrap(), b"0123456789");
+    assert!(disk.reader("missing").await.unwrap().is_none());
+    let gets: Vec<_> = fake.requests().into_iter().filter(|r| r.method == "GET").collect();
+    let ranges: Vec<_> = gets.iter().map(|r| r.header("range").unwrap().to_owned()).collect();
+    assert_eq!(ranges, ["bytes=0-3", "bytes=4-7", "bytes=8-9"]);
+    for get in &gets {
+        assert_eq!(get.header("if-match"), Some("\"v1\""));
+        assert!(
+            get.header("authorization")
+                .unwrap()
+                .contains("SignedHeaders=host;if-match;range;")
+        );
+    }
+
+    // A file replaced between two ranges is an error, not a mixture.
+    let fake = Fake::new()
+        .reply(
+            "HEAD http://minio.test:9000/files/a",
+            Reply::new(200).header("content-length", "8"),
+        )
+        .reply("GET http://minio.test:9000/files/a", Reply::new(206).body("0123"))
+        .reply("GET http://minio.test:9000/files/a", Reply::new(412));
+    let mut reader = s3_pieces(&fake).reader("a").await.unwrap().unwrap();
+    reader.next().await.unwrap().unwrap();
+    assert!(reader.next().await.is_err());
+}
+
+#[tokio::test]
+async fn an_s3_disk_writes_a_large_file_as_a_multipart_upload() {
+    let base = "http://minio.test:9000/files/big.bin";
+    let fake = Fake::new()
+        .reply(
+            &format!("POST {base}?uploads"),
+            Reply::new(200)
+                .body("<InitiateMultipartUploadResult><UploadId>U1</UploadId></InitiateMultipartUploadResult>"),
+        )
+        .reply(
+            &format!("PUT {base}?partNumber=1&uploadId=U1"),
+            Reply::new(200).header("etag", "\"e1\""),
+        )
+        .reply(
+            &format!("PUT {base}?partNumber=2&uploadId=U1"),
+            Reply::new(200).header("etag", "\"e2\""),
+        )
+        .reply(
+            &format!("PUT {base}?partNumber=3&uploadId=U1"),
+            Reply::new(200).header("etag", "\"e3\""),
+        )
+        .reply(
+            &format!("POST {base}?uploadId=U1"),
+            Reply::new(200).body("<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>"),
+        );
+    let disk = s3_pieces(&fake);
+    let mut writer = disk.writer("big.bin").await.unwrap();
+    writer.write("01234567").await.unwrap();
+    writer.write("89").await.unwrap();
+    assert_eq!(writer.finish().await.unwrap(), 10);
+    let sent = fake.requests();
+    let bodies: Vec<_> = sent.iter().map(|r| (r.method.as_str(), r.text())).collect();
+    assert_eq!(bodies[0].0, "POST");
+    assert_eq!(bodies[1], ("PUT", "0123".to_owned()));
+    assert_eq!(bodies[2], ("PUT", "4567".to_owned()));
+    assert_eq!(bodies[3], ("PUT", "89".to_owned()));
+    assert_eq!(
+        bodies[4].1,
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;e1&quot;</ETag></Part>\
+         <Part><PartNumber>2</PartNumber><ETag>&quot;e2&quot;</ETag></Part>\
+         <Part><PartNumber>3</PartNumber><ETag>&quot;e3&quot;</ETag></Part></CompleteMultipartUpload>"
+    );
+    // The type is worked out from the first bytes, as for a plain write.
+    assert_eq!(sent[0].header("content-type"), Some("text/plain"));
+}
+
+#[tokio::test]
+async fn an_s3_disk_writes_a_small_file_with_one_request_and_cancels_an_upload_that_fails() {
+    let base = "http://minio.test:9000/files";
+    let fake = Fake::new().reply(&format!("PUT {base}/small.txt"), Reply::new(200));
+    let disk = s3_pieces(&fake);
+    let mut writer = disk.writer("small.txt").await.unwrap();
+    writer.write("abc").await.unwrap();
+    writer.finish().await.unwrap();
+    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(fake.requests()[0].text(), "abc");
+
+    // S3 can answer 200 to the last request and say in the body that it failed.
+    let fake = Fake::new()
+        .reply(
+            &format!("POST {base}/b?uploads"),
+            Reply::new(200).body("<UploadId>U2</UploadId>"),
+        )
+        .reply(
+            &format!("PUT {base}/b?partNumber=1"),
+            Reply::new(200).header("etag", "\"e1\""),
+        )
+        .reply(
+            &format!("PUT {base}/b?partNumber=2"),
+            Reply::new(200).header("etag", "\"e2\""),
+        )
+        .reply(
+            &format!("POST {base}/b?uploadId=U2"),
+            Reply::new(200).body("<Error><Code>InternalError</Code><Message>try again</Message></Error>"),
+        )
+        .reply(&format!("DELETE {base}/b?uploadId=U2"), Reply::new(204));
+    let disk = s3_pieces(&fake);
+    let mut writer = disk.writer("b").await.unwrap();
+    writer.write("01234567").await.unwrap();
+    let error = writer.finish().await.unwrap_err().to_string();
+    assert!(error.contains("InternalError"), "{error}");
+    assert_eq!(fake.requests().last().unwrap().method, "DELETE");
+
+    // An abort ends the upload too.
+    let fake = Fake::new()
+        .reply(
+            &format!("POST {base}/c?uploads"),
+            Reply::new(200).body("<UploadId>U3</UploadId>"),
+        )
+        .reply(
+            &format!("PUT {base}/c?partNumber=1"),
+            Reply::new(200).header("etag", "\"e1\""),
+        )
+        .reply(&format!("DELETE {base}/c?uploadId=U3"), Reply::new(204));
+    let mut writer = s3_pieces(&fake).writer("c").await.unwrap();
+    writer.write("01234567").await.unwrap();
+    writer.abort().await.unwrap();
+    assert_eq!(fake.requests().last().unwrap().method, "DELETE");
+}
+
+async fn range_of(disk: &Disk, path: &str, start: u64, end: u64) -> Vec<u8> {
+    let mut reader = disk.reader(path).await.unwrap().unwrap();
+    reader.range(start, end).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(piece) = reader.next().await.unwrap() {
+        out.extend_from_slice(&piece);
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_reader_can_be_limited_to_a_part_of_the_file() {
+    let folder = Folder::new();
+    for disk in [local(&folder), Disk::memory()] {
+        disk.put("n.txt", "0123456789").await.unwrap();
+        assert_eq!(range_of(&disk, "n.txt", 2, 6).await, b"2345");
+        assert_eq!(range_of(&disk, "n.txt", 0, 10).await, b"0123456789");
+        assert_eq!(range_of(&disk, "n.txt", 9, 10).await, b"9");
+        assert!(range_of(&disk, "n.txt", 4, 4).await.is_empty());
+        // Back to the start after reading ahead.
+        let mut reader = disk.reader("n.txt").await.unwrap().unwrap();
+        reader.range(0, 3).await.unwrap();
+        reader.next().await.unwrap();
+        reader.range(5, 8).await.unwrap();
+        assert_eq!(&reader.next().await.unwrap().unwrap()[..], b"567");
+        assert!(reader.next().await.unwrap().is_none());
+        assert!(reader.range(5, 11).await.is_err());
+        assert!(reader.range(6, 5).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn an_s3_disk_asks_only_for_the_part_that_was_asked_for() {
+    let fake = Fake::new()
+        .reply(
+            "HEAD http://minio.test:9000/files/big.bin",
+            Reply::new(200).header("content-length", "10").header("etag", "\"v1\""),
+        )
+        .reply("GET http://minio.test:9000/files/big.bin", Reply::new(206).body("4567"))
+        .reply("GET http://minio.test:9000/files/big.bin", Reply::new(206).body("89"));
+    let disk = s3_pieces(&fake);
+    assert_eq!(range_of(&disk, "big.bin", 4, 10).await, b"456789");
+    let ranges: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "GET")
+        .map(|r| r.header("range").unwrap().to_owned())
+        .collect();
+    assert_eq!(ranges, ["bytes=4-7", "bytes=8-9"]);
+}

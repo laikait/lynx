@@ -20,5 +20,6 @@ tokio.workspace = true
 serde.workspace = true
 base64.workspace = true
 ring = { version = "0.17", default-features = false, features = ["std"] }
+bytes.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

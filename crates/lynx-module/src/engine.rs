@@ -388,11 +388,21 @@ impl Engine {
             })
         });
         system(&mut builder, &config, root)?;
-        builder.instance(lynx_storage::Storage::from_config(
-            &config,
-            storage.as_deref(),
-            &client_for_storage,
-        )?);
+        // Signed addresses for the files of a local disk: off unless storage.temporary_path names a path.
+        let temporary = config.str("storage.temporary_path").unwrap_or_default().to_owned();
+        let mut disks = lynx_storage::Storage::from_config(&config, storage.as_deref(), &client_for_storage)?;
+        if !temporary.is_empty() {
+            if !temporary.starts_with('/') || temporary.ends_with('/') || temporary.contains(['{', '}', '?', '#']) {
+                return Err(Error::boot(
+                    "storage.temporary_path must be a path such as /files, or \"\" to serve none",
+                ));
+            }
+            if !signed.is_configured() {
+                return Err(Error::boot("storage.temporary_path needs security.key"));
+            }
+            disks = lynx_security::link_local_disks(disks, signed.clone(), &config.base_path()?, &temporary);
+        }
+        builder.instance(disks);
         let maintenance = runtime
             .map(|folder| {
                 Maintenance::new(
@@ -524,6 +534,9 @@ impl Engine {
             let mut served = Route::new("GET", demo, ENGINE, lynx_core::binder(lynx_icons::demo));
             served.name = Some("icons.demo".to_owned());
             routes.push(served);
+        }
+        if !temporary.is_empty() {
+            routes.extend(lynx_security::storage_routes(&temporary, ENGINE));
         }
         // The inbox: on unless notifications.path is "".
         let inbox = config.str("notifications.path").unwrap_or("/notifications");
@@ -721,6 +734,12 @@ impl Engine {
             if route.signed && !signed.is_configured() {
                 return Err(Error::boot(format!(
                     "route {} {} (module {}) wants a signed link, which needs security.key; make one with security:key",
+                    route.method, route.path, route.module
+                )));
+            }
+            if route.stream_body && route.idempotent {
+                return Err(Error::boot(format!(
+                    "route {} {} (module {}) reads its body as a stream and is idempotent: the body would have to be kept to be compared",
                     route.method, route.path, route.module
                 )));
             }

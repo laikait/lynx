@@ -256,7 +256,7 @@ Logs go to the journal (`journalctl -u lynx`). LYNX writes no access log; keep t
 
 Whichever you use, it must:
 
-- **pass the original `Host`**, or every form submission is refused with a 403;
+- **pass the original `Host`**, or every form submission is refused with a 403. If it cannot, and the proxy is in `http.trusted_proxies`, setting `X-Forwarded-Host` to the original does the same;
 - **add the client's address to `X-Forwarded-For`**, for the login and route limits;
 - **set `X-Forwarded-Proto`**, without which the HSTS header is not sent.
 

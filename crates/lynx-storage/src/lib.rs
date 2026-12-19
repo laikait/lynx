@@ -10,6 +10,7 @@
 mod local;
 mod memory;
 mod s3;
+mod stream;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,8 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
 pub use local::LocalDriver;
 pub use memory::MemoryDriver;
-pub use s3::{MAX_URL_LIFETIME, S3Driver, S3Settings};
+pub use s3::{MAX_URL_LIFETIME, S3Driver, S3Settings, media_type};
+pub use stream::{CHUNK, Reader, Sink, Source, Writer};
 
 const MAX_PATH: usize = 1024;
 const MAX_SEGMENT: usize = 255;
@@ -82,7 +84,37 @@ pub trait Driver: Send + Sync {
         let _ = (path, lifetime);
         Ok(None)
     }
+
+    /// Whether [`Driver::open`] and [`Driver::create`] work piece by piece. If
+    /// not, [`Disk`] holds the whole file in memory for them (up to `max_bytes`).
+    fn streams(&self) -> bool {
+        false
+    }
+
+    /// The file to read a piece at a time, or `None` if there is none. Only
+    /// called when [`Driver::streams`] says so.
+    fn open<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<Box<dyn Source>>>> {
+        let _ = path;
+        Box::pin(async { Err(Error::internal("this driver does not stream")) })
+    }
+
+    /// A file to write a piece at a time. Only called when [`Driver::streams`] says so.
+    fn create<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Box<dyn Sink>>> {
+        let _ = path;
+        Box::pin(async { Err(Error::internal("this driver does not stream")) })
+    }
+
+    /// Whether the files are in a folder of this server, so that only this
+    /// application can hand out an address for one. False by default.
+    fn local(&self) -> bool {
+        false
+    }
 }
+
+/// Makes the address of a file: the disk's name, the path, how long it lasts.
+type Linker = dyn Fn(&str, &str, Duration) -> Result<String> + Send + Sync;
+/// A [`Linker`] with the disk's name filled in.
+type DiskLinker = dyn Fn(&str, Duration) -> Result<String> + Send + Sync;
 
 /// A handle on one disk. Cheap to clone; clones are the same disk.
 #[derive(Clone)]
@@ -90,6 +122,7 @@ pub struct Disk {
     driver: Arc<dyn Driver>,
     url: Option<String>,
     max_bytes: u64,
+    links: Option<Arc<DiskLinker>>,
 }
 
 impl std::fmt::Debug for Disk {
@@ -154,6 +187,7 @@ impl Disk {
             driver,
             url: None,
             max_bytes: DEFAULT_MAX_BYTES,
+            links: None,
         }
     }
 
@@ -166,6 +200,13 @@ impl Disk {
     /// serves them. This framework does not.
     pub fn with_url(mut self, base: impl Into<String>) -> Self {
         self.url = Some(base.into().trim_end_matches('/').to_owned());
+        self
+    }
+
+    /// How [`Disk::temporary_url`] makes an address when the place the files are
+    /// in cannot: something that serves them and checks the address.
+    pub fn with_links(mut self, links: Arc<DiskLinker>) -> Self {
+        self.links = Some(links);
         self
     }
 
@@ -279,13 +320,70 @@ impl Disk {
         self.driver.list(prefix).await
     }
 
-    /// Copies a file. `false` if there was none to copy.
+    /// Copies a file. `false` if there was none to copy. On a disk that streams
+    /// (a folder, S3) a file of any size is copied a piece at a time; on another
+    /// it goes through memory, up to `max_bytes`.
     pub async fn copy(&self, from: &str, to: &str) -> Result<bool> {
-        clean(to, false)?;
-        match self.get(from).await? {
-            Some(content) => self.put(to, content).await.map(|()| true),
-            None => Ok(false),
+        let (from, to) = (clean(from, false)?, clean(to, false)?);
+        if !self.driver.streams() {
+            return match self.get(from).await? {
+                Some(content) => self.put(to, content).await.map(|()| true),
+                None => Ok(false),
+            };
         }
+        let Some(mut reader) = self.reader(from).await? else {
+            return Ok(false);
+        };
+        let mut writer = self.writer(to).await?;
+        loop {
+            match reader.next().await {
+                Ok(Some(piece)) => {
+                    if let Err(error) = writer.write(piece).await {
+                        let _ = writer.abort().await;
+                        return Err(error);
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = writer.abort().await;
+                    return Err(error);
+                }
+            }
+        }
+        writer.finish().await.map(|_| true)
+    }
+
+    /// A file to read a piece at a time, or `None` if there is none. A file of
+    /// any size can be read this way: `max_bytes` does not apply. On a disk that
+    /// cannot stream (memory) the pieces come from the file held in memory.
+    pub async fn reader(&self, path: &str) -> Result<Option<Reader>> {
+        let path = clean(path, false)?;
+        if self.driver.streams() {
+            return Ok(self.driver.open(path).await?.map(Reader::new));
+        }
+        Ok(self
+            .driver
+            .get(path)
+            .await?
+            .map(|content| Reader::new(Box::new(stream::Whole::new(content)))))
+    }
+
+    /// A file to write a piece at a time, of any size: `max_bytes` does not
+    /// apply, the disk's room does. Nothing shows at `path` until
+    /// [`Writer::finish`], which replaces what was there; a writer dropped or
+    /// aborted before it leaves the disk as it was. A disk that cannot stream
+    /// (memory) gathers the pieces in memory, up to `max_bytes`.
+    pub async fn writer(&self, path: &str) -> Result<Writer> {
+        let path = clean(path, false)?;
+        if self.driver.streams() {
+            return Ok(Writer::new(self.driver.create(path).await?));
+        }
+        Ok(Writer::new(Box::new(stream::Gathered {
+            driver: self.driver.clone(),
+            path: path.to_owned(),
+            content: bytes::BytesMut::new(),
+            most: self.max_bytes,
+        })))
     }
 
     /// The address of a file, if the disk was given one (`url` in its
@@ -307,7 +405,13 @@ impl Disk {
         if lifetime.as_secs() == 0 || lifetime > MAX_URL_LIFETIME {
             return Err(Error::internal("a temporary address lasts from one second to 7 days"));
         }
-        self.driver.temporary_url(path, lifetime)
+        if let Some(url) = self.driver.temporary_url(path, lifetime)? {
+            return Ok(Some(url));
+        }
+        match &self.links {
+            Some(links) => links(path, lifetime).map(Some),
+            None => Ok(None),
+        }
     }
 }
 
@@ -419,6 +523,23 @@ impl Storage {
                 "no storage disk is the default: set storage.default in config/storage.toml",
             )),
         }
+    }
+
+    /// Lets every disk that is a folder on this server make signed temporary
+    /// addresses with `link(disk, path, lifetime)`. Something has to serve and
+    /// check them: the engine's `storage.temporary_path` route.
+    pub fn with_local_links(
+        mut self,
+        link: impl Fn(&str, &str, Duration) -> Result<String> + Send + Sync + 'static,
+    ) -> Self {
+        let link: Arc<Linker> = Arc::new(link);
+        for (name, disk) in &mut self.disks {
+            if disk.driver.local() {
+                let (name, link) = (name.clone(), link.clone());
+                disk.links = Some(Arc::new(move |path, lifetime| link(&name, path, lifetime)));
+            }
+        }
+        self
     }
 
     pub fn names(&self) -> Vec<String> {

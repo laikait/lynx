@@ -11,7 +11,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use hmac::{Hmac, Mac};
 use lynx_core::{Config, Error, RequestContext, Result};
-use lynx_http::{Cookie, Cookies, Method, Request, Response, header};
+use lynx_http::{Cookie, Cookies, ForwardedHost, Method, Request, Response, header};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
@@ -273,16 +273,49 @@ fn check_origin(request: &Request) -> Result<()> {
         return Ok(());
     }
     let from = origin.split_once("://").map(|(_, authority)| host_name(authority));
-    let host = request
-        .headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(host_name);
+    // Behind a trusted proxy the public host is what it forwarded, and `Host`
+    // is whatever it used to reach this server.
+    let forwarded = request.ctx.get::<ForwardedHost>();
+    let host = match &forwarded {
+        Some(forwarded) => Some(host_name(&forwarded.0)),
+        None => request
+            .headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(host_name),
+    };
     match (from, host) {
         (Some(from), Some(host)) if from.eq_ignore_ascii_case(host) => Ok(()),
         _ => Err(refused(format!(
             "This request came from {origin}, which is not this site. A browser does not send that \
              Origin for a request this site's own pages made."
         ))),
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    fn asked(host: &str, origin: &str, forwarded: Option<&str>) -> Request {
+        let mut request = Request::new(Method::POST, "/").unwrap();
+        request.headers.insert(header::HOST, host.parse().unwrap());
+        request.headers.insert(header::ORIGIN, origin.parse().unwrap());
+        if let Some(forwarded) = forwarded {
+            request.ctx.insert(ForwardedHost(forwarded.to_owned()));
+        }
+        request
+    }
+
+    #[test]
+    fn behind_a_proxy_the_origin_is_compared_with_the_host_it_forwarded() {
+        // No proxy: the Host header.
+        assert!(check_origin(&asked("shop.test", "https://shop.test", None)).is_ok());
+        assert!(check_origin(&asked("10.0.0.5:8080", "https://shop.test", None)).is_err());
+        // A proxy that reached us as 10.0.0.5 and forwarded the public host.
+        assert!(check_origin(&asked("10.0.0.5:8080", "https://shop.test", Some("shop.test"))).is_ok());
+        // Once forwarded, the internal host is no longer the site.
+        assert!(check_origin(&asked("10.0.0.5:8080", "http://10.0.0.5:8080", Some("shop.test"))).is_err());
+        assert!(check_origin(&asked("shop.test", "https://evil.test", Some("shop.test"))).is_err());
     }
 }

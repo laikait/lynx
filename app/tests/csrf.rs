@@ -54,6 +54,7 @@ struct Send<'a> {
     cookie: Option<String>,
     form: Option<String>,
     headers: &'a [(&'static str, &'a str)],
+    peer: Option<&'a str>,
 }
 
 impl Send<'_> {
@@ -71,6 +72,7 @@ impl Send<'_> {
         for (name, value) in self.headers {
             request.headers.insert(*name, value.parse().unwrap());
         }
+        request.peer = self.peer.map(|peer| peer.parse().unwrap());
         booted.http.handle(request).await
     }
 }
@@ -312,4 +314,34 @@ fn a_bad_key_stops_the_boot_without_repeating_it() {
         assert!(error.contains("security.key"), "{error}");
         assert!(!error.contains(key), "{error}");
     }
+}
+
+#[tokio::test]
+async fn the_forwarded_host_is_the_site_only_when_a_trusted_proxy_sends_it() {
+    // The proxy reaches this server as `app.test:8080` but the visitor asked it for shop.test.
+    let booted = boot(&[("http.trusted_proxies", serde_json::json!(["10.0.0.0/8"]))]).await;
+    let token = token(&booted).await;
+    let post = |origin: &'static str, peer: Option<&'static str>| {
+        let (booted, token) = (&booted, token.clone());
+        async move {
+            let headers = [
+                ("origin", origin),
+                ("x-csrf-token", token.as_str()),
+                ("x-forwarded-host", "shop.test"),
+            ];
+            let send = Send {
+                cookie: Some(format!("{NAME}={token}")),
+                headers: &headers,
+                peer,
+                ..Send::default()
+            };
+            send.to(booted, Method::POST, "/act").await.status
+        }
+    };
+    assert_eq!(post("https://shop.test", Some("10.0.0.1")).await, 200);
+    assert_eq!(post("https://app.test", Some("10.0.0.1")).await, 403);
+    // Not from a trusted proxy: the header is only what the client wrote.
+    assert_eq!(post("https://shop.test", Some("198.51.100.7")).await, 403);
+    assert_eq!(post("https://shop.test", None).await, 403);
+    assert_eq!(post("https://app.test", Some("198.51.100.7")).await, 200);
 }

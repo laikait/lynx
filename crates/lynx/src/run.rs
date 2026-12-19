@@ -1223,6 +1223,12 @@ async fn listen(app: Arc<HttpApp>, input: Input, config: Arc<Config>) -> Result<
             .u64("http.max_connections", defaults.max_connections as u64)
             .max(1) as usize,
         request_timeout: Duration::from_secs(config.u64("http.request_timeout", 30)),
+        stream_timeout: Duration::from_secs(config.u64("http.stream_timeout", defaults.stream_timeout.as_secs())),
+        stream_idle_timeout: Duration::from_secs(
+            config
+                .u64("http.stream_idle_timeout", defaults.stream_idle_timeout.as_secs())
+                .max(1),
+        ),
         write_timeout: Duration::from_secs(config.u64("http.write_timeout", 30)),
         min_write_rate: config.u64("http.min_write_rate", defaults.min_write_rate),
         ..defaults
